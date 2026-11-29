@@ -46,6 +46,19 @@ func TestVibeSessionSearchAndElevationTools(t *testing.T) {
 	}
 }
 
+func TestVibeSessionUsesScopedUserIDForArtifacts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	primary := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test"})
+	session, err := primary.NewVibeSession(t.TempDir(), "", VibeSessionOptions{UserID: "account:1/user:u1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.conversationID != "account:1/user:u1" {
+		t.Fatalf("conversationID=%q, want scoped user ID", session.conversationID)
+	}
+}
+
 func TestVibeSessionUsesDedicatedPromptAndTools(t *testing.T) {
 	command := "printf vibe-ok"
 	if runtime.GOOS == "windows" {

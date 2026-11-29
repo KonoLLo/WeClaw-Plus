@@ -502,7 +502,7 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
 
 规则：
 
-- 每个确认项目在 `/home/vibework` 下生成独立目录，记录所属用户并自动维护 `DEVLOG.md`；项目列表、置顶、清理和重试都按用户隔离。
+- 每个确认项目在 `/home/vibework` 下生成独立目录，记录所属用户并自动创建、维护 `DEVLOG.md`，无需在需求中另行声明；项目列表、置顶、清理和重试都按用户隔离。
 - 每个 scoped 用户（账号 + 微信用户）同时只能运行一个 Vibe 项目；运行中新建或 `/vibe switch` 会被拒绝，并提示先 `/vibe pause` 或 `/vibe stop`。不同用户互不影响。
 - `/vibe pause` 保留进度并取消当前执行；`/vibe stop` 终止当前项目但保留文件。暂停或终止后可用 `/vibe switch <项目ID>` 切换，或直接 `/vibe <需求>` 新建。
 - 当前项目选择按用户保存在 Vibe 根目录的 `.weclaw-active/` 管理区，服务重启后 `/vibe status`、`/vibe retry` 等仍指向该项目；项目被清理时同步删除选择记录。

@@ -130,7 +130,7 @@ weclaw start -f   # 前台运行，便于查看日志
 | `/jobs`、`/undo` | 后台任务与检查点 |
 | `/cron` | 定时任务 |
 | `/export word\|excel` | 导出 Word/Excel |
-| `/vibe` | 自动项目流程；支持 `pause`、`stop`、`switch` |
+| `/vibe` | 自动项目流程；自动创建 DEVLOG；支持 `pause`、`stop`、`switch` |
 | `/accounts` | 管理员账号与功能权限管理 |
 
 ## 安全与隔离

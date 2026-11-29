@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -16,7 +17,8 @@ const vibeSystemPrompt = `你是在微信里工作的编程与办公自动化 Ag
 5. 不提供交互式 root shell，不执行 docker exec/run、systemctl edit/link 等命令。
 6. 不要声称执行过没有实际调用的命令；工具失败时根据真实错误修正。
 7. 最终回复用中文简短说明：改了什么、涉及哪些文件、验证结果、仍需人工处理的事项。
-8. 不要输出大段代码正文；代码写入文件，需要交付时由程序打包。`
+8. 不要输出大段代码正文；代码写入文件，需要交付时由程序打包。
+9. 每个项目必须维护 DEVLOG.md，记录关键决策、修改、验证结果和遗留问题；不要等待用户提醒。`
 
 var vibeRequestElevationTool = map[string]any{
 	"type": "function",
@@ -35,6 +37,7 @@ var vibeRequestElevationTool = map[string]any{
 }
 
 type VibeSessionOptions struct {
+	UserID             string
 	Elevation          func(context.Context, string, string) (string, error)
 	AllowPrivileged    bool
 	Search             func(context.Context, string) (string, error)
@@ -76,8 +79,14 @@ func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSes
 	if err := shell.Validate(); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(workDir))
-	conversationID := fmt.Sprintf("vibe:%x", sum[:12])
+	conversationID := ""
+	if len(options) > 0 {
+		conversationID = strings.TrimSpace(options[0].UserID)
+	}
+	if conversationID == "" {
+		sum := sha256.Sum256([]byte(workDir))
+		conversationID = fmt.Sprintf("vibe:%x", sum[:12])
+	}
 	clone := NewHTTPAgent(HTTPAgentConfig{
 		Endpoint:              a.endpoint,
 		Protocol:              a.protocol,

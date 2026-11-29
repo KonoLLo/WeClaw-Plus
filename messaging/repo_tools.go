@@ -375,7 +375,7 @@ func (h *vibeRepoHandler) TestRun(ctx context.Context, command string) (string, 
 	if err := shell.Validate(); err != nil {
 		return "", err
 	}
-	out, err := shell.RunFor(ctx, "vibe:"+h.userID, command)
+	out, err := shell.RunFor(ctx, h.userID, command)
 	if err != nil {
 		if strings.TrimSpace(out) == "" {
 			return "", err

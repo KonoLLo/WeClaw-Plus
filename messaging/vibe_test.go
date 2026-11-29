@@ -117,6 +117,31 @@ func TestVibeQuotaGateRejectsProjectBeforeCreatingFiles(t *testing.T) {
 	}
 }
 
+func TestVibeInitDevlogCreatesProjectContext(t *testing.T) {
+	root := t.TempDir()
+	task := &vibeTask{meta: vibeProjectMeta{
+		ID:          "p1",
+		Name:        "demo",
+		Requirement: "创建一个待办工具",
+		WorkDir:     root,
+		CreatedAt:   time.Now(),
+	}}
+	manager := &VibeManager{}
+	if err := manager.initDevlog(task); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "DEVLOG.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	for _, want := range []string{"# demo · DEVLOG", "项目 ID：p1", "## 原始需求", "创建一个待办工具", "## 执行记录", "项目创建"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("DEVLOG missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestVibeProjectShellUsesScopedQuotaUser(t *testing.T) {
 	manager := &VibeManager{}
 	calls := 0
@@ -127,7 +152,7 @@ func TestVibeProjectShellUsesScopedQuotaUser(t *testing.T) {
 		}
 		return nil
 	})
-	if err := manager.newShell(scopedU1, t.TempDir()).QuotaChecker("vibe-init"); err != nil {
+	if err := manager.newShell(scopedU1, t.TempDir()).QuotaChecker(scopedU1); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {

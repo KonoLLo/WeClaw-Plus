@@ -749,9 +749,12 @@ func (m *VibeManager) startProject(ctx context.Context, client *ilink.Client, ms
 	if err := m.saveActiveProject(userID, id); err != nil {
 		log.Printf("[vibe] save current project failed for %s: %v", userID, err)
 	}
-	m.appendDevlog(task, "## 原始需求\n\n"+requirement)
+	if err := m.initDevlog(task); err != nil {
+		m.failTask(task, "DEVLOG.md 初始化失败："+err.Error())
+		return
+	}
 	gitShell := m.newShell(userID, workDir)
-	if _, err := gitShell.RunFor(ctx, "vibe-init", "git init -q"); err != nil {
+	if _, err := gitShell.RunFor(ctx, userID, "git init -q"); err != nil {
 		log.Printf("[vibe] git init failed for %s: %v", msg.FromUserID, err)
 		_ = SendTextReply(ctx, client, msg.FromUserID, "项目初始化失败："+err.Error(), msg.ContextToken, clientID)
 	}
@@ -1335,7 +1338,7 @@ func (m *VibeManager) undoTask(ctx context.Context, client *ilink.Client, msg il
 	workDir := task.meta.WorkDir
 	task.mu.Unlock()
 	shell := m.newShell(userID, workDir)
-	out, err := shell.RunFor(ctx, "vibe-undo:"+userID, "git revert --no-edit HEAD")
+	out, err := shell.RunFor(ctx, userID, "git revert --no-edit HEAD")
 	if err != nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "撤销失败："+err.Error()+"\n"+out, msg.ContextToken, clientID)
 		return
@@ -1577,6 +1580,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 		}
 	}
 	session, err := factory.NewVibeSession(workDir, m.shellUserFor(userID), agent.VibeSessionOptions{
+		UserID: userID,
 		Elevation: func(ctx context.Context, command, reason string) (string, error) {
 			return m.requestElevation(ctx, task, command, reason)
 		},
@@ -1690,7 +1694,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 			m.failTask(task, "验证前存储门控拒绝："+err.Error())
 			return
 		}
-		out, err := shell.RunFor(ctx, "vibe:"+userID, command)
+		out, err := shell.RunFor(ctx, userID, command)
 		m.recordVerify(task, command, err)
 		m.appendDevlog(task, "## 验证\n\n```text\n$ "+command+"\n"+out+"\n```")
 		if err == nil {
@@ -1724,7 +1728,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 				m.failTask(task, "修复后验证前存储门控拒绝："+err.Error())
 				return
 			}
-			out, err = shell.RunFor(ctx, "vibe:"+userID, command)
+			out, err = shell.RunFor(ctx, userID, command)
 			m.recordVerify(task, command, err)
 			m.appendDevlog(task, "## 修复后验证\n\n```text\n$ "+command+"\n"+out+"\n```")
 			if err == nil {
@@ -1965,7 +1969,7 @@ func (m *VibeManager) checkpoint(ctx context.Context, userID, workDir string, sh
 	if _, err := exec.LookPath("git"); err != nil {
 		return "", fmt.Errorf("git 不可用，跳过检查点")
 	}
-	if _, err := shell.RunFor(ctx, "vibe-checkpoint", "git add -A && (git diff --cached --quiet || git -c user.name=WeClaw -c user.email=weclaw@localhost commit -m \"vibe checkpoint\")"); err != nil {
+	if _, err := shell.RunFor(ctx, userID, "git add -A && (git diff --cached --quiet || git -c user.name=WeClaw -c user.email=weclaw@localhost commit -m \"vibe checkpoint\")"); err != nil {
 		return "", err
 	}
 	return gitOutputAs(ctx, workDir, m.shellUserFor(userID), "rev-parse", "HEAD")
@@ -2140,6 +2144,15 @@ func (m *VibeManager) saveMeta(task *vibeTask) {
 	if err := atomicfile.WriteFile(filepath.Join(workDir, "project.json"), data, 0o600); err != nil {
 		log.Printf("[vibe] failed to save project metadata: %v", err)
 	}
+}
+
+func (m *VibeManager) initDevlog(task *vibeTask) error {
+	task.mu.Lock()
+	meta := task.meta
+	task.mu.Unlock()
+	content := fmt.Sprintf("# %s · DEVLOG\n\n- 项目 ID：%s\n- 创建时间：%s\n\n## 原始需求\n\n%s\n\n## 执行记录\n\n- %s 项目创建，等待生成方案。\n",
+		meta.Name, meta.ID, meta.CreatedAt.Format(time.RFC3339), meta.Requirement, time.Now().Format(time.RFC3339))
+	return writeVibeProjectFile(meta.WorkDir, "DEVLOG.md", []byte(content))
 }
 
 func (m *VibeManager) appendDevlog(task *vibeTask, text string) {
