@@ -42,6 +42,30 @@ func TestVibeProjectDirsAreAccountScoped(t *testing.T) {
 	}
 }
 
+func TestVibeArtifactManagerRestoresOwnerProjectRoot(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "project-a")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(vibeProjectMeta{ID: "a", UserID: scopedU1, Status: "paused", WorkDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "project.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	artifacts := NewArtifactManager(nil, nil)
+	manager := &VibeManager{cfg: config.VibeConfig{Root: root}}
+	manager.SetArtifactManager(artifacts)
+	if got := artifacts.allowedRoots(scopedU1); len(got) == 0 || got[len(got)-1] != dir {
+		t.Fatalf("owner project root missing: %v", got)
+	}
+	if got := artifacts.allowedRoots("account:1/user:other"); len(got) != 1 {
+		t.Fatalf("project root leaked to another user: %v", got)
+	}
+}
+
 func TestVibeProjectReadsRejectSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "secret.txt")

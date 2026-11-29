@@ -48,6 +48,29 @@ func TestArtifactCleanIsUserScoped(t *testing.T) {
 	}
 }
 
+func TestArtifactUserRootsAreIsolated(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root := t.TempDir()
+	path := filepath.Join(root, "vibe-output.txt")
+	if err := os.WriteFile(path, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewArtifactManager(db, nil)
+	firstUser := store.ScopedUserID(1, "u1")
+	secondUser := store.ScopedUserID(1, "u2")
+	manager.AddRootsForUser(firstUser, root)
+	if _, err := manager.Register(firstUser, path, "vibe", ""); err != nil {
+		t.Fatalf("owner should register project artifact: %v", err)
+	}
+	if _, err := manager.Register(secondUser, path, "vibe", ""); err == nil || !strings.Contains(err.Error(), "不在允许") {
+		t.Fatalf("another user must not register the same project path: %v", err)
+	}
+}
+
 func TestArtifactImportUsesPerUserDirectory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

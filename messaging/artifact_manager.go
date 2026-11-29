@@ -22,17 +22,18 @@ import (
 )
 
 type ArtifactManager struct {
-	db      *store.DB
-	storage *storage.Manager
-	mu      sync.Mutex
-	roots   []string
+	db        *store.DB
+	storage   *storage.Manager
+	mu        sync.Mutex
+	roots     []string
+	userRoots map[string][]string
 }
 
 func NewArtifactManager(db *store.DB, roots []string) *ArtifactManager {
 	if len(roots) == 0 {
 		roots = []string{DefaultAttachmentWorkspace()}
 	}
-	return &ArtifactManager{db: db, roots: append([]string(nil), roots...)}
+	return &ArtifactManager{db: db, roots: append([]string(nil), roots...), userRoots: make(map[string][]string)}
 }
 
 var artifactUUIDPrefix = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_`)
@@ -86,6 +87,18 @@ func (m *ArtifactManager) AddRoots(roots ...string) {
 	m.mu.Unlock()
 }
 
+func (m *ArtifactManager) AddRootsForUser(userID string, roots ...string) {
+	if m == nil || strings.TrimSpace(userID) == "" || len(roots) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.userRoots == nil {
+		m.userRoots = make(map[string][]string)
+	}
+	m.userRoots[userID] = append(m.userRoots[userID], roots...)
+}
+
 func (m *ArtifactManager) SetStorageManager(manager *storage.Manager) {
 	if m == nil {
 		return
@@ -112,10 +125,12 @@ func (m *ArtifactManager) checkQuota(userID string) error {
 	return wrapQuotaError(manager.CheckWrite(accountID, 0))
 }
 
-func (m *ArtifactManager) allowedRoots() []string {
+func (m *ArtifactManager) allowedRoots(userID string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]string(nil), m.roots...)
+	roots := append([]string(nil), m.roots...)
+	roots = append(roots, m.userRoots[userID]...)
+	return roots
 }
 
 func (m *ArtifactManager) Register(userID, filePath, source, taskID string) (store.Artifact, error) {
@@ -129,7 +144,7 @@ func (m *ArtifactManager) Register(userID, filePath, source, taskID string) (sto
 	if err != nil {
 		return store.Artifact{}, err
 	}
-	if !isAllowedAttachmentPath(filePath, m.allowedRoots()) {
+	if !isAllowedAttachmentPath(filePath, m.allowedRoots(userID)) {
 		return store.Artifact{}, fmt.Errorf("文件不在允许的产出物目录中")
 	}
 	info, err := os.Lstat(filePath)

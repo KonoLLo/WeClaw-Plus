@@ -181,6 +181,19 @@ func (m *VibeManager) SetKnowledgeManager(manager *KnowledgeManager) {
 
 func (m *VibeManager) SetArtifactManager(manager *ArtifactManager) {
 	m.artifacts = manager
+	if manager == nil {
+		return
+	}
+	for _, dir := range m.projectDirs("") {
+		data, err := readVibeProjectFile(dir)
+		if err != nil {
+			continue
+		}
+		var meta vibeProjectMeta
+		if json.Unmarshal(data, &meta) == nil && meta.UserID != "" {
+			manager.AddRootsForUser(meta.UserID, dir)
+		}
+	}
 }
 
 func (m *VibeManager) SetLatestZipProvider(provider func(string) (string, string, bool)) {
@@ -741,6 +754,9 @@ func (m *VibeManager) startProject(ctx context.Context, client *ilink.Client, ms
 	if err := agent.PrepareShellDirectory(m.shellUserFor(userID), workDir); err != nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "项目目录创建失败："+err.Error(), msg.ContextToken, clientID)
 		return
+	}
+	if m.artifacts != nil {
+		m.artifacts.AddRootsForUser(userID, workDir)
 	}
 	now := time.Now()
 	meta := vibeProjectMeta{ID: id, UserID: userID, Name: name, Requirement: requirement, Status: "planning", WorkDir: workDir, CreatedAt: now, UpdatedAt: now}

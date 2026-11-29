@@ -2,7 +2,7 @@
 
 本文是 [README](README.md) 的进阶文档，详细说明各功能的配置、命令、边界与排障。项目全称为 **WeClaw·Plus**，GitHub 仓库 slug 为 `WeClaw-Plus`，安装后的命令仍为 `weclaw`。
 
-本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.4.3**。
+本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.4.4**。
 
 **这是个人定制 fork，不是上游官方版本。**
 - 升级只用 `weclaw upgrade`：它已改为从本仓库的最新 Release 下载，不会切回官方版。不要执行上游一键安装脚本，也不要手动下载官方二进制覆盖。
@@ -46,11 +46,11 @@
 ### 用发行版（Linux）
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.3/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.3/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.4/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.4/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
-weclaw version    # 应显示 1.4.3
+weclaw version    # 应显示 1.4.4
 weclaw login      # 微信扫码
 weclaw start -f   # 前台试跑
 ```
@@ -76,7 +76,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.3" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.4" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -682,7 +682,7 @@ weclaw upgrade
 ```
 
 - 升级前确认当前启动环境仍注入 `WECLAW_API_TOKEN`；新版缺少 Token 会拒绝启动，systemd 可能反复重启。
-- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.4.3 或更新版本，之后内置升级器恢复正常。
+- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.4.4 或更新版本，之后内置升级器恢复正常。
 - 从本仓库最新 Release（<https://github.com/KonoLLo/WeClaw-Plus/releases/latest>）下载对应平台的二进制并原地替换；会先比较版本号，本地比 Release 新时不动。
 - Linux + systemd：检测到 `weclaw` 服务在跑会自动 `systemctl restart weclaw`；前台或其他方式启动的，升级后自己重启。
 - Windows：在解压目录运行 `WeClaw-Plus_windows_amd64.exe upgrade`，完成后关闭机器人窗口、重新双击即可。
@@ -692,7 +692,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.3" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.4" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
