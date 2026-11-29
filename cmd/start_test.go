@@ -63,22 +63,27 @@ func TestKeyForGeneratorEndpoint(t *testing.T) {
 	}
 }
 
-func TestReleaseWorkflowBuildsDocumentedArchives(t *testing.T) {
+func TestReleaseWorkflowBuildsDocumentedBinaries(t *testing.T) {
 	workflow, err := os.ReadFile("../.github/workflows/release.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(workflow)
-	for _, want := range []string{"needs: test", "go-version: '1.25'", "go test ./...", "go vet ./...", "WeClaw-Plus_${VERSION}", "weclaw_${{ matrix.goos }}", "workflow_dispatch", "github.event.inputs.tag"} {
+	for _, want := range []string{"needs: test", "go-version: '1.25'", "go test ./...", "go vet ./...", "BINARY=\"WeClaw-Plus_", "go build", ".sha256", "workflow_dispatch", "github.event.inputs.tag"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("release workflow missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"tar -czf", "zip -q", "LEGACY=", "weclaw_${{ matrix.goos }}", "checksums.txt"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("release workflow still contains %q", forbidden)
 		}
 	}
 	readme, err := os.ReadFile("../README.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"WeClaw-Plus_1.4.2_linux_amd64.tar.gz", "WeClaw-Plus_1.4.2_windows_amd64.zip", "KonoLLo × QoderCN", "个人定制版", "Fork 后启用 Actions", "gh workflow run Release"} {
+	for _, want := range []string{"WeClaw-Plus_linux_amd64", "WeClaw-Plus_windows_amd64.exe", "KonoLLo × QoderCN", "个人定制版", "Fork 后启用 Actions", "gh workflow run Release"} {
 		if !strings.Contains(string(readme), want) {
 			t.Fatalf("README missing documented item %q", want)
 		}

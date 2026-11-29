@@ -11,7 +11,7 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.4.2** · 许可证：[MIT](LICENSE)
+> 当前版本：**1.4.3** · 许可证：[MIT](LICENSE)
 
 ## 项目简介
 
@@ -57,14 +57,16 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-tar -xzf WeClaw-Plus_1.4.2_linux_amd64.tar.gz
-sudo install -m 0755 weclaw /usr/local/bin/weclaw
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.3/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.3/WeClaw-Plus_linux_amd64.sha256
+sha256sum -c WeClaw-Plus_linux_amd64.sha256
+sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
 weclaw login
 weclaw start -f
 ```
 
-Windows：解压 `WeClaw-Plus_1.4.2_windows_amd64.zip`，双击 `WeClaw-Plus_windows_amd64.exe` 即可启动；命令行用法：
+Windows：下载 `WeClaw-Plus_windows_amd64.exe` 和同名 `.sha256`，先用 `Get-FileHash` 或 `certutil -hashfile` 核对 SHA256，再双击 exe 或运行：
 
 ```bat
 WeClaw-Plus_windows_amd64.exe version
@@ -93,7 +95,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.2" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.3" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -145,17 +147,13 @@ weclaw start -f   # 前台运行，便于查看日志
 
 ## 发行资产与升级
 
-新版发行资产使用 `WeClaw-Plus` 前缀：
+Release 只提供 `WeClaw-Plus` 裸二进制及必需的逐文件 `.sha256` 校验文件，不再提供完整包、旧名别名或汇总校验文件。
 
 | 资产 | 用途 |
 | --- | --- |
-| `WeClaw-Plus_<version>_linux_amd64.tar.gz` | Linux 完整包 |
-| `WeClaw-Plus_<version>_windows_amd64.zip` | Windows 完整包 |
-| `WeClaw-Plus_linux_amd64` | Linux 裸二进制（升级/安装） |
-| `WeClaw-Plus_windows_amd64.exe` | Windows 裸二进制（升级/安装） |
-| `WeClaw-Plus_checksums.txt` | 全资产 SHA256 |
-
-为兼容旧安装器和已部署版本，Release 同时保留 `weclaw_linux_amd64`、`weclaw_windows_amd64.exe` 及其 `.sha256` 别名。
+| `WeClaw-Plus_<goos>_<goarch>` | Linux/macOS 裸二进制 |
+| `WeClaw-Plus_windows_<goarch>.exe` | Windows 裸二进制 |
+| 同名 `.sha256` | 升级器和安装脚本的完整性校验 |
 
 升级：
 
@@ -165,14 +163,14 @@ weclaw upgrade
 
 升级器从本仓库最新 Release 下载，先比较版本，再校验 SHA256、备份二进制和数据库；systemd 模式下自动重启，失败自动恢复旧版本。
 
-> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.4.2 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
+> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.4.3 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
 
 ## GitHub Actions
 
 仓库自带两套工作流：
 
 - `.github/workflows/ci.yml`：分支推送或 Pull Request 时运行 `go build`、`go test`、`go vet`，并生成预发布构建。
-- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Linux/Windows/macOS 的 amd64/arm64 产物，生成 `.sha256` 和 `WeClaw-Plus_checksums.txt`，并创建 GitHub Release。
+- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Linux/Windows/macOS 的 amd64/arm64 裸二进制，为每个文件生成 `.sha256`，并创建 GitHub Release。
 
 ### Fork 后启用 Actions
 
@@ -192,17 +190,17 @@ git push origin your-branch
 发布构建：
 
 ```bash
-git tag -a v1.4.2 -m "WeClaw·Plus 1.4.2"
-git push origin v1.4.2
+git tag -a v1.4.3 -m "WeClaw·Plus 1.4.3"
+git push origin v1.4.3
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.2
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.3
 ```
 
-手动运行前，目标标签必须已经存在。示例中的 `v1.4.2` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
+手动运行前，目标标签必须已经存在。示例中的 `v1.4.3` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
 
 ### 排障
 
@@ -211,7 +209,7 @@ gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.
 - **没有权限创建 Release**：确认工作流权限允许写入，且仓库 Actions 未被组织策略禁用。
 - **只想构建、不发布**：使用 CI 工作流的 Artifact，或 Fork 后不推送 `v*` 标签，只在 Actions 页面手动运行并下载产物。
 
-v1.4.2 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
+v1.4.3 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
 
 ## 文档
 

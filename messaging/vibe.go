@@ -539,8 +539,7 @@ func (m *VibeManager) handleVibeCommand(ctx context.Context, client *ilink.Clien
 	case "reorder":
 		m.reorderTask(ctx, client, msg, task, trimmed, clientID)
 	default:
-		requirement := strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
-		requirement = strings.TrimSpace(strings.TrimPrefix(requirement, fields[1]))
+		requirement := vibeCommandRequirement(trimmed)
 		if requirement == "" {
 			_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/vibe <需求>", msg.ContextToken, clientID)
 			return true
@@ -548,6 +547,14 @@ func (m *VibeManager) handleVibeCommand(ctx context.Context, client *ilink.Clien
 		m.startProject(ctx, client, msg, requirement, clientID, accountID, defaultAgent)
 	}
 	return true
+}
+
+func vibeCommandRequirement(trimmed string) string {
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
 }
 
 func (m *VibeManager) currentTask(userID string) *vibeTask {

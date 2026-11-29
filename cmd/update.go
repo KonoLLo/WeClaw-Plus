@@ -29,10 +29,7 @@ func releaseAssetFilenames(goos, goarch string) []string {
 	if goos == "windows" {
 		suffix = ".exe"
 	}
-	return []string{
-		fmt.Sprintf("WeClaw-Plus_%s_%s%s", goos, goarch, suffix),
-		fmt.Sprintf("weclaw_%s_%s%s", goos, goarch, suffix),
-	}
+	return []string{fmt.Sprintf("WeClaw-Plus_%s_%s%s", goos, goarch, suffix)}
 }
 
 func init() {
@@ -85,8 +82,7 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Current: %s -> Latest: %s (github.com/%s)\n", Version, latest, githubRepo)
 
-	// 2. Download new binary. Prefer the WeClaw-Plus asset name and fall back
-	// to the legacy name so old releases and old clients keep upgrading.
+	// 2. Download the WeClaw-Plus bare binary and its required checksum sidecar.
 	goos := runtime.GOOS
 	goarch := runtime.GOARCH
 	var (

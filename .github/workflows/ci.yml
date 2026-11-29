@@ -72,17 +72,13 @@ jobs:
           EXT=""
           if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
           BINARY="WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}${EXT}"
-          LEGACY="weclaw_${{ matrix.goos }}_${{ matrix.goarch }}${EXT}"
           go build -trimpath -ldflags="-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=${{ steps.version.outputs.version }}" \
             -o "$BINARY" .
-          cp "$BINARY" "$LEGACY"
 
       - uses: actions/upload-artifact@v4
         with:
           name: WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}
-          path: |
-            WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}*
-            weclaw_${{ matrix.goos }}_${{ matrix.goarch }}*
+          path: WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}*
 
   publish:
     needs: build
@@ -96,10 +92,7 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: |
-          assets=(WeClaw-Plus_* weclaw_*)
-          sha256sum "${assets[@]}" > WeClaw-Plus_checksums.txt
-          cp WeClaw-Plus_checksums.txt checksums.txt
-          for file in "${assets[@]}"; do
+          for file in WeClaw-Plus_*; do
             sha256sum "$file" > "$file.sha256"
           done
 
@@ -127,10 +120,7 @@ jobs:
           name: ${{ steps.tag.outputs.name }}
           prerelease: true
           target_commitish: ${{ github.sha }}
-          files: |
-            dist/WeClaw-Plus_*
-            dist/weclaw_*
-            dist/checksums.txt
+          files: dist/WeClaw-Plus_*
           body: |
             Pre-release build from `${{ github.ref_name }}` branch.
             Commit: ${{ github.sha }}

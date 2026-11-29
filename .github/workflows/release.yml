@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish, for example v1.4.2'
+        description: 'Release tag to build and publish, for example v1.4.3'
         required: true
 
 permissions:
@@ -64,24 +64,12 @@ jobs:
           if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
           VERSION="${RELEASE_TAG#v}"
           BINARY="WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}${EXT}"
-          LEGACY="weclaw_${{ matrix.goos }}_${{ matrix.goarch }}${EXT}"
           go build -trimpath -ldflags="-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=${VERSION}" -o "$BINARY" .
-          cp "$BINARY" "$LEGACY"
-          mkdir package
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            cp "$BINARY" package/
-            (cd package && zip -q "../WeClaw-Plus_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" "$BINARY")
-          else
-            cp "$BINARY" package/weclaw
-            tar -czf "WeClaw-Plus_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" -C package weclaw
-          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}
-          path: |
-            WeClaw-Plus_*
-            weclaw_*
+          path: WeClaw-Plus_*
 
   release:
     needs: build
@@ -95,10 +83,7 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: |
-          assets=(WeClaw-Plus_* weclaw_*)
-          sha256sum "${assets[@]}" > WeClaw-Plus_checksums.txt
-          cp WeClaw-Plus_checksums.txt checksums.txt
-          for file in "${assets[@]}"; do
+          for file in WeClaw-Plus_*; do
             sha256sum "$file" > "$file.sha256"
           done
 
@@ -107,7 +92,4 @@ jobs:
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
-          files: |
-            dist/WeClaw-Plus_*
-            dist/weclaw_*
-            dist/checksums.txt
+          files: dist/WeClaw-Plus_*

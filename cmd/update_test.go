@@ -11,17 +11,17 @@ import (
 	"testing"
 )
 
-func TestReleaseAssetFilenamesPreferPlusAndKeepLegacyAlias(t *testing.T) {
+func TestReleaseAssetFilenamesUseBarePlusBinary(t *testing.T) {
 	for _, test := range []struct {
 		goos string
-		want []string
+		want string
 	}{
-		{goos: "linux", want: []string{"WeClaw-Plus_linux_amd64", "weclaw_linux_amd64"}},
-		{goos: "windows", want: []string{"WeClaw-Plus_windows_amd64.exe", "weclaw_windows_amd64.exe"}},
+		{goos: "linux", want: "WeClaw-Plus_linux_amd64"},
+		{goos: "windows", want: "WeClaw-Plus_windows_amd64.exe"},
 	} {
 		got := releaseAssetFilenames(test.goos, "amd64")
-		if len(got) != len(test.want) || got[0] != test.want[0] || got[1] != test.want[1] {
-			t.Fatalf("releaseAssetFilenames(%q)=%v, want %v", test.goos, got, test.want)
+		if len(got) != 1 || got[0] != test.want {
+			t.Fatalf("releaseAssetFilenames(%q)=%v, want [%s]", test.goos, got, test.want)
 		}
 	}
 }
@@ -64,7 +64,7 @@ func TestDownloadLimitedFile(t *testing.T) {
 func TestDownloadChecksum(t *testing.T) {
 	sum := sha256.Sum256([]byte("binary"))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s  weclaw_linux_amd64\n", hex.EncodeToString(sum[:]))
+		fmt.Fprintf(w, "%s  WeClaw-Plus_linux_amd64\n", hex.EncodeToString(sum[:]))
 	}))
 	defer server.Close()
 	got, err := downloadChecksum(server.URL)

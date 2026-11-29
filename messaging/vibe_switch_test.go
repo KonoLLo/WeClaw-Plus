@@ -68,6 +68,18 @@ func writeVibeProject(t *testing.T, root, dir, id, userID, status string) string
 	return path
 }
 
+func TestVibeCommandRequirementPreservesChineseSingleToken(t *testing.T) {
+	for input, want := range map[string]string{
+		"/vibe 创建另一个测试项目":     "创建另一个测试项目",
+		"/vibe 做一个 Python 工具": "做一个 Python 工具",
+		"/vibe":               "",
+	} {
+		if got := vibeCommandRequirement(input); got != want {
+			t.Fatalf("vibeCommandRequirement(%q)=%q, want %q", input, got, want)
+		}
+	}
+}
+
 func TestVibeUserLocksAreIndependent(t *testing.T) {
 	manager := &VibeManager{}
 	unlockFirst := manager.lockUser(scopedU1)
