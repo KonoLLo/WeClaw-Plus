@@ -205,7 +205,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o wec
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o weclaw.exe .
 ```
 
-Release 由 GitHub Actions 在推送 `v*` 标签时构建多平台产物、生成 SHA256 并创建 Release。
+仓库配置了 GitHub Actions Release 工作流（`.github/workflows/release.yml`），设计为推送 `v*` 标签时构建多平台产物、生成 SHA256 并创建 Release；v1.4.1 发行包同时提供了等价的本地构建与手动发布路径。
 
 ## 上游与致谢
 
