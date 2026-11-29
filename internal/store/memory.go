@@ -82,6 +82,66 @@ func (d *DB) ReplaceMemoryEntries(userID string, entries []MemoryEntry) error {
 	return nil
 }
 
+// SyncMemoryEntries upserts the given entries and removes only the IDs the
+// caller explicitly deleted. Replacing the whole user's set silently dropped
+// notes written by another process (CLI vs. daemon) from a stale snapshot.
+func (d *DB) SyncMemoryEntries(userID string, entries []MemoryEntry, removedIDs []int64) ([]MemoryEntry, error) {
+	accountID, err := scopedAccountID(userID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("开始记忆事务失败：%w", err)
+	}
+	defer tx.Rollback()
+	saved := append([]MemoryEntry(nil), entries...)
+	stmt, err := tx.Prepare(`INSERT INTO memory_entries(account_id, id, user_id, text, source, category, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET text=excluded.text, source=excluded.source,
+			category=excluded.category, updated_at=excluded.updated_at
+		WHERE memory_entries.account_id=excluded.account_id AND memory_entries.user_id=excluded.user_id`)
+	if err != nil {
+		return nil, fmt.Errorf("准备记忆写入失败：%w", err)
+	}
+	defer stmt.Close()
+	for i := range saved {
+		entry := &saved[i]
+		var updatedAt any
+		if entry.UpdatedAt != nil {
+			updatedAt = unixTime(*entry.UpdatedAt)
+		}
+		if entry.ID <= 0 {
+			// Let SQLite assign the ID: two processes starting from the same
+			// max(id) would otherwise collide and overwrite each other's note.
+			res, err := tx.Exec(`INSERT INTO memory_entries(account_id, user_id, text, source, category, created_at, updated_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?)`,
+				accountID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt)
+			if err != nil {
+				return nil, fmt.Errorf("写入记忆失败：%w", err)
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				return nil, fmt.Errorf("读取记忆编号失败：%w", err)
+			}
+			entry.ID = id
+			continue
+		}
+		if _, err := stmt.Exec(accountID, entry.ID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt); err != nil {
+			return nil, fmt.Errorf("写入记忆失败：%w", err)
+		}
+	}
+	for _, id := range removedIDs {
+		if _, err := tx.Exec(`DELETE FROM memory_entries WHERE account_id=? AND user_id=? AND id=?`, accountID, userID, id); err != nil {
+			return nil, fmt.Errorf("删除记忆失败：%w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交记忆事务失败：%w", err)
+	}
+	return saved, nil
+}
+
 func (d *DB) CountMemoryEntries() (int, error) {
 	var count int
 	err := d.db.QueryRow(`SELECT COUNT(*) FROM memory_entries`).Scan(&count)

@@ -55,7 +55,8 @@ func (h *Handler) AccountPolicy() AccountPolicy {
 func (h *Handler) blockedFeature(text string) string {
 	policy := h.AccountPolicy()
 	trimmed := normalizeBridgeCommand(text)
-	if (trimmed == "/vibe" || strings.HasPrefix(trimmed, "/vibe ")) && !policy.CanVibe() {
+	command, _ := splitBridgeCommand(trimmed)
+	if strings.EqualFold(command, "/vibe") && !policy.CanVibe() {
 		return "Vibe"
 	}
 	if _, ok := detectImageRequest(textWithoutSize(trimmed)); ok && !policy.CanImage() {

@@ -253,33 +253,61 @@ func downloadCDNBytes(ctx context.Context, rawURL string) ([]byte, error) {
 	return data, nil
 }
 
-// readAllWithIdleTimeout aborts a stalled response body. Closing the body on
-// timeout also releases the read goroutine.
+// readAllWithIdleTimeout aborts a stalled response body. The timer resets on
+// every successful read, so a slow but steady download is not cut off by a
+// total-duration limit.
 func readAllWithIdleTimeout(body io.ReadCloser, idle time.Duration) ([]byte, error) {
 	type readResult struct {
 		data []byte
 		err  error
 	}
+	activity := make(chan struct{}, 1)
 	done := make(chan readResult, 1)
 	go func() {
-		data, err := io.ReadAll(io.LimitReader(body, mediaDownloadMaxBytes+1))
-		done <- readResult{data: data, err: err}
+		var buf bytes.Buffer
+		chunk := make([]byte, 32*1024)
+		for {
+			n, err := body.Read(chunk)
+			if n > 0 {
+				if buf.Len()+n > mediaDownloadMaxBytes {
+					done <- readResult{err: fmt.Errorf("媒体文件超过 %d 字节上限", mediaDownloadMaxBytes)}
+					return
+				}
+				buf.Write(chunk[:n])
+				select {
+				case activity <- struct{}{}:
+				default:
+				}
+			}
+			if err != nil {
+				if err == io.EOF {
+					done <- readResult{data: buf.Bytes()}
+					return
+				}
+				done <- readResult{err: err}
+				return
+			}
+		}
 	}()
 
 	timer := time.NewTimer(idle)
 	defer timer.Stop()
-	select {
-	case res := <-done:
-		if res.err != nil {
-			return nil, res.err
+	for {
+		select {
+		case res := <-done:
+			return res.data, res.err
+		case <-activity:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(idle)
+		case <-timer.C:
+			_ = body.Close()
+			return nil, fmt.Errorf("下载闲置超时（%s）", idle)
 		}
-		if len(res.data) > mediaDownloadMaxBytes {
-			return nil, fmt.Errorf("媒体文件超过 %d 字节上限", mediaDownloadMaxBytes)
-		}
-		return res.data, nil
-	case <-timer.C:
-		_ = body.Close()
-		return nil, fmt.Errorf("下载闲置超时（%s）", idle)
 	}
 }
 

@@ -256,6 +256,15 @@ func runStart(cmd *cobra.Command, args []string) error {
 		taskCenter.MarkInterrupted()
 		handler.SetTaskCenter(taskCenter)
 		checkpointManager = messaging.NewCheckpointManager(appStore)
+		if accountStorage != nil {
+			checkpointManager.SetQuotaChecker(func(userID string, bytes int64) error {
+				accountID, _, err := store.ParseScopedUserID(userID)
+				if err != nil {
+					return err
+				}
+				return accountStorage.CheckWrite(accountID, bytes)
+			})
+		}
 		if runtime.GOOS != "windows" {
 			checkpointManager.SetUserResolver(accountShellUser)
 		}
@@ -264,7 +273,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		handler.SetUsageStore(appStore)
 		knowledgeManager = messaging.NewKnowledgeManager(appStore)
 		handler.SetKnowledgeManager(knowledgeManager)
-		artifactManager = messaging.NewArtifactManager(appStore, append(append([]string(nil), officeRoots...), accountRoots...))
+		artifactManager = messaging.NewArtifactManager(appStore)
 		handler.SetArtifactManager(artifactManager)
 		messaging.InstallShellArtifactObserver(artifactManager)
 		if legacyPath, err := messaging.DefaultLegacyMemoryStorePath(); err == nil {
@@ -312,11 +321,12 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}
 	if appStore != nil && accountVault != nil {
 		if err := appStore.MigrateLegacyUserScopes(); err != nil {
+			// Keep the account namespace consistent even when migration fails:
+			// falling back to the raw user ID made every scoped write fail.
 			log.Printf("Warning: failed to migrate user namespaces: %v", err)
-		} else {
-			handler.SetAccountID(legacyDefaultAccountID)
-			log.Printf("[account] main handler stores conversation state under account %d", legacyDefaultAccountID)
 		}
+		handler.SetAccountID(legacyDefaultAccountID)
+		log.Printf("[account] main handler stores conversation state under account %d", legacyDefaultAccountID)
 	}
 	var vibeManager *messaging.VibeManager
 	if vibe, err := messaging.NewVibeManager(cfg.Vibe, cfg.ServerShell.User, webSearch); err != nil {
@@ -435,7 +445,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 							return 0, err
 						}
 					}
-					artifactManager.AddRoots(account.AccountRoot(registered.ID))
+					artifactManager.AddRootsForAccount(registered.ID, account.AccountRoot(registered.ID))
 					if officeEditor != nil {
 						officeEditor.AddRoots(account.AccountRoot(registered.ID))
 					}
@@ -507,6 +517,12 @@ func runStart(cmd *cobra.Command, args []string) error {
 			return ag
 		}
 		cronScheduler := messaging.NewCronScheduler(cronStore, firstClient, targetUser, mainAgent)
+		cronScheduler.SetScopeResolver(func(botID, rawUserID string) string {
+			if ref, ok := accountRuntimeBots(accountRuntimes)[botID]; ok {
+				return ref.handler.ScopedUser(rawUserID)
+			}
+			return handler.ScopedUser(rawUserID)
+		})
 		cronScheduler.SetRouteResolver(func(botID string) (*ilink.Client, func(string) agent.Agent, bool) {
 			if botID == firstClient.BotID() {
 				return firstClient, mainAgent, true
@@ -944,6 +960,7 @@ func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg
 		RPD:                 agCfg.RequestsPerDay,
 		MaxConcurrency:      agCfg.MaxConcurrency,
 		ModelLimits:         agCfg.ModelLimits,
+		ToolResultBudget:    agent.DefaultToolResultBudget,
 	})
 	log.Printf("[agent] created HTTP agent: %s (endpoint=%s, model=%s)", name, agCfg.Endpoint, agCfg.Model)
 	return ag

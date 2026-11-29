@@ -14,8 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -29,6 +31,7 @@ import (
 )
 
 var vibeErrorANSIPattern = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+var vibePythonModulePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
 
 type VibePlan struct {
 	Summary string   `json:"summary"`
@@ -54,6 +57,9 @@ type vibeProjectMeta struct {
 	LastVerifyExitCode *int           `json:"last_verify_exit_code,omitempty"`
 	ErrorCounts        map[string]int `json:"error_counts,omitempty"`
 	LastError          string         `json:"last_error"`
+	// RunEpoch increments on every new execution round. A goroutine that is
+	// still unwinding must not overwrite the state of a newer round.
+	RunEpoch int64 `json:"run_epoch,omitempty"`
 }
 
 type vibeElevation struct {
@@ -73,6 +79,7 @@ type vibeTask struct {
 	elevation    *vibeElevation
 	searchCalls  int
 	forcedSearch string
+	running      int32 // 1 while a runTask goroutine owns this task
 }
 
 type VibeManager struct {
@@ -89,6 +96,7 @@ type VibeManager struct {
 	legacyOwner        string
 	shellUserResolver  func(string) string
 	privilegedResolver func(string) bool
+	featureGate        func() bool
 	mu                 sync.Mutex
 	tasks              map[string]*vibeTask
 	userLocks          sync.Map
@@ -221,6 +229,32 @@ func (m *VibeManager) SetQuotaChecker(checker func(userID string, bytes int64) e
 	m.mu.Unlock()
 }
 
+// SetFeatureGate installs the account policy check used before a bare
+// confirmation advances an existing task.
+func (m *VibeManager) SetFeatureGate(gate func() bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.featureGate = gate
+	m.mu.Unlock()
+}
+
+func (m *VibeManager) vibeAllowed() bool {
+	if m == nil {
+		return true
+	}
+	m.mu.Lock()
+	gate := m.featureGate
+	m.mu.Unlock()
+	if gate == nil {
+		return true
+	}
+	return gate()
+}
+
+var vibeQuotaWarnOnce sync.Once
+
 func (m *VibeManager) checkQuota(userID string, bytes int64) error {
 	if m == nil {
 		return nil
@@ -229,6 +263,9 @@ func (m *VibeManager) checkQuota(userID string, bytes int64) error {
 	checker := m.quotaChecker
 	m.mu.Unlock()
 	if checker == nil {
+		vibeQuotaWarnOnce.Do(func() {
+			log.Printf("[vibe] 未配置存储配额检查，Vibe 写入不受配额限制")
+		})
 		return nil
 	}
 	return wrapQuotaError(checker(userID, bytes))
@@ -442,6 +479,9 @@ func (m *VibeManager) StartCleanup(ctx context.Context) {
 func (h *Handler) SetVibeManager(manager *VibeManager) {
 	h.vibe = manager
 	if manager != nil {
+		// Turning Vibe off must also stop existing tasks from being advanced by
+		// a bare 确认/同意, not just block new /vibe commands.
+		manager.SetFeatureGate(func() bool { return h.AccountPolicy().CanVibe() })
 		manager.SetQuotaChecker(func(userID string, bytes int64) error {
 			accountID, _, err := store.ParseScopedUserID(userID)
 			if err != nil {
@@ -483,6 +523,10 @@ func (m *VibeManager) HandleCommand(ctx context.Context, client *ilink.Client, m
 		if elevation != nil {
 			switch trimmed {
 			case "确认", "同意", "执行", "/vibe approve":
+				if !m.vibeAllowed() {
+					_ = SendTextReply(ctx, client, msg.FromUserID, "Vibe 功能未开启，无法批准特权命令。请联系管理员开启。", msg.ContextToken, clientID)
+					return true
+				}
 				m.resolveElevation(ctx, client, msg, task, true, clientID)
 				return true
 			case "拒绝", "取消", "不执行", "/vibe deny":
@@ -492,6 +536,10 @@ func (m *VibeManager) HandleCommand(ctx context.Context, client *ilink.Client, m
 		}
 		if status == "awaiting_confirmation" {
 			if trimmed == "确认" || trimmed == "确认执行" || trimmed == "同意" {
+				if !m.vibeAllowed() {
+					_ = SendTextReply(ctx, client, msg.FromUserID, "Vibe 功能未开启，请联系管理员开启。", msg.ContextToken, clientID)
+					return true
+				}
 				m.confirmTask(ctx, client, msg, task, clientID, defaultAgent)
 				return true
 			}
@@ -811,7 +859,7 @@ func (m *VibeManager) planTask(ctx context.Context, userID string, task *vibeTas
 		m.failTask(task, "当前助手不支持方案生成")
 		return
 	}
-	basePrompt := "你是项目规划器。根据用户需求输出严格 JSON，不要 Markdown。格式：{\"summary\":\"简短目标\",\"steps\":[\"步骤1\",\"步骤2\"],\"verify_commands\":[\"go test ./...\"]}。步骤数量由复杂度决定，不要为凑数拆分；验证命令只允许 go test/build/vet、npm/pnpm test/build、cargo test/build、pytest、git diff --check。用户需求：" + task.meta.Requirement
+	basePrompt := "你是项目规划器。根据用户需求输出严格 JSON，不要 Markdown。格式：{\"summary\":\"简短目标\",\"steps\":[\"步骤1\",\"步骤2\"],\"verify_commands\":[\"go test ./...\"]}。步骤数量由复杂度决定，不要为凑数拆分；验证命令只允许 go test/build/vet、npm/pnpm test/build、cargo test/build、pytest、python3 -m unittest、git diff --check。验证命令必须实际运行测试、构建或项目入口来验证步骤目标，不能只用 git diff --check 充当测试；git diff --check 只能作为额外格式检查。验证命令必须是目标环境已存在的命令；Python 项目优先使用 python3 -m unittest，不要默认 pytest。用户需求：" + task.meta.Requirement
 	prompt := basePrompt
 	var plan VibePlan
 	for attempt := 0; attempt < 3; attempt++ {
@@ -819,22 +867,26 @@ func (m *VibeManager) planTask(ctx context.Context, userID string, task *vibeTas
 		m.recordUsage(userID, defaultAgent.Info().Model, "vibe-plan", prompt, reply, 0, 0, err == nil)
 		if err != nil {
 			if ctx.Err() != nil {
-				m.recoverTaskAfterExit(ctx, task)
+				m.recoverPlanningAfterExit(ctx, task)
 				return
 			}
 			m.failTask(task, "方案生成失败："+err.Error())
 			return
 		}
 		if ctx.Err() != nil {
-			m.recoverTaskAfterExit(ctx, task)
+			m.recoverPlanningAfterExit(ctx, task)
 			return
 		}
 		plan, err = parseVibePlan(reply)
 		if err == nil {
-			break
+			if missing := unavailableVibeVerifyCommands(plan.Verify); len(missing) > 0 {
+				err = fmt.Errorf("验证命令不可用：%s", strings.Join(missing, "、"))
+			} else {
+				break
+			}
 		}
 		if attempt == 2 {
-			m.failTask(task, "方案生成失败：模型连续 3 次返回无效计划，请重试或换模型")
+			m.failTask(task, "方案生成失败：模型连续 3 次返回无效或不可执行的计划，请重试或换模型")
 			return
 		}
 		prompt = basePrompt + "\n\n上次方案解析失败：" + err.Error() + "\n上次输出片段（仅用于修正格式）：\n" + truncateRunes(reply, 600) + "\n请重新输出完整、严格的 JSON 方案，不要省略字段。"
@@ -845,7 +897,7 @@ func (m *VibeManager) planTask(ctx context.Context, userID string, task *vibeTas
 	task.mu.Lock()
 	if ctx.Err() != nil || task.meta.Status != "planning" {
 		task.mu.Unlock()
-		m.recoverTaskAfterExit(ctx, task)
+		m.recoverPlanningAfterExit(ctx, task)
 		return
 	}
 	task.meta.Plan = plan
@@ -985,6 +1037,7 @@ func (m *VibeManager) confirmTask(ctx context.Context, client *ilink.Client, msg
 		resumeFrom = task.meta.CurrentStep - 1
 	}
 	task.meta.Status = "executing"
+	task.meta.RunEpoch++
 	task.meta.UpdatedAt = time.Now()
 	task.client = client
 	task.msg = msg
@@ -1029,7 +1082,7 @@ func (m *VibeManager) RetryProject(ctx context.Context, client *ilink.Client, ms
 			existing.mu.Lock()
 			status := existing.meta.Status
 			existing.mu.Unlock()
-			if vibeStatusRunning(status) {
+			if vibeStatusRunning(status) || atomic.LoadInt32(&existing.running) == 1 {
 				_ = SendTextReply(ctx, client, msg.FromUserID, "当前项目正在运行，请先 /vibe pause 暂停或 /vibe stop 终止，再切换项目。", msg.ContextToken, clientID)
 				return true
 			}
@@ -1046,6 +1099,7 @@ func (m *VibeManager) RetryProject(ctx context.Context, client *ilink.Client, ms
 		runCtx, cancel := context.WithCancel(ctx)
 		task.mu.Lock()
 		task.meta.Status = "executing"
+		task.meta.RunEpoch++
 		task.meta.UpdatedAt = time.Now()
 		task.cancel = cancel
 		task.mu.Unlock()
@@ -1090,12 +1144,20 @@ func (m *VibeManager) retryTask(ctx context.Context, client *ilink.Client, msg i
 		_ = SendTextReply(ctx, client, msg.FromUserID, "当前项目状态为 "+status+"，不能重试。", msg.ContextToken, clientID)
 		return
 	}
+	if atomic.LoadInt32(&task.running) == 1 {
+		_ = SendTextReply(ctx, client, msg.FromUserID, "上一轮仍在退出，请稍后再试。", msg.ContextToken, clientID)
+		return
+	}
 	task.mu.Lock()
 	resumeFrom := task.meta.CurrentStep - 1
 	if resumeFrom < 0 {
 		resumeFrom = 0
 	}
+	// A manual retry is a fresh attempt: carrying the previous circuit-breaker
+	// counts over would trip on the first failure again.
+	task.meta.ErrorCounts = nil
 	task.meta.Status = "executing"
+	task.meta.RunEpoch++
 	task.meta.UpdatedAt = time.Now()
 	task.client = client
 	task.msg = msg
@@ -1436,24 +1498,37 @@ func (m *VibeManager) requestElevation(ctx context.Context, task *vibeTask, comm
 	_ = SendTextReply(ctx, task.client, task.msg.FromUserID,
 		fmt.Sprintf("Vibe 申请高权限操作：\n\n命令：%s\n原因：%s\n\n回复「确认」或「拒绝」（5 分钟有效）。", command, reason),
 		task.msg.ContextToken, task.clientID)
+	execute := func() (string, error) {
+		task.mu.Lock()
+		taskUserID := task.meta.UserID
+		taskWorkDir := task.meta.WorkDir
+		task.mu.Unlock()
+		shell := m.newShell(taskUserID, taskWorkDir)
+		shell.AllowPrivileged = m.canElevate(taskUserID)
+		if err := m.checkQuota(taskUserID, 0); err != nil {
+			return "", err
+		}
+		return shell.RunElevated(ctx, command)
+	}
 	select {
 	case approved := <-request.Reply:
 		if !approved {
 			return "", fmt.Errorf("用户拒绝高权限操作")
 		}
-		shell := m.newShell(task.meta.UserID, task.meta.WorkDir)
-		shell.AllowPrivileged = m.canElevate(task.meta.UserID)
-		if err := m.checkQuota(task.meta.UserID, 0); err != nil {
-			return "", err
-		}
-		out, err := shell.RunElevated(ctx, command)
-		if err != nil {
-			return out, err
-		}
-		return out, nil
+		return execute()
 	case <-ctx.Done():
 		return "", ctx.Err()
 	case <-time.After(5 * time.Minute):
+		// If the owner confirmed right at the deadline, honour it instead of
+		// reporting a timeout after already telling them "approved".
+		select {
+		case approved := <-request.Reply:
+			if approved {
+				return execute()
+			}
+			return "", fmt.Errorf("用户拒绝高权限操作")
+		default:
+		}
 		return "", fmt.Errorf("高权限审批超时")
 	}
 }
@@ -1525,11 +1600,25 @@ func (m *VibeManager) taskStopped(ctx context.Context, task *vibeTask) bool {
 	return task.meta.Status == "stopped"
 }
 
-func (m *VibeManager) recoverTaskAfterExit(ctx context.Context, task *vibeTask) {
+// recoverPlanningAfterExit snapshots the epoch so a planning goroutine that is
+// cancelled after a retry cannot overwrite the newer round.
+func (m *VibeManager) recoverPlanningAfterExit(ctx context.Context, task *vibeTask) {
+	task.mu.Lock()
+	epoch := task.meta.RunEpoch
+	task.mu.Unlock()
+	m.recoverTaskAfterExit(ctx, task, epoch)
+}
+
+func (m *VibeManager) recoverTaskAfterExit(ctx context.Context, task *vibeTask, runEpoch int64) {
 	if ctx.Err() == nil {
 		return
 	}
 	task.mu.Lock()
+	// A newer round owns the task now; this goroutine is just unwinding.
+	if task.meta.RunEpoch != runEpoch {
+		task.mu.Unlock()
+		return
+	}
 	if !vibeTerminalStatus(task.meta.Status) && task.meta.Status != "paused" {
 		task.meta.Status = "interrupted"
 		task.meta.UpdatedAt = time.Now()
@@ -1539,6 +1628,11 @@ func (m *VibeManager) recoverTaskAfterExit(ctx context.Context, task *vibeTask) 
 }
 
 func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask, defaultAgent agent.Agent, startStep int) {
+	if !atomic.CompareAndSwapInt32(&task.running, 0, 1) {
+		log.Printf("[vibe] duplicate run ignored (task already running)")
+		return
+	}
+	defer atomic.StoreInt32(&task.running, 0)
 	task.mu.Lock()
 	workDir := task.meta.WorkDir
 	plan := task.meta.Plan
@@ -1546,6 +1640,12 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	projectName := task.meta.Name
 	requirement := task.meta.Requirement
 	status := task.meta.Status
+	runEpoch := task.meta.RunEpoch
+	// Snapshot the delivery target: retry/confirm can rewrite these fields while
+	// this goroutine is still unwinding.
+	client := task.client
+	msg := task.msg
+	clientID := task.clientID
 	task.mu.Unlock()
 	if status == "stopped" {
 		return
@@ -1557,7 +1657,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, time.Duration(m.cfg.TimeoutMinutes)*time.Minute)
 	defer timeoutCancel()
 	ctx = agent.WithQuotaUserID(timeoutCtx, userID)
-	defer m.recoverTaskAfterExit(ctx, task)
+	defer m.recoverTaskAfterExit(ctx, task, runEpoch)
 	taskID := ""
 	if m.taskCenter != nil {
 		status := taskStatusSucceeded
@@ -1593,6 +1693,14 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	})
 	if !ok {
 		m.failTask(task, fmt.Sprintf("当前助手类型 %T 不支持 Vibe 执行", defaultAgent))
+		return
+	}
+	if err := m.ensureVibeVerifyCommands(ctx, task, defaultAgent); err != nil {
+		if ctx.Err() != nil {
+			m.recoverPlanningAfterExit(ctx, task)
+			return
+		}
+		m.failTask(task, "修正验证命令失败："+err.Error())
 		return
 	}
 	if m.cfg.WebSearch == "always" && strings.TrimSpace(requirement) != "" {
@@ -1643,7 +1751,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 		}
 		m.saveMeta(task)
 		m.appendDevlog(task, fmt.Sprintf("### 步骤 %d/%d：%s", i+1, len(plan.Steps), step))
-		_ = SendTextReply(ctx, task.client, task.msg.FromUserID, fmt.Sprintf("开始步骤 %d/%d：%s", i+1, len(plan.Steps), step), task.msg.ContextToken, task.clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("开始步骤 %d/%d：%s", i+1, len(plan.Steps), step), msg.ContextToken, clientID)
 		prompt := fmt.Sprintf("项目需求：%s\n\n当前步骤 %d/%d：%s\n\n请直接执行这一步，完成后简要汇报修改文件与验证结果。", task.meta.Requirement, i+1, len(plan.Steps), step)
 		if checkpointID, err := m.checkpoint(ctx, userID, workDir, shell); err != nil {
 			log.Printf("[vibe] checkpoint failed for %s: %v", userID, err)
@@ -1663,8 +1771,21 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 			return
 		}
 		if err != nil {
-			if errors.Is(err, agent.ErrModelRefusal) || errors.Is(err, agent.ErrNoToolCall) {
-				m.pauseTask(task, agent.VibeRefusalMessage(err))
+			if errors.Is(err, agent.ErrModelRefusal) || errors.Is(err, agent.ErrNoToolCall) || errors.Is(err, agent.ErrUnverifiedClaim) {
+				evidence, verified := m.runVibeVerifyEvidence(ctx, userID, shell, plan.Verify)
+				if m.taskStopped(ctx, task) {
+					return
+				}
+				if verified {
+					m.appendDevlog(task, "## 系统代跑验证\n\n助手本轮没有给出执行记录，系统直接运行验证命令并通过：\n\n```text\n"+evidence+"```")
+					_ = SendTextReply(ctx, client, msg.FromUserID, "助手这一步没有留下执行记录，系统已代为运行验证命令并通过，继续下一步。", msg.ContextToken, clientID)
+					continue
+				}
+				reason := agent.VibeRefusalMessage(err)
+				if detail := strings.TrimSpace(evidence); detail != "" {
+					reason += "\n系统代跑验证也未通过：" + truncateRunes(detail, 400)
+				}
+				m.pauseTask(task, reason)
 				return
 			}
 			if isVibeModelUnavailable(err) {
@@ -1679,7 +1800,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 				task.mu.Unlock()
 				m.saveMeta(task)
 				m.appendDevlog(task, "## 模型限流，任务暂停\n\n"+err.Error())
-				_ = SendTextReply(ctx, task.client, task.msg.FromUserID, "模型暂时不可用，Vibe 任务已暂停。请用 /model 切换模型或稍后回复 /vibe confirm 继续。", task.msg.ContextToken, task.clientID)
+				_ = SendTextReply(ctx, client, msg.FromUserID, "模型暂时不可用，Vibe 任务已暂停。请用 /model 切换模型或稍后回复 /vibe confirm 继续。", msg.ContextToken, clientID)
 				return
 			}
 			if m.circuitBreakerTripped(task, fmt.Sprintf("步骤%d", i+1), "", err) {
@@ -1706,20 +1827,25 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	task.meta.UpdatedAt = time.Now()
 	task.mu.Unlock()
 	m.saveMeta(task)
+	skippedVerify := 0
 	for _, command := range plan.Verify {
 		if m.taskStopped(ctx, task) {
 			return
 		}
 		if !isSafeVibeCommand(command) {
+			// Skipping silently would report "done" for a project whose tests
+			// never ran, so the delivery notice has to say so.
+			skippedVerify++
+			m.appendDevlog(task, "## 验证未执行\n\n命令不在测试白名单内，已跳过：`"+command+"`")
 			continue
 		}
 		if err := m.checkQuota(userID, 0); err != nil {
 			m.failTask(task, "验证前存储门控拒绝："+err.Error())
 			return
 		}
-		out, err := shell.RunFor(ctx, userID, command)
-		m.recordVerify(task, command, err)
-		m.appendDevlog(task, "## 验证\n\n```text\n$ "+command+"\n"+out+"\n```")
+		actual, out, err := runVibeVerification(ctx, shell, userID, command)
+		m.recordVerify(task, actual, err)
+		m.appendDevlog(task, "## 验证\n\n```text\n$ "+actual+"\n"+out+"\n```")
 		if err == nil {
 			continue
 		}
@@ -1735,6 +1861,9 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 				return
 			}
 			fixPrompt := fmt.Sprintf("验证命令失败：%s\n\n输出：\n%s\n\n请修复后再次运行同一命令，只做必要修改。", command, out)
+			if strings.Contains(out, "Ran 0 tests") {
+				fixPrompt += "\n注意：unittest discover 不会递归进入普通子目录。请把测试文件放到项目根目录，或在测试目录里添加 __init__.py。"
+			}
 			fixReply, fixErr := session.Chat(ctx, fixPrompt)
 			m.recordSessionUsage(userID, session, fixPrompt, fixReply, fixErr)
 			if m.taskStopped(ctx, task) {
@@ -1751,9 +1880,10 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 				m.failTask(task, "修复后验证前存储门控拒绝："+err.Error())
 				return
 			}
-			out, err = shell.RunFor(ctx, userID, command)
-			m.recordVerify(task, command, err)
-			m.appendDevlog(task, "## 修复后验证\n\n```text\n$ "+command+"\n"+out+"\n```")
+			var executed string
+			executed, out, err = runVibeVerification(ctx, shell, userID, command)
+			m.recordVerify(task, executed, err)
+			m.appendDevlog(task, "## 修复后验证\n\n```text\n$ "+executed+"\n"+out+"\n```")
 			if err == nil {
 				break
 			}
@@ -1794,9 +1924,9 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	defer cleanup()
 	mediaPath := archivePath
 	if m.artifacts != nil {
-		if artifact, err := m.artifacts.Import(task.meta.UserID, archivePath, "vibe-zip"); err != nil {
+		if artifact, err := m.artifacts.Import(userID, archivePath, "vibe-zip"); err != nil {
 			log.Printf("[vibe] failed to index ZIP: %v", err)
-			_ = SendTextReply(ctx, task.client, task.msg.FromUserID, "产出物登记失败："+err.Error(), task.msg.ContextToken, task.clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, "产出物登记失败："+err.Error(), msg.ContextToken, clientID)
 			if strings.Contains(err.Error(), quotaExceededMessage) {
 				m.failTask(task, "产出物登记被存储门控拒绝："+err.Error())
 				return
@@ -1811,19 +1941,25 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 		return
 	}
 	task.meta.Status = "done"
+	task.meta.LastError = ""
 	task.meta.UpdatedAt = time.Now()
 	task.mu.Unlock()
 	m.saveMeta(task)
+	deliveryText := "Vibe 项目已完成，ZIP 已发送。\n项目目录：" + workDir
+	if skippedVerify > 0 {
+		deliveryText = fmt.Sprintf("Vibe 项目已完成，ZIP 已发送。\n但有 %d 条验证命令不在白名单内，未实际运行，请手动确认结果。\n项目目录：%s", skippedVerify, workDir)
+		m.appendDevlog(task, fmt.Sprintf("## 验证缺口\n\n%d 条验证命令未执行（不在白名单）。", skippedVerify))
+	}
 	m.appendDevlog(task, "## 交付\n\nZIP 已生成并发送。")
-	if err := deliverTaskResult(ctx, m.taskCenter, task.client, task.msg.FromUserID, task.msg.ContextToken, task.clientID, task.meta.UserID, taskID, taskDeliveryResult{
+	if err := deliverTaskResult(ctx, m.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
 		MediaPath: mediaPath,
-		Text:      "Vibe 项目已完成，ZIP 已发送。\n项目目录：" + workDir,
+		Text:      deliveryText,
 	}); err != nil {
 		task.mu.Lock()
 		task.meta.LastError = "项目已完成，但回复投递失败：" + err.Error()
 		task.mu.Unlock()
 		m.saveMeta(task)
-		log.Printf("[vibe] result delivery failed for %s: %v", task.meta.UserID, err)
+		log.Printf("[vibe] result delivery failed for %s: %v", userID, err)
 	}
 }
 
@@ -1893,6 +2029,224 @@ func currentGitChanges(root, user string) []string {
 	return changes
 }
 
+// runVibeVerifyEvidence runs the planned verification commands and reports
+// whether they all passed. It backs a narrated step with a real exit code
+// instead of stalling the project when the model restates a result it did not
+// produce in this round.
+func (m *VibeManager) runVibeVerifyEvidence(ctx context.Context, userID string, shell *agent.ServerShell, commands []string) (string, bool) {
+	if !vibeHasSubstantialFiles(shell.WorkDir) {
+		return "项目中没有任何实际产出文件（只有 DEVLOG.md、project.json 或元数据目录），无法确认步骤完成。", false
+	}
+	var builder strings.Builder
+	ran := 0
+	for _, command := range commands {
+		if !isSafeVibeCommand(command) {
+			continue
+		}
+		if err := m.checkQuota(userID, 0); err != nil {
+			return "存储门控拒绝：" + err.Error(), false
+		}
+		actual, out, err := runVibeVerification(ctx, shell, userID, command)
+		ran++
+		builder.WriteString("$ " + actual + "\n" + out + "\n")
+		if err != nil {
+			return builder.String(), false
+		}
+	}
+	if ran == 0 {
+		return "", false
+	}
+	return builder.String(), true
+}
+
+// vibeHasSubstantialFiles rejects metadata-only projects: an empty repository
+// makes "git diff --check" exit 0 without proving that any step was done.
+// Git is authoritative when available because it already knows the project's
+// own ignore rules; the walk fallback is only for non-repositories.
+func vibeHasSubstantialFiles(root string) bool {
+	if files, ok := vibeGitProjectFiles(root); ok {
+		for _, file := range files {
+			if isVibeSubstantialFile(file) {
+				return true
+			}
+		}
+		return false
+	}
+	found := false
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if entry.IsDir() {
+			if isVibeSkipDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil
+		}
+		if isVibeSubstantialFile(rel) {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// vibeGitProjectFiles lists tracked and untracked-but-not-ignored files.
+func vibeGitProjectFiles(root string) ([]string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "-c", "-o", "--exclude-standard").Output()
+	if err != nil {
+		return nil, false
+	}
+	var files []string
+	for _, part := range strings.Split(string(out), "\x00") {
+		if part != "" {
+			files = append(files, part)
+		}
+	}
+	return files, true
+}
+
+func isVibeSubstantialFile(rel string) bool {
+	rel = filepath.ToSlash(rel)
+	if rel == "" || rel == "." {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	if parts[0] == "logs" {
+		return false
+	}
+	for _, part := range parts {
+		if isVibeSkipDir(part) {
+			return false
+		}
+	}
+	base := parts[len(parts)-1]
+	switch base {
+	case "DEVLOG.md", "project.json", ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig":
+		return false
+	}
+	return true
+}
+
+// normalizeVibeVerifyResult treats a zero-test unittest run as unverified:
+// "Ran 0 tests / OK" says nothing about whether the step was implemented.
+func normalizeVibeVerifyResult(output string, err error) (string, error) {
+	if err == nil && strings.Contains(output, "Ran 0 tests") {
+		return output, errors.New("未发现任何测试用例（Ran 0 tests）")
+	}
+	return output, err
+}
+
+func isPythonUnittestDiscover(command string) bool {
+	fields := strings.Fields(command)
+	return len(fields) >= 4 && (fields[0] == "python" || fields[0] == "python3") &&
+		fields[1] == "-m" && fields[2] == "unittest" && fields[3] == "discover"
+}
+
+// vibePythonTestDirs lists subdirectories holding test files. unittest discover
+// skips non-package subdirectories, so a project that puts tests in e.g.
+// test_cases/ reports "Ran 0 tests" even though the tests exist.
+func vibePythonTestDirs(root string) []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if isVibeSkipDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".py") ||
+			!(strings.HasPrefix(name, "test_") || strings.HasSuffix(name, "_test.py") || name == "tests.py") {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, filepath.Dir(path))
+		if relErr != nil || rel == "." || seen[rel] {
+			return nil
+		}
+		seen[rel] = true
+		dirs = append(dirs, rel)
+		return nil
+	})
+	sort.Strings(dirs)
+	if len(dirs) > 5 {
+		dirs = dirs[:5]
+	}
+	return dirs
+}
+
+// runVibeVerification executes a planned verification command. When unittest
+// discovery finds no tests at the root, it retries in each directory that
+// actually holds test files, so the step is judged on real results.
+func runVibeVerification(ctx context.Context, shell *agent.ServerShell, userID, command string) (string, string, error) {
+	out, err := shell.RunFor(ctx, userID, command)
+	out, err = normalizeVibeVerifyResult(out, err)
+	if err == nil || !isPythonUnittestDiscover(command) || !strings.Contains(out, "Ran 0 tests") {
+		return command, out, err
+	}
+	interpreter := strings.Fields(command)[0]
+	var attempts []string
+	for _, dir := range vibePythonTestDirs(shell.WorkDir) {
+		alt := interpreter + " -m unittest discover -s " + filepath.ToSlash(dir)
+		if !isSafeVibeCommand(alt) {
+			continue
+		}
+		altOut, altErr := shell.RunFor(ctx, userID, alt)
+		altOut, altErr = normalizeVibeVerifyResult(altOut, altErr)
+		if altErr == nil && !strings.Contains(altOut, "Ran 0 tests") {
+			return alt, altOut, nil
+		}
+		attempts = append(attempts, "$ "+alt+"\n"+altOut)
+	}
+	if len(attempts) > 0 {
+		out += "\n\n自动尝试其他测试目录：\n" + strings.Join(attempts, "\n")
+	}
+	if !vibePythonTestsUseUnittest(shell.WorkDir) {
+		out += "\n\n诊断：项目里的测试文件没有 unittest.TestCase 子类，unittest 无法发现这些用例。"
+	}
+	return command, out, err
+}
+
+// vibePythonTestsUseUnittest reports whether any Python file defines a
+// TestCase, which is what unittest discovery actually requires.
+func vibePythonTestsUseUnittest(root string) bool {
+	found := false
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if entry.IsDir() {
+			if isVibeSkipDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(entry.Name(), ".py") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil
+		}
+		if strings.Contains(string(data), "unittest.TestCase") {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
 func (m *VibeManager) recordVerify(task *vibeTask, command string, err error) {
 	exitCode := 0
 	if err != nil {
@@ -1932,6 +2286,20 @@ func (m *VibeManager) circuitBreakerTripped(task *vibeTask, command, output stri
 	return false
 }
 
+// isPythonPytestCommand matches the pytest invocation forms we can rewrite.
+func isPythonPytestCommand(command string) bool {
+	command = strings.TrimSpace(command)
+	if command == "pytest" || strings.HasPrefix(command, "pytest ") {
+		return true
+	}
+	for _, prefix := range []string{"python -m pytest", "python3 -m pytest"} {
+		if command == prefix || strings.HasPrefix(command, prefix+" ") {
+			return true
+		}
+	}
+	return false
+}
+
 func vibeErrorSignature(command, output string, err error) string {
 	text := output
 	if strings.TrimSpace(text) == "" && err != nil {
@@ -1963,6 +2331,10 @@ func (m *VibeManager) recordVibeToolOutput(task *vibeTask, workDir, toolName, fu
 func (m *VibeManager) sendVibeOfficeArtifacts(ctx context.Context, task *vibeTask, workDir string, paths []string) {
 	task.mu.Lock()
 	projectID := task.meta.ID
+	userID := task.meta.UserID
+	client := task.client
+	msg := task.msg
+	clientID := task.clientID
 	task.mu.Unlock()
 	for _, path := range paths {
 		if !isAllowedAttachmentPath(path, []string{workDir}) {
@@ -1970,12 +2342,12 @@ func (m *VibeManager) sendVibeOfficeArtifacts(ctx context.Context, task *vibeTas
 			continue
 		}
 		if m.artifacts != nil {
-			if _, err := m.artifacts.Register(task.meta.UserID, path, "vibe-office", projectID); err != nil {
+			if _, err := m.artifacts.Register(userID, path, "vibe-office", projectID); err != nil {
 				log.Printf("[vibe] failed to index Office artifact %s: %v", path, err)
-				_ = SendTextReply(ctx, task.client, task.msg.FromUserID, "Office 产出物登记失败："+err.Error(), task.msg.ContextToken, task.clientID)
+				_ = SendTextReply(ctx, client, msg.FromUserID, "Office 产出物登记失败："+err.Error(), msg.ContextToken, clientID)
 			}
 		}
-		if err := SendMediaFromPath(ctx, task.client, task.msg.FromUserID, path, task.msg.ContextToken); err != nil {
+		if err := SendMediaFromPath(ctx, client, msg.FromUserID, path, msg.ContextToken); err != nil {
 			log.Printf("[vibe] failed to send Office artifact %s: %v", path, err)
 		}
 	}
@@ -2003,21 +2375,117 @@ func isSafeVibeCommand(command string) bool {
 	if strings.ContainsAny(command, ";|&<>`\n\r") || strings.Contains(command, "$(") {
 		return false
 	}
-	prefixes := []string{
-		"go test ", "go build ", "go vet ",
-		"npm test", "npm run build",
-		"pnpm test", "pnpm run build",
-		"cargo test", "cargo build",
-		"pytest", "python -m pytest", "python3 -m pytest",
-		"git diff --check",
+	return agent.IsTestCommandPrefix(command)
+}
+
+func unavailableVibeVerifyCommands(commands []string) []string {
+	var missing []string
+	for _, command := range commands {
+		if !vibeVerifyCommandAvailable(command) {
+			missing = append(missing, command)
+		}
 	}
-	for _, prefix := range prefixes {
-		normalized := strings.TrimSpace(prefix)
-		if command == normalized || strings.HasPrefix(command, normalized+" ") {
+	return missing
+}
+
+func vibeVerifyCommandAvailable(command string) bool {
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return false
+	}
+	if _, err := exec.LookPath(fields[0]); err != nil {
+		return false
+	}
+	if (fields[0] != "python" && fields[0] != "python3") || len(fields) < 3 || fields[1] != "-m" {
+		return true
+	}
+	module := fields[2]
+	if !vibePythonModulePattern.MatchString(module) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	script := "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)"
+	return exec.CommandContext(ctx, fields[0], "-c", script, module).Run() == nil
+}
+
+func (m *VibeManager) ensureVibeVerifyCommands(ctx context.Context, task *vibeTask, defaultAgent agent.Agent) error {
+	task.mu.Lock()
+	plan := task.meta.Plan
+	workDir := task.meta.WorkDir
+	task.mu.Unlock()
+	originalMissing := unavailableVibeVerifyCommands(plan.Verify)
+	if len(originalMissing) == 0 {
+		return nil
+	}
+	for i, command := range plan.Verify {
+		if vibeVerifyCommandAvailable(command) || !isPythonPytestCommand(command) {
+			continue
+		}
+		if hasPythonVibeTests(workDir) && vibeVerifyCommandAvailable("python3 -m unittest discover") {
+			plan.Verify[i] = "python3 -m unittest discover"
+		}
+	}
+	missing := unavailableVibeVerifyCommands(plan.Verify)
+	if len(missing) == 0 {
+		m.updateVibeVerifyCommands(task, originalMissing, plan.Verify)
+		return nil
+	}
+	planner, ok := defaultAgent.(interface {
+		ChatClean(context.Context, string) (string, error)
+	})
+	if !ok {
+		return fmt.Errorf("当前助手不支持修正验证命令")
+	}
+	prompt := fmt.Sprintf("以下验证命令在当前环境不可用：%s。请只返回一个 JSON 字符串数组，提供环境中存在的替代命令，不要 Markdown，不要其他字段。Python 项目优先 python3 -m unittest。", strings.Join(missing, "、"))
+	for attempt := 0; attempt < 2; attempt++ {
+		reply, err := planner.ChatClean(ctx, prompt)
+		if err != nil {
+			return err
+		}
+		var commands []string
+		if err := json.Unmarshal([]byte(strings.TrimSpace(reply)), &commands); err != nil || len(commands) == 0 {
+			prompt += "\n上次返回不是有效的 JSON 字符串数组，请重新输出。"
+			continue
+		}
+		valid := true
+		for _, command := range commands {
+			if !isSafeVibeCommand(command) || !vibeVerifyCommandAvailable(command) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			prompt += "\n数组中仍有不允许或不可用的命令，请重新输出。"
+			continue
+		}
+		m.updateVibeVerifyCommands(task, originalMissing, commands)
+		return nil
+	}
+	return fmt.Errorf("无法修正不可用验证命令：%s", strings.Join(missing, "、"))
+}
+
+func hasPythonVibeTests(root string) bool {
+	for _, pattern := range []string{"test_*.py", "*_test.py"} {
+		matches, err := filepath.Glob(filepath.Join(root, pattern))
+		if err == nil && len(matches) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+func (m *VibeManager) updateVibeVerifyCommands(task *vibeTask, previous, revised []string) {
+	task.mu.Lock()
+	if task.meta.Status == "stopped" {
+		task.mu.Unlock()
+		return
+	}
+	task.meta.Plan.Verify = append([]string(nil), revised...)
+	task.meta.UpdatedAt = time.Now()
+	task.mu.Unlock()
+	m.saveMeta(task)
+	m.appendDevlog(task, "## 修正验证命令\n\n原命令不可用："+strings.Join(previous, "、")+"\n\n改用："+strings.Join(revised, "、"))
 }
 
 func createVibeArchive(root, name string, maxBytes int64) (string, func(), error) {

@@ -236,8 +236,9 @@ func (m *Monitor) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Other server errors
-		if resp.Ret != 0 && resp.ErrCode != 0 {
+		// Other server errors. Either field can carry the failure on its own, so
+		// both must be checked (ret!=0 with errcode==0 used to spin as success).
+		if getUpdatesFailed(resp) {
 			log.Printf("[monitor] server error: ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
 			select {
 			case <-time.After(initialBackoff):
@@ -254,6 +255,14 @@ func (m *Monitor) Run(ctx context.Context) error {
 			m.wakeWorker(userID)
 		}
 	}
+}
+
+// getUpdatesFailed reports whether a long-poll response carries a server error.
+func getUpdatesFailed(resp *GetUpdatesResponse) bool {
+	if resp == nil {
+		return true
+	}
+	return resp.Ret != 0 || resp.ErrCode != 0
 }
 
 // calcBackoff returns an exponential backoff duration capped at maxBackoff.
@@ -473,6 +482,13 @@ func (m *Monitor) worker(ctx context.Context, userID string, wake chan struct{})
 			case <-wake:
 				timer.Stop()
 			case <-timer.C:
+				// Re-check once before retiring: a batch may have arrived in the
+				// same instant the idle timer fired.
+				batch, result, _ := m.tryTakeBatch(userID)
+				if result == batchReady {
+					m.processBatch(ctx, batch)
+					continue
+				}
 				m.removeWorker(userID, wake)
 				return
 			}

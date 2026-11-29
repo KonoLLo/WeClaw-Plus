@@ -22,18 +22,23 @@ import (
 )
 
 type ArtifactManager struct {
-	db        *store.DB
-	storage   *storage.Manager
-	mu        sync.Mutex
-	roots     []string
-	userRoots map[string][]string
+	db           *store.DB
+	storage      *storage.Manager
+	mu           sync.Mutex
+	accountRoots map[int64][]string
+	userRoots    map[string][]string
 }
 
-func NewArtifactManager(db *store.DB, roots []string) *ArtifactManager {
-	if len(roots) == 0 {
-		roots = []string{DefaultAttachmentWorkspace()}
+// NewArtifactManager creates the registry. Allowed roots are always derived from
+// an account or user ID; there is no global root set, because one shared root
+// (e.g. the workspace parent) would let one account register and re-send another
+// account's artifacts.
+func NewArtifactManager(db *store.DB) *ArtifactManager {
+	return &ArtifactManager{
+		db:           db,
+		accountRoots: make(map[int64][]string),
+		userRoots:    make(map[string][]string),
 	}
-	return &ArtifactManager{db: db, roots: append([]string(nil), roots...), userRoots: make(map[string][]string)}
 }
 
 var artifactUUIDPrefix = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_`)
@@ -78,13 +83,16 @@ func artifactUserDirName(userID string) string {
 	return fmt.Sprintf("%x", sum[:8])
 }
 
-func (m *ArtifactManager) AddRoots(roots ...string) {
-	if m == nil {
+func (m *ArtifactManager) AddRootsForAccount(accountID int64, roots ...string) {
+	if m == nil || accountID <= 0 || len(roots) == 0 {
 		return
 	}
 	m.mu.Lock()
-	m.roots = append(m.roots, roots...)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.accountRoots == nil {
+		m.accountRoots = make(map[int64][]string)
+	}
+	m.accountRoots[accountID] = append(m.accountRoots[accountID], roots...)
 }
 
 func (m *ArtifactManager) AddRootsForUser(userID string, roots ...string) {
@@ -108,7 +116,7 @@ func (m *ArtifactManager) SetStorageManager(manager *storage.Manager) {
 	m.mu.Unlock()
 }
 
-func (m *ArtifactManager) checkQuota(userID string) error {
+func (m *ArtifactManager) checkQuota(userID string, bytes int64) error {
 	if m == nil {
 		return nil
 	}
@@ -122,23 +130,29 @@ func (m *ArtifactManager) checkQuota(userID string) error {
 	if err != nil {
 		return wrapQuotaError(err)
 	}
-	return wrapQuotaError(manager.CheckWrite(accountID, 0))
+	return wrapQuotaError(manager.CheckWrite(accountID, bytes))
 }
 
 func (m *ArtifactManager) allowedRoots(userID string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	roots := append([]string(nil), m.roots...)
-	roots = append(roots, m.userRoots[userID]...)
+	roots := append([]string(nil), m.userRoots[userID]...)
+	if accountID, _, err := store.ParseScopedUserID(userID); err == nil {
+		roots = append(roots, m.accountRoots[accountID]...)
+	}
+	// Per-user workspace subtrees only: the workspace parent is shared by every
+	// account, so allowing it would expose other accounts' artifacts.
+	workspace := DefaultAttachmentWorkspace()
+	roots = append(roots,
+		filepath.Join(workspace, "artifacts", artifactUserDirName(userID)),
+		filepath.Join(workspace, "incoming", artifactUserDirName(userID)),
+	)
 	return roots
 }
 
 func (m *ArtifactManager) Register(userID, filePath, source, taskID string) (store.Artifact, error) {
 	if m == nil || m.db == nil {
 		return store.Artifact{}, fmt.Errorf("产出物库未启用")
-	}
-	if err := m.checkQuota(userID); err != nil {
-		return store.Artifact{}, err
 	}
 	filePath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -150,6 +164,9 @@ func (m *ArtifactManager) Register(userID, filePath, source, taskID string) (sto
 	info, err := os.Lstat(filePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return store.Artifact{}, fmt.Errorf("产出物文件不存在或不是普通文件")
+	}
+	if err := m.checkQuota(userID, info.Size()); err != nil {
+		return store.Artifact{}, err
 	}
 	artifact := store.Artifact{
 		ID: uuid.NewString(), UserID: userID, Name: filepath.Base(filePath), Path: filePath,
@@ -163,9 +180,6 @@ func (m *ArtifactManager) Import(userID, filePath, source string) (store.Artifac
 	if m == nil || m.db == nil {
 		return store.Artifact{}, fmt.Errorf("产出物库未启用")
 	}
-	if err := m.checkQuota(userID); err != nil {
-		return store.Artifact{}, err
-	}
 	accountID, _, err := store.ParseScopedUserID(userID)
 	if err != nil {
 		return store.Artifact{}, err
@@ -173,6 +187,9 @@ func (m *ArtifactManager) Import(userID, filePath, source string) (store.Artifac
 	info, err := os.Lstat(filePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return store.Artifact{}, fmt.Errorf("待登记的产出物不存在")
+	}
+	if err := m.checkQuota(userID, info.Size()); err != nil {
+		return store.Artifact{}, err
 	}
 	dir := filepath.Join(DefaultAttachmentWorkspace(), "artifacts", artifactUserDirName(userID), time.Now().Format("20060102"))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -330,7 +347,7 @@ func (h *Handler) handleArtifactsCommand(ctx context.Context, client *ilink.Clie
 		_ = SendTextReply(ctx, client, msg.FromUserID, "没找到这个产出物。", msg.ContextToken, clientID)
 		return true
 	}
-	if !isAllowedAttachmentPath(artifact.Path, h.artifacts.roots) {
+	if !isAllowedAttachmentPath(artifact.Path, h.artifacts.allowedRoots(userID)) {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "这个文件已不在允许的目录中，不能重发。", msg.ContextToken, clientID)
 		return true
 	}

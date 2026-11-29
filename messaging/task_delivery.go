@@ -51,7 +51,9 @@ func deliverTaskResultPayload(ctx context.Context, center *TaskCenter, client *i
 			status, deliveryErr = taskDeliveryFailed, sendErr.Error()
 		}
 		if err := center.SetDelivery(userID, taskID, status, string(payload), deliveryErr); err != nil {
-			return err
+			// The message already went out; a failed status write must not leave
+			// the record in "sending", where it can be claimed and sent again.
+			log.Printf("[delivery] failed to record delivery status for task %s: %v", taskID, err)
 		}
 	}
 	return sendErr

@@ -126,11 +126,6 @@ func (t *TaskCenter) Begin(ctx context.Context, userID, kind, label, payload str
 			}
 			return taskCtx, func(string, error) {}, id
 		}
-		if retryOf != "" {
-			if err := t.db.CompleteTaskRetry(userID, retryOf, taskStatusSucceeded, ""); err != nil {
-				log.Printf("[tasks] failed to complete retry %s: %v", retryOf, err)
-			}
-		}
 	}
 	task.mu.Unlock()
 	var once sync.Once
@@ -163,6 +158,13 @@ func (t *TaskCenter) Begin(ctx context.Context, userID, kind, label, payload str
 				if err := t.db.UpdateTask(userID, id, status, message, &finished); err != nil {
 					log.Printf("[tasks] failed to finish task %s: %v", id, err)
 				}
+				// The parent of a retry keeps its terminal state in sync with the
+				// new task instead of being marked succeeded at start.
+				if retryOf != "" {
+					if err := t.db.CompleteTaskRetry(userID, retryOf, status, message); err != nil {
+						log.Printf("[tasks] failed to finish retry %s: %v", retryOf, err)
+					}
+				}
 			}
 		})
 	}
@@ -176,6 +178,11 @@ func (t *TaskCenter) Begin(ctx context.Context, userID, kind, label, payload str
 			finishedAt := time.Now().UTC()
 			if err := t.db.UpdateTask(userID, id, finalStatus, finalError, &finishedAt); err != nil {
 				log.Printf("[tasks] failed to persist early task completion %s: %v", id, err)
+			}
+			if retryOf != "" {
+				if err := t.db.CompleteTaskRetry(userID, retryOf, finalStatus, finalError); err != nil {
+					log.Printf("[tasks] failed to finish retry %s: %v", retryOf, err)
+				}
 			}
 		}
 	}

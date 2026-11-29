@@ -93,6 +93,34 @@ func truncateToTokens(text string, maxTokens int) string {
 	return out.String()
 }
 
+// truncateToTokensKeepTail keeps the most recent content, which is what a
+// summary actually needs: the current goal and unfinished work live at the end.
+func truncateToTokensKeepTail(text string, maxTokens int) string {
+	if maxTokens <= 0 {
+		return ""
+	}
+	if EstimateTokens(text) <= maxTokens {
+		return text
+	}
+	runes := []rune(text)
+	ascii, other := 0, 0
+	start := len(runes)
+	for i := len(runes) - 1; i >= 0; i-- {
+		nextASCII, nextOther := ascii, other
+		if runes[i] <= 127 {
+			nextASCII++
+		} else {
+			nextOther++
+		}
+		if nextASCII/4+nextOther > maxTokens {
+			break
+		}
+		ascii, other = nextASCII, nextOther
+		start = i
+	}
+	return string(runes[start:])
+}
+
 func splitHistoryByBudget(history []ChatMessage, budget int) (recent, older []ChatMessage) {
 	if budget <= 0 {
 		return nil, history
@@ -179,7 +207,7 @@ func (a *HTTPAgent) compactHistory(ctx context.Context, conversationID string, o
 	if maxSummaryInput < 2000 {
 		maxSummaryInput = 2000
 	}
-	input = truncateToTokens(input, maxSummaryInput)
+	input = truncateToTokensKeepTail(input, maxSummaryInput)
 	prompt := "把下面的对话压缩成后续任务可用的摘要。保留：当前目标、已确认决定、重要文件路径、未完成事项、用户偏好和限制。不要写旁白，不超过 1500 字。\n\n" + input
 	summary, err := a.complete(ctx, []ChatMessage{{Role: "user", Content: prompt}})
 	if err != nil {

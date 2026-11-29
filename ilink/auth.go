@@ -100,8 +100,12 @@ func AccountsDir() (string, error) {
 	return filepath.Join(home, ".weclaw", "accounts"), nil
 }
 
-// NormalizeAccountID converts raw bot ID to filesystem-safe format.
+// NormalizeAccountID converts raw bot ID to filesystem-safe format. IDs that
+// could escape the accounts directory are rejected (empty result).
 func NormalizeAccountID(raw string) string {
+	if raw == "" || strings.ContainsAny(raw, `/\`) || strings.Contains(raw, "..") {
+		return ""
+	}
 	s := raw
 	for _, ch := range []string{"@", ".", ":"} {
 		s = filepath.Clean(s)

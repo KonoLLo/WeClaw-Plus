@@ -55,15 +55,26 @@ func TestVibeArtifactManagerRestoresOwnerProjectRoot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "project.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	artifacts := NewArtifactManager(nil, nil)
+	artifacts := NewArtifactManager(nil)
 	manager := &VibeManager{cfg: config.VibeConfig{Root: root}}
 	manager.SetArtifactManager(artifacts)
-	if got := artifacts.allowedRoots(scopedU1); len(got) == 0 || got[len(got)-1] != dir {
-		t.Fatalf("owner project root missing: %v", got)
+	if !containsString(artifacts.allowedRoots(scopedU1), dir) {
+		t.Fatalf("owner project root missing: %v", artifacts.allowedRoots(scopedU1))
 	}
-	if got := artifacts.allowedRoots("account:1/user:other"); len(got) != 1 {
-		t.Fatalf("project root leaked to another user: %v", got)
+	for _, root := range artifacts.allowedRoots("account:1/user:other") {
+		if root == dir {
+			t.Fatalf("project root leaked to another user: %v", root)
+		}
 	}
+}
+
+func containsString(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestVibeProjectReadsRejectSymlinkEscape(t *testing.T) {

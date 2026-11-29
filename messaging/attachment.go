@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,21 +75,68 @@ func isAllowedAttachmentPath(path string, allowedRoots []string) bool {
 	return false
 }
 
+// openAttachmentWithinRoots opens path only if it resolves inside one of roots.
+// os.Root resolves the file relative to an already-open root directory, so a
+// symlink swapped between the path check and the open cannot escape.
+func openAttachmentWithinRoots(path string, roots []string) (*os.File, os.FileInfo, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(absRoot, absPath)
+		if err != nil || rel == "." || filepath.IsAbs(rel) ||
+			rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		rootHandle, err := os.OpenRoot(absRoot)
+		if err != nil {
+			continue
+		}
+		file, err := rootHandle.Open(rel)
+		rootHandle.Close()
+		if err != nil {
+			continue
+		}
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			file.Close()
+			continue
+		}
+		return file, info, nil
+	}
+	return nil, nil, fmt.Errorf("附件不在允许的目录中")
+}
+
 func rewriteReplyWithAttachmentResults(reply string, sentPaths, failedPaths []string) string {
-	sentMap := make(map[string]string, len(sentPaths))
+	// Models often shorten the absolute path to just the file name, so a line
+	// matching either form is dropped from the visible reply.
+	sent := make(map[string]struct{}, len(sentPaths)*2)
 	for _, path := range sentPaths {
-		sentMap[path] = "已发送附件：" + filepath.Base(path)
+		sent[strings.TrimSpace(path)] = struct{}{}
+		sent[filepath.Base(path)] = struct{}{}
 	}
 
 	lines := strings.Split(reply, "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if replacement, ok := sentMap[trimmed]; ok {
-			lines[i] = replacement
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if _, ok := sent[strings.TrimSpace(line)]; ok {
+			continue
 		}
+		kept = append(kept, line)
 	}
-
-	rewritten := strings.Join(lines, "\n")
+	rewritten := strings.Join(kept, "\n")
+	for strings.Contains(rewritten, "\n\n\n") {
+		rewritten = strings.ReplaceAll(rewritten, "\n\n\n", "\n\n")
+	}
+	rewritten = strings.TrimSpace(rewritten)
 
 	var failureLines []string
 	seenFailures := make(map[string]struct{})
@@ -99,13 +147,18 @@ func rewriteReplyWithAttachmentResults(reply string, sentPaths, failedPaths []st
 		seenFailures[path] = struct{}{}
 		failureLines = append(failureLines, "附件发送失败："+filepath.Base(path))
 	}
-	if len(failureLines) == 0 {
-		return rewritten
+	if len(failureLines) > 0 {
+		if rewritten == "" {
+			return strings.Join(failureLines, "\n")
+		}
+		rewritten += "\n" + strings.Join(failureLines, "\n")
 	}
-	if strings.TrimSpace(rewritten) == "" {
-		return strings.Join(failureLines, "\n")
+	// The model's own wording is kept; a confirmation line is only used when it
+	// said nothing besides the path.
+	if rewritten == "" && len(sentPaths) > 0 {
+		return "已发送附件：" + filepath.Base(sentPaths[0])
 	}
-	return rewritten + "\n" + strings.Join(failureLines, "\n")
+	return rewritten
 }
 
 func isSupportedAttachmentPath(path string) bool {

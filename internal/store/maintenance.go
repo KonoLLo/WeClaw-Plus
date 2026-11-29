@@ -31,8 +31,22 @@ func (d *DB) Maintain() (MaintenanceResult, error) {
 		return result, nil
 	}
 	result.Fragmented = true
-	if _, err := d.db.Exec(`VACUUM`); err != nil {
-		return result, fmt.Errorf("SQLite VACUUM 失败：%w", err)
+	var autoVacuum int
+	if err := d.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		return result, fmt.Errorf("读取 SQLite auto_vacuum 失败：%w", err)
+	}
+	if autoVacuum != 2 {
+		// One-time switch to incremental mode. The initial VACUUM is unavoidable
+		// but happens once; afterwards the hourly job only truncates a bounded
+		// number of pages instead of holding the only connection for a full rebuild.
+		if _, err := d.db.Exec(`PRAGMA auto_vacuum=INCREMENTAL`); err != nil {
+			return result, fmt.Errorf("启用增量回收失败：%w", err)
+		}
+		if _, err := d.db.Exec(`VACUUM`); err != nil {
+			return result, fmt.Errorf("SQLite VACUUM 失败：%w", err)
+		}
+	} else if _, err := d.db.Exec(`PRAGMA incremental_vacuum(2000)`); err != nil {
+		return result, fmt.Errorf("SQLite 增量回收失败：%w", err)
 	}
 	result.Vacuumed = true
 	return result, nil

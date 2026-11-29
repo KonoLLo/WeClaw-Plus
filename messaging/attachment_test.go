@@ -83,10 +83,13 @@ func TestRewriteReplyWithAttachmentResults(t *testing.T) {
 	got := rewriteReplyWithAttachmentResults(reply, []string{sentPath}, []string{failedPath})
 
 	if strings.Contains(got, "\n"+sentPath+"\n") {
-		t.Fatalf("expected sent path line to be replaced, got %q", got)
+		t.Fatalf("expected sent path line to be removed, got %q", got)
 	}
-	if !strings.Contains(got, "已发送附件：report.pdf") {
-		t.Fatalf("expected sent replacement, got %q", got)
+	if strings.Contains(got, "已发送附件：report.pdf") {
+		t.Fatalf("model wording must be kept instead of a canned confirmation, got %q", got)
+	}
+	if !strings.Contains(got, "已生成文件：") {
+		t.Fatalf("expected model text to survive, got %q", got)
 	}
 	if !strings.Contains(got, "这里再次内联提到 "+sentPath+"，不应该被替换。") {
 		t.Fatalf("expected inline path to remain, got %q", got)
@@ -96,5 +99,27 @@ func TestRewriteReplyWithAttachmentResults(t *testing.T) {
 	}
 	if !strings.Contains(got, "附件发送失败：archive.zip") {
 		t.Fatalf("expected failure note, got %q", got)
+	}
+}
+
+func TestRewriteReplyDropsBareFileNameLine(t *testing.T) {
+	sentPath := "/tmp/report.pdf"
+	reply := strings.Join([]string{
+		"文件给你，拿好。",
+		"report.pdf",
+	}, "\n")
+	got := rewriteReplyWithAttachmentResults(reply, []string{sentPath}, nil)
+	if strings.Contains(got, "report.pdf") {
+		t.Fatalf("bare file name line must be dropped, got %q", got)
+	}
+	if !strings.Contains(got, "文件给你，拿好。") {
+		t.Fatalf("model wording must survive, got %q", got)
+	}
+}
+
+func TestRewriteReplyUsesConfirmationOnlyWhenModelSaidNothing(t *testing.T) {
+	got := rewriteReplyWithAttachmentResults("/tmp/report.pdf", []string{"/tmp/report.pdf"}, nil)
+	if got != "已发送附件：report.pdf" {
+		t.Fatalf("path-only reply = %q, want canned confirmation", got)
 	}
 }

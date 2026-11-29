@@ -194,12 +194,25 @@ func isGitMetadataTarget(root, target string) bool {
 	return rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator))
 }
 
+// vibeSkipDirs are VCS, cache, dependency and build-output directories. One
+// list serves scanning, packaging and the "real project files" check: separate
+// copies are how build outputs (target/dist/build/obj) were missed and let an
+// empty project pass verification.
+var vibeSkipDirs = map[string]bool{
+	".git": true, "node_modules": true, ".venv": true, "venv": true,
+	"__pycache__": true, ".cache": true, "logs": true,
+	"target": true, "dist": true, "build": true, "out": true, "obj": true,
+	"bin": true, ".gradle": true, ".next": true, "vendor": true,
+	"coverage": true, ".tox": true, ".pytest_cache": true, ".mypy_cache": true,
+	".ruff_cache": true, "Pods": true, ".build": true, ".idea": true,
+}
+
+func isVibeSkipDir(name string) bool {
+	return vibeSkipDirs[name]
+}
+
 func skipPackDir(name string) bool {
-	switch name {
-	case ".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", "logs":
-		return true
-	}
-	return false
+	return isVibeSkipDir(name)
 }
 
 func humanSize(n int64) string {

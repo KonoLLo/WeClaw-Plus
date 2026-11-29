@@ -60,6 +60,25 @@ func (d *DB) ListCheckpoints(userID, workspace string, limit int) ([]Checkpoint,
 	return scanCheckpoints(rows)
 }
 
+// ListCheckpointsOldest returns the oldest checkpoints first, so cleanup can
+// page through history beyond the newest N entries.
+func (d *DB) ListCheckpointsOldest(userID string, limit int) ([]Checkpoint, error) {
+	accountID, err := scopedAccountID(userID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	rows, err := d.db.Query(`SELECT id, user_id, workspace, label, kind, git_commit, snapshot_path, auto, pinned, created_at
+		FROM checkpoints WHERE account_id=? AND user_id=? ORDER BY created_at ASC LIMIT ?`, accountID, userID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("读取检查点失败：%w", err)
+	}
+	defer rows.Close()
+	return scanCheckpoints(rows)
+}
+
 func (d *DB) ListCheckpointUsers() ([]string, error) {
 	rows, err := d.db.Query(`SELECT DISTINCT user_id FROM checkpoints`)
 	if err != nil {

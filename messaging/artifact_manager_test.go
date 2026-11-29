@@ -24,7 +24,8 @@ func TestArtifactCleanIsUserScoped(t *testing.T) {
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := NewArtifactManager(db, []string{root})
+	manager := NewArtifactManager(db)
+	manager.AddRootsForAccount(1, root)
 	first, err := manager.Register(store.ScopedUserID(1, "u1"), path, "test", "")
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +60,7 @@ func TestArtifactUserRootsAreIsolated(t *testing.T) {
 	if err := os.WriteFile(path, []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := NewArtifactManager(db, nil)
+	manager := NewArtifactManager(db)
 	firstUser := store.ScopedUserID(1, "u1")
 	secondUser := store.ScopedUserID(1, "u2")
 	manager.AddRootsForUser(firstUser, root)
@@ -80,7 +81,7 @@ func TestArtifactImportUsesPerUserDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	manager := NewArtifactManager(db, nil)
+	manager := NewArtifactManager(db)
 	firstAccount, err := db.RegisterAccount("bot-a", "same", "A", time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +133,8 @@ func TestArtifactManagerRegisterResolveAndClean(t *testing.T) {
 	if err := os.WriteFile(path, []byte("xlsx"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := NewArtifactManager(db, []string{root})
+	manager := NewArtifactManager(db)
+	manager.AddRootsForAccount(1, root)
 	artifact, err := manager.Register(store.ScopedUserID(1, "u1"), path, "office", "")
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +173,8 @@ func TestArtifactManagerConcurrentRegisterSamePath(t *testing.T) {
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := NewArtifactManager(db, []string{root})
+	manager := NewArtifactManager(db)
+	manager.AddRootsForAccount(1, root)
 	userID := store.ScopedUserID(1, "u1")
 	const workers = 24
 	ids := make(chan string, workers)
@@ -220,15 +223,15 @@ func TestArtifactCleanReportsManagedFileResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	path := filepath.Join(DefaultAttachmentWorkspace(), "artifacts", "blocked.txt")
+	userID := store.ScopedUserID(1, "u1")
+	path := filepath.Join(DefaultAttachmentWorkspace(), "artifacts", artifactUserDirName(userID), "blocked.txt")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := NewArtifactManager(db, nil)
-	userID := store.ScopedUserID(1, "u1")
+	manager := NewArtifactManager(db)
 	artifact, err := manager.Register(userID, path, "test", "")
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +283,7 @@ func TestArtifactQuotaGateRejectsRegisterAndImportBeforeWrites(t *testing.T) {
 	if err := os.WriteFile(source, []byte("report"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := NewArtifactManager(db, []string{root})
+	manager := NewArtifactManager(db)
 	storageManager := &storage.Manager{
 		RootParent: filepath.Join(t.TempDir(), "root"), HomeParent: t.TempDir(),
 		ReserveBytes: 1, QuotaSource: artifactTestQuotaSource{},
@@ -297,6 +300,7 @@ func TestArtifactQuotaGateRejectsRegisterAndImportBeforeWrites(t *testing.T) {
 	handler.SetStorageManager(storageManager)
 	defer handler.SetStorageManager(nil)
 	userID := store.ScopedUserID(1, "owner")
+	manager.AddRootsForAccount(1, root)
 	if _, err := manager.Register(userID, source, "test", ""); err == nil || !strings.Contains(err.Error(), quotaExceededMessage) {
 		t.Fatalf("Register quota error=%v", err)
 	}
@@ -319,7 +323,97 @@ func TestArtifactManagerMarkSentMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := NewArtifactManager(db, nil).MarkSent(store.ScopedUserID(1, "u1"), "missing"); err == nil {
+	if err := NewArtifactManager(db).MarkSent(store.ScopedUserID(1, "u1"), "missing"); err == nil {
 		t.Fatal("MarkSent accepted a nonexistent artifact")
+	}
+}
+
+func TestOpenAttachmentWithinRootsRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link.txt")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if file, _, err := openAttachmentWithinRoots(link, []string{root}); err == nil {
+		file.Close()
+		t.Fatal("symlink pointing outside the root was opened")
+	}
+
+	inside := filepath.Join(root, "ok.txt")
+	if err := os.WriteFile(inside, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, info, err := openAttachmentWithinRoots(inside, []string{root})
+	if err != nil {
+		t.Fatalf("regular file inside root was rejected: %v", err)
+	}
+	defer file.Close()
+	if info.Size() != 2 {
+		t.Fatalf("unexpected size %d", info.Size())
+	}
+}
+
+type fixedQuotaSource int64
+
+func (q fixedQuotaSource) StorageQuota(int64) (int64, bool, error) {
+	return int64(q), false, nil
+}
+
+func TestArtifactRegisterRejectsOversizedFileUnderQuota(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	db, err := store.Open(filepath.Join(home, "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	root := t.TempDir()
+	path := filepath.Join(root, "big.bin")
+	if err := os.WriteFile(path, make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storageManager := &storage.Manager{
+		RootParent: filepath.Join(t.TempDir(), "root"), HomeParent: t.TempDir(),
+		ReserveBytes: 1, QuotaSource: fixedQuotaSource(100),
+	}
+	if err := os.MkdirAll(storageManager.AccountRoot(1), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewArtifactManager(db)
+	manager.AddRootsForAccount(1, root)
+	manager.SetStorageManager(storageManager)
+
+	if _, err := manager.Register(store.ScopedUserID(1, "u"), path, "test", ""); err == nil || !strings.Contains(err.Error(), quotaExceededMessage) {
+		t.Fatalf("oversized file under quota must be rejected: %v", err)
+	}
+}
+
+func TestArtifactAllowedRootsAreAccountScoped(t *testing.T) {
+	manager := NewArtifactManager(nil)
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	manager.AddRootsForAccount(1, rootA)
+	manager.AddRootsForAccount(2, rootB)
+
+	userA := store.ScopedUserID(1, "u")
+	rootsA := manager.allowedRoots(userA)
+	if !containsString(rootsA, rootA) {
+		t.Fatalf("account 1 root missing: %v", rootsA)
+	}
+	for _, root := range rootsA {
+		if root == rootB {
+			t.Fatalf("account 1 can reach account 2 root: %v", root)
+		}
+	}
+	for _, root := range manager.allowedRoots(store.ScopedUserID(2, "u")) {
+		if root == rootA {
+			t.Fatalf("account 2 can reach account 1 root: %v", root)
+		}
 	}
 }

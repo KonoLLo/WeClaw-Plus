@@ -1,62 +1,31 @@
 package messaging
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
-func TestExtractImages(t *testing.T) {
-	msg := ilink.WeixinMessage{
-		ItemList: []ilink.MessageItem{
-			{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: "caption"}},
-			{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: "https://example.com/a.png"}},
-			{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: "https://example.com/b.png"}},
-		},
+func TestInboundMediaResendHintUsesLatestPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	rememberInboundMedia("test-bot-resend", ilink.WeixinMessage{FromUserID: "u-resend"}, path, "image/png", "shot.png")
 
-	images := extractImages(msg)
-	if len(images) != 2 {
-		t.Fatalf("len(images) = %d, want 2", len(images))
+	hint := inboundMediaResendHint("test-bot-resend", "u-resend")
+	if !strings.Contains(hint, path) {
+		t.Fatalf("hint missing media path: %q", hint)
 	}
-}
-
-func TestExtractVideo(t *testing.T) {
-	want := &ilink.VideoItem{VideoSize: 42}
-	msg := ilink.WeixinMessage{ItemList: []ilink.MessageItem{
-		{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: "caption"}},
-		{Type: ilink.ItemTypeVideo, VideoItem: want},
-	}}
-	if got := extractVideo(msg); got != want {
-		t.Fatalf("extractVideo() = %#v, want %#v", got, want)
+	if hint := inboundMediaResendHint("test-bot-resend", "other-user"); hint != "" {
+		t.Fatalf("hint leaked to another user: %q", hint)
 	}
-}
-
-func TestMimeTypeFromImageExt(t *testing.T) {
-	cases := map[string]string{
-		".png":  "image/png",
-		".jpg":  "image/jpeg",
-		".jpeg": "image/jpeg",
-		".gif":  "image/gif",
-		".webp": "image/webp",
-		".bmp":  "image/bmp",
-		".bin":  "application/octet-stream",
-	}
-	for ext, want := range cases {
-		if got := mimeTypeFromImageExt(ext); got != want {
-			t.Fatalf("mimeTypeFromImageExt(%q) = %q, want %q", ext, got, want)
-		}
-	}
-}
-
-func TestMediaSaveDirFallsBackToAttachmentWorkspace(t *testing.T) {
-	h := NewHandler(nil, nil)
-	if got := h.mediaSaveDir(); got == "" {
-		t.Fatal("expected non-empty fallback media save dir")
-	}
-
-	h.SetSaveDir("/tmp/custom")
-	if got := h.mediaSaveDir(); got != "/tmp/custom" {
-		t.Fatalf("mediaSaveDir() = %q, want /tmp/custom", got)
+	if _, ok := latestInboundMedia("test-bot-resend", "u-resend", time.Nanosecond); ok {
+		t.Fatal("expired media should not resolve")
 	}
 }

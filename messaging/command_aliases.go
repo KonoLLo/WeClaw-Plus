@@ -1,6 +1,13 @@
 package messaging
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
+
+func isCommandDelimiter(r rune) bool {
+	return unicode.IsSpace(r) || r == '：' || r == ':'
+}
 
 type commandAliasRule struct {
 	from string
@@ -82,11 +89,11 @@ func splitBridgeCommand(text string) (string, string) {
 	if body == "" {
 		return "", ""
 	}
-	idx := strings.IndexAny(body, " \t\r\n：:")
+	idx := strings.IndexFunc(body, isCommandDelimiter)
 	if idx < 0 {
 		return "/" + body, ""
 	}
-	rest := strings.TrimLeft(body[idx:], " \t\r\n：:")
+	rest := strings.TrimLeftFunc(body[idx:], isCommandDelimiter)
 	return "/" + body[:idx], strings.TrimSpace(rest)
 }
 

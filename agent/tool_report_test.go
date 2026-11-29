@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateToolReplyDoesNotCountOtherTools(t *testing.T) {
 	report := ToolExecutionReport{}
@@ -39,6 +42,39 @@ func TestValidateTestReplyAcceptsRealShellTestCommand(t *testing.T) {
 	report.executed("server_shell")
 	if _, valid := ValidateTestReply("测试全部通过", report); valid {
 		t.Fatal("non-test shell command validated test claim")
+	}
+}
+
+func TestValidateTestReplyAcceptsUnittestShellCommand(t *testing.T) {
+	// 1.4.7 rewrote pytest into "python3 -m unittest discover", but the prefix
+	// list stayed pytest-only, so real test runs were judged as fabricated.
+	for _, command := range []string{"python3 -m unittest discover", "python -m unittest test_todo"} {
+		report := ToolExecutionReport{}
+		report.request("server_shell")
+		report.command("server_shell", command)
+		report.executed("server_shell")
+		if _, valid := ValidateTestReply("测试全部通过", report); !valid {
+			t.Fatalf("unittest command %q not treated as test evidence", command)
+		}
+	}
+	for _, command := range []string{"go test ./...", "pytest", "npm test", "python3 todo.py add x"} {
+		if IsTestCommandPrefix(command) != (command != "python3 todo.py add x") {
+			t.Fatalf("IsTestCommandPrefix(%q) = %v", command, IsTestCommandPrefix(command))
+		}
+	}
+}
+
+func TestValidateTestReplyNamesMissingToolCalls(t *testing.T) {
+	none := ToolExecutionReport{}
+	if checked, _ := ValidateTestReply("测试全部通过", none); !strings.Contains(checked, "也没有调用任何工具") {
+		t.Fatalf("zero-tool reason should say so: %q", checked)
+	}
+	other := ToolExecutionReport{}
+	other.request("server_shell")
+	other.command("server_shell", "ls -la")
+	other.executed("server_shell")
+	if checked, _ := ValidateTestReply("测试全部通过", other); !strings.Contains(checked, "没有一次是测试或构建命令") {
+		t.Fatalf("tools-called reason should say so: %q", checked)
 	}
 }
 

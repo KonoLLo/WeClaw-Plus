@@ -69,7 +69,9 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 		return completion{}, err
 	}
 	if res.status == http.StatusBadRequest && strings.Contains(strings.ToLower(res.body), "max_tokens") {
-		delete(body, "max_tokens")
+		// max_tokens is required by the Anthropic API; deleting it guarantees
+		// another 400. Lower it instead.
+		body["max_tokens"] = 4096
 		data, _ = json.Marshal(body)
 		res, err = a.doAnthropicComplete(ctx, data)
 		if err == nil {
@@ -90,6 +92,11 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 		if err == nil {
 			return res, nil
 		}
+	}
+	// A retry can fail at the transport layer; status 0 means there is no HTTP
+	// response to classify. Keep the transport error instead of reporting HTTP 0.
+	if res.status == 0 && err != nil {
+		return completion{}, err
 	}
 	return completion{status: res.status, body: res.body}, &HTTPStatusError{Status: res.status, Body: res.body, RetryAfter: res.retryAfter}
 }

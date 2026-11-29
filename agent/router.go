@@ -174,6 +174,11 @@ func (a *RoutingAgent) newFallbackError(target *HTTPAgent, cause error) *Fallbac
 func (a *RoutingAgent) stageFallback(conversationID, kind string, content any, attachments []Attachment, fallbackErr *FallbackRequiredError) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Never overwrite an unresolved request: /retry must replay what the user
+	// actually asked, not silently replace it with the latest failed message.
+	if existing, ok := a.pending[conversationID]; ok && time.Since(existing.CreatedAt) <= fallbackPendingTTL {
+		return
+	}
 	a.pending[conversationID] = &fallbackRequest{Kind: kind, Content: content, Attachments: attachments, CreatedAt: time.Now(), Err: fallbackErr}
 }
 

@@ -27,7 +27,9 @@ const (
 type CheckpointManager struct {
 	db           *store.DB
 	dir          string
+	cfgMu        sync.RWMutex
 	userResolver func(string) string
+	quota        func(string, int64) error
 	restoreMu    sync.Mutex
 }
 
@@ -37,12 +39,33 @@ func NewCheckpointManager(db *store.DB) *CheckpointManager {
 }
 
 func (m *CheckpointManager) SetUserResolver(resolver func(string) string) {
+	m.cfgMu.Lock()
 	m.userResolver = resolver
+	m.cfgMu.Unlock()
+}
+
+// SetQuotaChecker rejects a snapshot when it would push the account over quota.
+// Snapshots are written first and removed on rejection: a 500MB single snapshot
+// is cheap to undo, while pre-estimating the workspace size would duplicate the
+// whole walk.
+func (m *CheckpointManager) SetQuotaChecker(fn func(userID string, bytes int64) error) {
+	m.cfgMu.Lock()
+	m.quota = fn
+	m.cfgMu.Unlock()
+}
+
+func (m *CheckpointManager) quotaChecker() func(string, int64) error {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.quota
 }
 
 func (m *CheckpointManager) userFor(userID string) string {
-	if m.userResolver != nil {
-		if username := m.userResolver(userID); username != "" {
+	m.cfgMu.RLock()
+	resolver := m.userResolver
+	m.cfgMu.RUnlock()
+	if resolver != nil {
+		if username := resolver(userID); username != "" {
 			return username
 		}
 	}
@@ -80,6 +103,14 @@ func (m *CheckpointManager) create(ctx context.Context, userID, root, label stri
 		snapshotPath := filepath.Join(m.dir, checkpointDirKey(userID, root), id+".zip")
 		if err := snapshotWorkspaceZip(root, snapshotPath); err != nil {
 			return store.Checkpoint{}, err
+		}
+		if quota := m.quotaChecker(); quota != nil {
+			if info, statErr := os.Stat(snapshotPath); statErr == nil {
+				if quotaErr := quota(userID, info.Size()); quotaErr != nil {
+					_ = os.Remove(snapshotPath)
+					return store.Checkpoint{}, fmt.Errorf("检查点超出磁盘配额：%w", quotaErr)
+				}
+			}
 		}
 		if username := m.userFor(userID); username != "" {
 			if err := chownWorkspacePath(snapshotPath, username); err != nil {
@@ -176,26 +207,39 @@ func (m *CheckpointManager) StartCleanup(ctx context.Context) {
 }
 
 func (m *CheckpointManager) cleanup(userID, root, keepID string) {
-	items, err := m.List(userID, "", 1000)
-	if err != nil {
-		return
-	}
-	autoCount := 0
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	for i := len(items) - 1; i >= 0; i-- {
-		item := items[i]
-		if item.ID == keepID || !item.Auto || item.Pinned {
-			continue
+	// Page through the oldest entries: a single LIMIT used to leave everything
+	// past the newest 1000 unreachable.
+	for pass := 0; pass < 20; pass++ {
+		items, err := m.db.ListCheckpointsOldest(userID, 1000)
+		if err != nil || len(items) == 0 {
+			return
 		}
-		autoCount++
-		if autoCount <= checkpointAutoLimit && item.CreatedAt.After(cutoff) {
-			continue
+		autoCount := 0
+		deleted := 0
+		for _, item := range items {
+			if item.ID == keepID || !item.Auto || item.Pinned {
+				continue
+			}
+			autoCount++
+			if autoCount <= checkpointAutoLimit && item.CreatedAt.After(cutoff) {
+				continue
+			}
+			// Remove the file before the row: a failed delete keeps the record so
+			// the next pass retries instead of leaking an orphaned snapshot.
+			if item.SnapshotPath != "" {
+				if err := os.Remove(item.SnapshotPath); err != nil && !os.IsNotExist(err) {
+					log.Printf("[checkpoint] failed to remove snapshot %s: %v", item.SnapshotPath, err)
+					continue
+				}
+			}
+			if err := m.db.DeleteCheckpoint(userID, item.ID); err != nil {
+				continue
+			}
+			deleted++
 		}
-		if err := m.db.DeleteCheckpoint(userID, item.ID); err != nil {
-			continue
-		}
-		if item.SnapshotPath != "" {
-			_ = os.Remove(item.SnapshotPath)
+		if deleted == 0 {
+			return
 		}
 	}
 }

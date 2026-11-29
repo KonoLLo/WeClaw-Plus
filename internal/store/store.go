@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +18,27 @@ type DB struct {
 	db *sql.DB
 }
 
+// sqliteDSN keeps the pragmas on every connection. Exec'ing "PRAGMA ..." once
+// only configures the connection it runs on; a replacement connection used to
+// come up with foreign_keys=0 and busy_timeout=0.
+func sqliteDSN(path string) string {
+	query := url.Values{}
+	for _, pragma := range []string{
+		"busy_timeout(5000)",
+		"foreign_keys(1)",
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
+		"journal_size_limit(67108864)",
+	} {
+		query.Add("_pragma", pragma)
+	}
+	target := filepath.ToSlash(path)
+	if path == ":memory:" {
+		target = ":memory:"
+	}
+	return "file:" + target + "?" + query.Encode()
+}
+
 func Open(path string) (*DB, error) {
 	if path == "" {
 		return nil, fmt.Errorf("数据库路径为空")
@@ -25,24 +48,12 @@ func Open(path string) (*DB, error) {
 			return nil, fmt.Errorf("创建数据库目录失败：%w", err)
 		}
 	}
-	conn, err := sql.Open("sqlite", path)
+	conn, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败：%w", err)
 	}
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
-	for _, pragma := range []string{
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA synchronous=NORMAL",
-		"PRAGMA journal_size_limit=67108864",
-	} {
-		if _, err := conn.Exec(pragma); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("设置数据库参数失败：%w", err)
-		}
-	}
 	if err := migrate(conn); err != nil {
 		conn.Close()
 		return nil, err
@@ -279,6 +290,22 @@ func ensureArtifactPathUniqueness(conn *sql.DB) error {
 		return fmt.Errorf("开始清理重复产出物失败：%w", err)
 	}
 	defer rollbackUnlessCommitted(tx)
+	// Collect the paths whose rows are about to disappear so their files can be
+	// reclaimed instead of becoming permanent orphans.
+	rows, err := tx.Query(`SELECT path FROM artifacts WHERE rowid NOT IN (
+		SELECT MAX(rowid) FROM artifacts GROUP BY account_id, user_id, path
+	)`)
+	if err != nil {
+		return fmt.Errorf("读取重复产出物失败：%w", err)
+	}
+	var orphans []string
+	for rows.Next() {
+		var path string
+		if rows.Scan(&path) == nil && path != "" {
+			orphans = append(orphans, path)
+		}
+	}
+	rows.Close()
 	if _, err := tx.Exec(`DELETE FROM artifacts WHERE rowid NOT IN (
 		SELECT MAX(rowid) FROM artifacts GROUP BY account_id, user_id, path
 	)`); err != nil {
@@ -291,7 +318,43 @@ func ensureArtifactPathUniqueness(conn *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交产出物唯一约束失败：%w", err)
 	}
+	reclaimOrphanArtifacts(conn, orphans)
 	return ensureAccountIndexes(conn)
+}
+
+// reclaimOrphanArtifacts removes files that no remaining row references. It only
+// touches the managed artifacts root, so user project files are never deleted.
+func reclaimOrphanArtifacts(conn *sql.DB, orphans []string) {
+	if len(orphans) == 0 {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	root := filepath.Join(home, ".weclaw", "workspace", "artifacts")
+	seen := make(map[string]struct{}, len(orphans))
+	for _, path := range orphans {
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(root, abs)
+		if err != nil || rel == "." || !filepath.IsLocal(rel) {
+			continue
+		}
+		var count int
+		if err := conn.QueryRow(`SELECT COUNT(*) FROM artifacts WHERE path=?`, path).Scan(&count); err != nil || count > 0 {
+			continue
+		}
+		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			log.Printf("[store] failed to reclaim orphan artifact %s: %v", abs, err)
+		}
+	}
 }
 
 func migrateAccountRegistry(conn *sql.DB) error {

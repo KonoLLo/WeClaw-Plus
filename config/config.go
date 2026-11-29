@@ -12,6 +12,9 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
+	// ConfigVersion guards against an older binary silently rewriting (and
+	// dropping) fields it does not know about.
+	ConfigVersion      int                      `json:"config_version,omitempty"`
 	DefaultAgent       string                   `json:"default_agent"`
 	APIAddr            string                   `json:"api_addr,omitempty"`
 	SaveDir            string                   `json:"save_dir,omitempty"`
@@ -28,6 +31,9 @@ type Config struct {
 	Office             OfficeConfig             `json:"office,omitempty"`
 	VideoUnderstanding VideoUnderstandingConfig `json:"video_understanding,omitempty"`
 }
+
+// CurrentConfigVersion is the version written by this build.
+const CurrentConfigVersion = 1
 
 // ServerShellConfig enables the server_shell tool: the HTTP agent may run
 // shell commands on the host through function calling. Off unless enabled.
@@ -253,6 +259,9 @@ func Load() (*Config, error) {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if cfg.ConfigVersion > CurrentConfigVersion {
+		return nil, fmt.Errorf("配置文件版本 %d 高于当前程序支持的 %d，请升级程序后再运行（拒绝覆盖配置）", cfg.ConfigVersion, CurrentConfigVersion)
+	}
 	if cfg.Agents == nil {
 		cfg.Agents = make(map[string]AgentConfig)
 	}
@@ -284,6 +293,7 @@ func Save(cfg *Config) error {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
+	cfg.ConfigVersion = CurrentConfigVersion
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)

@@ -106,9 +106,9 @@ func formatOutgoingText(text string) string {
 // SendTextReply sends a text reply to a user through the iLink API.
 // If clientID is empty, a new one is generated.
 func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, clientID string) error {
-	if clientID == "" {
-		clientID = NewClientID()
-	}
+	// Every standalone text message needs a fresh client_id. Reusing the
+	// inbound ID makes later async notices in the same task disappear in WeChat.
+	clientID = NewClientID()
 	if contextToken == "" {
 		token, err := ilink.LoadContextToken(client.BotID(), toUserID)
 		if err != nil {

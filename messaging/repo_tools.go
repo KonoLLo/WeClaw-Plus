@@ -319,7 +319,21 @@ func (h *vibeRepoHandler) RepoRead(ctx context.Context, rawPath string, startLin
 	if isInternalRepoFile(filepath.Base(path)) {
 		return "", fmt.Errorf("内部索引文件不可读取")
 	}
-	info, err := os.Stat(path)
+	rel, err := filepath.Rel(h.root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("路径不在项目目录中")
+	}
+	rootHandle, err := os.OpenRoot(h.root)
+	if err != nil {
+		return "", err
+	}
+	defer rootHandle.Close()
+	file, err := rootHandle.Open(rel)
+	if err != nil {
+		return "", fmt.Errorf("文件不存在或无法安全打开")
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("文件不存在或不是普通文件")
 	}
@@ -338,11 +352,6 @@ func (h *vibeRepoHandler) RepoRead(ctx context.Context, rawPath string, startLin
 	if endLine-startLine > 999 {
 		endLine = startLine + 999
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	var lines []string

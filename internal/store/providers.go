@@ -308,7 +308,7 @@ func (d *DB) GetAccountSettings(accountID int64) (AccountSettings, error) {
 		if accountErr != nil {
 			return AccountSettings{}, accountErr
 		}
-		if ok && (account.ID == 1 || account.IsAdmin) {
+		if ok && account.IsAdmin {
 			item.ImageEnabled, item.VideoEnabled, item.VibeEnabled = true, true, true
 		}
 		return item, nil
@@ -325,11 +325,26 @@ func (d *DB) GetAccountSettings(accountID int64) (AccountSettings, error) {
 	return item, nil
 }
 
+// accountFeatureDefaults mirrors GetAccountSettings' no-row defaults. Inserting
+// a settings row for another purpose must not silently disable the default
+// capabilities of the admin account.
+func (d *DB) accountFeatureDefaults(accountID int64) (image, video, vibe int) {
+	account, ok, err := d.GetAccount(accountID)
+	if err != nil || !ok {
+		return 0, 0, 0
+	}
+	if account.IsAdmin {
+		return 1, 1, 1
+	}
+	return 0, 0, 0
+}
+
 func (d *DB) SetAccountDefaultAgent(accountID int64, name string) error {
+	image, video, vibe := d.accountFeatureDefaults(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, ?, 1, '', 0, 0, 0, ?)
+		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, ?, 1, '', ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET default_agent=CASE WHEN excluded.default_agent<>'' THEN excluded.default_agent ELSE account_settings.default_agent END,
-		updated_at=excluded.updated_at`, accountID, strings.TrimSpace(name), unixTime(time.Now().UTC()))
+		updated_at=excluded.updated_at`, accountID, strings.TrimSpace(name), image, video, vibe, unixTime(time.Now().UTC()))
 	if err != nil {
 		return fmt.Errorf("保存默认助手失败：%w", err)
 	}
@@ -337,10 +352,11 @@ func (d *DB) SetAccountDefaultAgent(accountID int64, name string) error {
 }
 
 func (d *DB) SetAccountAutoSearch(accountID int64, enabled bool) error {
+	image, video, vibe := d.accountFeatureDefaults(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, '', ?, '', 0, 0, 0, ?)
+		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, '', ?, '', ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET auto_search=excluded.auto_search, updated_at=excluded.updated_at`,
-		accountID, boolInt(enabled), unixTime(time.Now().UTC()))
+		accountID, boolInt(enabled), image, video, vibe, unixTime(time.Now().UTC()))
 	if err != nil {
 		return fmt.Errorf("保存自动搜索设置失败：%w", err)
 	}
@@ -364,11 +380,12 @@ func (d *DB) SetAccountPersona(accountID int64, persona string) error {
 		return fmt.Errorf("账号编号无效")
 	}
 	persona = strings.TrimSpace(persona)
+	image, video, vibe := d.accountFeatureDefaults(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
 		image_enabled, video_enabled, vibe_enabled, persona, persona_set, updated_at)
-		VALUES(?, '', 1, '', 0, 0, 0, ?, 1, ?)
+		VALUES(?, '', 1, '', ?, ?, ?, ?, 1, ?)
 		ON CONFLICT(account_id) DO UPDATE SET persona=excluded.persona, persona_set=1, updated_at=excluded.updated_at`,
-		accountID, persona, unixTime(time.Now().UTC()))
+		accountID, image, video, vibe, persona, unixTime(time.Now().UTC()))
 	if err != nil {
 		return fmt.Errorf("保存账号性格失败：%w", err)
 	}

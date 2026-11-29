@@ -46,7 +46,9 @@ func (d *DB) UpsertArtifact(artifact Artifact) (Artifact, error) {
 			source=excluded.source, task_id=excluded.task_id,
 			created_at=CASE WHEN artifacts.expires_at<=strftime('%s','now') THEN excluded.created_at ELSE artifacts.created_at END,
 			sent_at=CASE WHEN artifacts.expires_at<=strftime('%s','now') THEN excluded.sent_at ELSE artifacts.sent_at END,
-			expires_at=CASE WHEN artifacts.expires_at<=strftime('%s','now') THEN excluded.expires_at ELSE artifacts.expires_at END
+			-- Re-registering means the file was rewritten; extend its lifetime even
+			-- when it has not expired yet, otherwise active files age out early.
+			expires_at=excluded.expires_at
 		RETURNING id, user_id, name, path, mime_type, source, task_id, created_at, sent_at, expires_at`,
 		accountID, artifact.ID, artifact.UserID, artifact.Name, artifact.Path, artifact.MIMEType, artifact.Source,
 		artifact.TaskID, unixTime(artifact.CreatedAt), sentAt, unixTime(artifact.ExpiresAt)).Scan(

@@ -39,6 +39,11 @@ func CleanShellEnv(home, username string) []string {
 func configureShellIdentity(cmd *exec.Cmd, username string) error {
 	username = strings.TrimSpace(username)
 	if username == "" {
+		// Running the model's shell as the daemon user is a privilege escalation
+		// foot-gun: when the daemon runs as root that is unrestricted host access.
+		if os.Geteuid() == 0 {
+			return fmt.Errorf("server_shell.user 不能为空：root 运行时必须以低权限账号执行命令")
+		}
 		cmd.Env = cleanShellEnv(mustUserHome(), currentUsername())
 		return nil
 	}

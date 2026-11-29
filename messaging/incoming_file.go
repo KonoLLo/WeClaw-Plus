@@ -310,6 +310,18 @@ func (h *Handler) attachPendingIncomingFile(userID, agentType, message string) s
 // findRecentIncomingFile recovers an upload saved by an earlier process. The
 // sidecar written next to every file carries the sender, so one user cannot
 // pick up another user's file.
+// sidecarOwnerID parses the exact owner from the sidecar header. Matching the
+// whole value avoids accepting a prefix of another user's ID.
+func sidecarOwnerID(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "from_user_id:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "from_user_id:"))
+		}
+	}
+	return ""
+}
+
 func (h *Handler) findRecentIncomingFile(userID string) (pendingIncomingFile, bool) {
 	return h.findRecentIncomingFileWithExt(userID, "")
 }
@@ -353,9 +365,10 @@ func (h *Handler) findRecentIncomingFileWithExt(userID, ext string) (pendingInco
 				continue
 			}
 			body := string(sidecar)
-			ownerMatch := strings.Contains(body, "from_user_id: "+userID+"\n")
+			owner := sidecarOwnerID(body)
+			ownerMatch := owner != "" && owner == userID
 			if !ownerMatch && accountID == legacyIncomingAccountID && dir == baseDir {
-				ownerMatch = strings.Contains(body, "from_user_id: "+rawUserID+"\n")
+				ownerMatch = owner != "" && owner == rawUserID
 			}
 			if !ownerMatch {
 				continue

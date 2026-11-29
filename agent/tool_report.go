@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -94,6 +95,32 @@ func (r ToolExecutionReport) ForTool(tool string) ToolStats {
 	return ToolStats{}
 }
 
+// mergeToolReports accumulates two rounds of the same Vibe step so a corrective
+// retry cannot erase the evidence the first round actually produced.
+func mergeToolReports(primary, extra ToolExecutionReport) ToolExecutionReport {
+	merged := ToolExecutionReport{
+		Requested: primary.Requested + extra.Requested,
+		Executed:  primary.Executed + extra.Executed,
+		Staged:    primary.Staged + extra.Staged,
+		Blocked:   primary.Blocked + extra.Blocked,
+		Failed:    primary.Failed + extra.Failed,
+		ByTool:    make(map[string]ToolStats, len(primary.ByTool)+len(extra.ByTool)),
+	}
+	for _, source := range []ToolExecutionReport{primary, extra} {
+		for tool, stats := range source.ByTool {
+			current := merged.ByTool[tool]
+			current.Requested += stats.Requested
+			current.Executed += stats.Executed
+			current.Staged += stats.Staged
+			current.Blocked += stats.Blocked
+			current.Failed += stats.Failed
+			current.Commands = append(append([]string(nil), current.Commands...), stats.Commands...)
+			merged.ByTool[tool] = current
+		}
+	}
+	return merged
+}
+
 func (r ToolExecutionReport) shellStats() ToolStats {
 	if r.ByTool == nil {
 		return ToolStats{Requested: r.Requested, Executed: r.Executed, Staged: r.Staged, Blocked: r.Blocked, Failed: r.Failed}
@@ -106,24 +133,68 @@ func ValidateToolReply(reply string, report ToolExecutionReport) (string, bool) 
 }
 
 func ValidateTestReply(reply string, report ToolExecutionReport) (string, bool) {
+	if !testSuccessClaim.MatchString(reply) && !testFailureClaim.MatchString(reply) {
+		return reply, true
+	}
 	stats := report.ForTool("test_run")
 	if stats.Requested == 0 {
 		shell := report.shellStats()
-		if hasTestCommand(shell.Commands) {
-			stats = shell
+		if !containsTestCommand(shell.Commands) {
+			return "本轮没有运行任何测试或构建命令" + toolCallHint(report), false
 		}
+		stats = shell
 	}
-	claims := testSuccessClaim.MatchString(reply) || testFailureClaim.MatchString(reply)
-	return validateExecutionReply(reply, stats, claims, "测试或构建")
+	if stats.Executed == 0 && stats.Staged == 0 {
+		return "本轮的测试或构建没有成功执行，因此没有可验证的执行结果。", false
+	}
+	return reply, true
 }
 
-func hasTestCommand(commands []string) bool {
+func containsTestCommand(commands []string) bool {
 	for _, command := range commands {
-		command = strings.TrimSpace(command)
-		for _, prefix := range []string{"go test", "go build", "go vet", "npm test", "npm run build", "pnpm test", "pnpm run build", "cargo test", "cargo build", "pytest", "python -m pytest", "python3 -m pytest", "git diff --check"} {
-			if command == prefix || strings.HasPrefix(command, prefix+" ") {
-				return true
-			}
+		if IsTestCommandPrefix(command) {
+			return true
+		}
+	}
+	return false
+}
+
+// toolCallHint distinguishes "the model called nothing" from "the model called
+// tools but skipped the tests", which need different next steps.
+func toolCallHint(report ToolExecutionReport) string {
+	if report.Requested == 0 {
+		return "（本轮也没有调用任何工具）"
+	}
+	return fmt.Sprintf("（本轮调用了 %d 次工具，但没有一次是测试或构建命令）", report.Requested)
+}
+
+// TestCommandPrefixes is the single authority for commands that count as real
+// verification work. messaging.isSafeVibeCommand reuses it so the evidence
+// check and the test_run/verify gate can never drift apart again — they did in
+// 1.4.7, where "python3 -m unittest discover" was accepted as a verify command
+// but rejected by both gates.
+var TestCommandPrefixes = []string{
+	"go test", "go build", "go vet",
+	"npm test", "npm run build",
+	"pnpm test", "pnpm run build",
+	"cargo test", "cargo build",
+	"pytest", "python -m pytest", "python3 -m pytest",
+	"python -m unittest", "python3 -m unittest",
+	"phpunit", "mvn test", "gradle test", "dotnet test", "mix test",
+	"git diff --check",
+}
+
+// IsTestCommandPrefix reports whether command is an allowed verification
+// command. Compound commands are rejected; the caller must keep its own
+// injection screening.
+func IsTestCommandPrefix(command string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return false
+	}
+	for _, prefix := range TestCommandPrefixes {
+		if command == prefix || strings.HasPrefix(command, prefix+" ") {
+			return true
 		}
 	}
 	return false

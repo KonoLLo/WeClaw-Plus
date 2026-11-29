@@ -59,31 +59,28 @@ func (l *RateLimiter) Acquire(ctx context.Context, tokens int) (func(), error) {
 	if tokens < 1 {
 		tokens = 1
 	}
-	select {
-	case l.sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	release := func() { <-l.sem }
-
+	// Wait for the rate window before taking the concurrency slot: holding the
+	// slot during a 60s TPM wait blocks every other session on the same model.
 	for {
 		if err := ctx.Err(); err != nil {
-			release()
 			return nil, err
 		}
 		wait, err := l.reserveLocked(tokens)
 		if err != nil {
-			release()
 			return nil, err
 		}
 		if wait <= 0 {
-			return release, nil
+			select {
+			case l.sem <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return func() { <-l.sem }, nil
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			release()
 			return nil, ctx.Err()
 		case <-timer.C:
 		}

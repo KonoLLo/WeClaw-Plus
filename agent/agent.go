@@ -173,6 +173,6 @@ func MessageWithAttachmentFallback(message string, attachments []Attachment) str
 			b.WriteString(")")
 		}
 	}
-	b.WriteString("\n请按需查看并处理这些附件。")
+	b.WriteString("\n请按需查看并处理这些附件。如果用户要求重新发送某个附件，请先用你本来的语气正常回复一句，再在单独一行原样输出该文件的绝对路径，系统会自动发送；不要只输出路径。")
 	return b.String()
 }

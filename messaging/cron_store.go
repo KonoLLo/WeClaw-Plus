@@ -3,6 +3,7 @@ package messaging
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -94,7 +95,15 @@ func (s *CronStore) Load() error {
 
 	var file cronStoreFile
 	if err := json.Unmarshal(data, &file); err != nil {
-		return fmt.Errorf("解析定时任务数据失败：%w", err)
+		// Keep the damaged file: otherwise the next Save would overwrite every
+		// existing job with the empty in-memory list.
+		backup := fmt.Sprintf("%s.corrupt-%d", s.path, time.Now().Unix())
+		if renameErr := os.Rename(s.path, backup); renameErr != nil {
+			return fmt.Errorf("解析定时任务数据失败，且无法备份原文件（已拒绝覆盖）：%w", err)
+		}
+		s.jobs = nil
+		log.Printf("[cron] corrupt store moved to %s: %v", backup, err)
+		return fmt.Errorf("解析定时任务数据失败，原文件已备份到 %s：%w", backup, err)
 	}
 	s.jobs = file.Jobs
 	return nil

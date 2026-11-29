@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -117,6 +118,73 @@ func TestVibeQuotaGateRejectsProjectBeforeCreatingFiles(t *testing.T) {
 	}
 }
 
+type vibePlanAgent struct {
+	*fakeAgent
+	reply string
+}
+
+func (a *vibePlanAgent) ChatClean(context.Context, string) (string, error) {
+	return a.reply, nil
+}
+
+func TestVibeVerifyCommandAvailability(t *testing.T) {
+	if vibeVerifyCommandAvailable("weclaw-command-that-does-not-exist") {
+		t.Fatal("missing command should be unavailable")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vibeVerifyCommandAvailable(executable) {
+		t.Fatalf("current test executable should be available: %s", executable)
+	}
+}
+
+func TestVibeEnsureVerifyCommandsUpdatesExistingPlan(t *testing.T) {
+	root := t.TempDir()
+	task := &vibeTask{meta: vibeProjectMeta{
+		ID:      "p1",
+		WorkDir: root,
+		Plan:    VibePlan{Summary: "demo", Steps: []string{"step"}, Verify: []string{"weclaw-command-that-does-not-exist"}},
+	}}
+	manager := &VibeManager{}
+	planner := &vibePlanAgent{
+		fakeAgent: &fakeAgent{},
+		reply:     `["git diff --check"]`,
+	}
+	if err := manager.ensureVibeVerifyCommands(context.Background(), task, planner); err != nil {
+		t.Fatal(err)
+	}
+	if got := task.meta.Plan.Verify; len(got) != 1 || got[0] != "git diff --check" {
+		t.Fatalf("verify commands=%v, want git diff --check", got)
+	}
+}
+
+func TestVibeEnsureVerifyCommandsFallsBackToUnittest(t *testing.T) {
+	if vibeVerifyCommandAvailable("pytest") || vibeVerifyCommandAvailable("python3 -m pytest") {
+		t.Skip("pytest is available in this environment")
+	}
+	if !vibeVerifyCommandAvailable("python3 -m unittest discover") {
+		t.Skip("python3 unittest is unavailable in this environment")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "test_sample.py"), []byte("def test_ok():\n    assert True\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	task := &vibeTask{meta: vibeProjectMeta{
+		ID:      "p1",
+		WorkDir: root,
+		Plan:    VibePlan{Summary: "demo", Steps: []string{"step"}, Verify: []string{"pytest"}},
+	}}
+	manager := &VibeManager{}
+	if err := manager.ensureVibeVerifyCommands(context.Background(), task, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := task.meta.Plan.Verify; len(got) != 1 || got[0] != "python3 -m unittest discover" {
+		t.Fatalf("verify commands=%v, want python3 -m unittest discover", got)
+	}
+}
+
 func TestVibeInitDevlogCreatesProjectContext(t *testing.T) {
 	root := t.TempDir()
 	task := &vibeTask{meta: vibeProjectMeta{
@@ -203,6 +271,283 @@ func TestVibeQuotaGateRejectsBeforeEachStep(t *testing.T) {
 	}
 	if task.meta.Status != "failed" || !strings.Contains(task.meta.LastError, quotaExceededMessage) {
 		t.Fatalf("task was not explicitly failed: %#v", task.meta)
+	}
+}
+
+type vibeNarrateSession struct {
+	chats   int
+	errs    []error
+	remarks []string
+}
+
+func (s *vibeNarrateSession) Chat(_ context.Context, prompt string) (string, error) {
+	s.remarks = append(s.remarks, prompt)
+	err := s.errs[s.chats]
+	s.chats++
+	return "", err
+}
+
+type vibeNarrateAgent struct {
+	*fakeAgent
+	session *vibeNarrateSession
+}
+
+func (a *vibeNarrateAgent) NewVibeSession(string, string, ...agent.VibeSessionOptions) (agent.VibeChatter, error) {
+	return a.session, nil
+}
+
+// A narrated-but-unverified step must not stall the project when the system can
+// obtain the evidence itself.
+func TestVibeRunsVerificationItselfWhenModelOnlyNarrates(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	workDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", workDir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "todo.py"), []byte("print('ok')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session := &vibeNarrateSession{errs: []error{
+		fmt.Errorf("%w：本轮没有运行任何测试或构建命令", agent.ErrUnverifiedClaim),
+		errors.New("boom"),
+	}}
+	notices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ret":0}`)
+	}))
+	defer notices.Close()
+	manager := &VibeManager{cfg: config.VibeConfig{TimeoutMinutes: 1}, tasks: make(map[string]*vibeTask)}
+	task := &vibeTask{
+		client: ilink.NewClient(&ilink.Credentials{BotToken: "token", ILinkBotID: "bot", BaseURL: notices.URL}),
+		msg:    ilink.WeixinMessage{FromUserID: "user-1"},
+		meta: vibeProjectMeta{
+			ID: "p1", UserID: scopedU1, Status: "executing", WorkDir: workDir,
+			Plan: VibePlan{Steps: []string{"第一步", "第二步"}, Verify: []string{"git diff --check"}},
+		},
+	}
+	manager.tasks[scopedU1] = task
+	manager.runTask(context.Background(), scopedU1, task, &vibeNarrateAgent{fakeAgent: &fakeAgent{}, session: session}, 0)
+	if session.chats != 2 {
+		t.Fatalf("session chats=%d, want the second step to run after system verification", session.chats)
+	}
+	devlog, err := os.ReadFile(filepath.Join(workDir, "DEVLOG.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(devlog), "系统代跑验证") {
+		t.Fatalf("DEVLOG missing the system-run verification record:\n%s", devlog)
+	}
+	if task.meta.Status != "failed" || !strings.Contains(task.meta.LastError, "boom") {
+		t.Fatalf("second step should still fail normally: status=%q lastError=%q", task.meta.Status, task.meta.LastError)
+	}
+}
+
+func TestVibeSkipDirsCoverBuildOutputs(t *testing.T) {
+	for _, name := range []string{"target", "dist", "build", "out", "obj", "bin", ".gradle", "node_modules", ".git", "logs"} {
+		if !isVibeSkipDir(name) || !skipPackDir(name) {
+			t.Fatalf("%s must be skipped for scan and packaging", name)
+		}
+	}
+	if isVibeSkipDir("src") {
+		t.Fatal("source directory must not be skipped")
+	}
+}
+
+func TestVibeSubstantialFilesIgnoresBuildOutput(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "target"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct{ path, body string }{
+		{filepath.Join("target", "app.class"), "x"},
+		{"DEVLOG.md", "x"},
+		{"project.json", "{}"},
+	} {
+		if err := os.WriteFile(filepath.Join(root, item.path), []byte(item.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if vibeHasSubstantialFiles(root) {
+		t.Fatal("build output must not count as substantial source")
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !vibeHasSubstantialFiles(root) {
+		t.Fatal("source file was not counted")
+	}
+}
+
+func TestVibeSubstantialFilesUsesGitIgnore(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("target/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "target"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "target", "app.class"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if vibeHasSubstantialFiles(root) {
+		t.Fatal("gitignored build output counted as substantial")
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.py"), []byte("print(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !vibeHasSubstantialFiles(root) {
+		t.Fatal("tracked source file was missed")
+	}
+}
+
+func TestVibePythonTestDirsFindsSubdirectories(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "test_cases"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for path, body := range map[string]string{
+		filepath.Join("test_cases", "test_case_1.py"): "import unittest\n",
+		filepath.Join("test_cases", "helper_test.py"): "import unittest\n",
+		"main.py":                                "print('x')\n",
+		filepath.Join(".git", "test_ignored.py"): "x\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, path), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs := vibePythonTestDirs(root)
+	if len(dirs) != 1 || dirs[0] != "test_cases" {
+		t.Fatalf("dirs = %v, want [test_cases]", dirs)
+	}
+}
+
+func TestRunVibeVerificationFallsBackToTestSubdirectory(t *testing.T) {
+	python := ""
+	for _, candidate := range []string{"python3", "python"} {
+		path, err := exec.LookPath(candidate)
+		if err != nil {
+			continue
+		}
+		// Windows ships a Store stub named python3 that exits 9009.
+		if out, runErr := exec.Command(path, "-c", "print(1)").CombinedOutput(); runErr == nil && strings.Contains(string(out), "1") {
+			python = candidate
+			break
+		}
+	}
+	if python == "" {
+		t.Skip("python not available")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "test_cases"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	testFile := "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"
+	if err := os.WriteFile(filepath.Join(root, "test_cases", "test_case_1.py"), []byte(testFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shell := agent.NewServerShell(0, 0, "")
+	shell.WorkDir = root
+	planned := python + " -m unittest discover"
+	actual, out, err := runVibeVerification(context.Background(), shell, "u1", planned)
+	if err != nil {
+		t.Fatalf("fallback should pass: err=%v out=%q", err, out)
+	}
+	if actual == planned || !strings.Contains(actual, "-s test_cases") {
+		t.Fatalf("actual command = %q, want discover -s test_cases", actual)
+	}
+	if !strings.Contains(out, "Ran 1 test") {
+		t.Fatalf("output = %q, want one test executed", out)
+	}
+}
+
+func TestVibeReportsNonUnittestTestFiles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "test_cases"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bare := "def test_project_initialization():\n    assert 'project' in os.listdir('.')\n"
+	if err := os.WriteFile(filepath.Join(root, "test_cases", "test_case_1.py"), []byte(bare), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if vibePythonTestsUseUnittest(root) {
+		t.Fatal("bare test function must not count as unittest test")
+	}
+	if err := os.WriteFile(filepath.Join(root, "test_cases", "test_case_1.py"), []byte("import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !vibePythonTestsUseUnittest(root) {
+		t.Fatal("TestCase class should be detected")
+	}
+}
+
+func TestNormalizeVibeVerifyResultRejectsZeroTests(t *testing.T) {
+	if _, err := normalizeVibeVerifyResult("Ran 0 tests in 0.000s\n\nOK", nil); err == nil {
+		t.Fatal("zero-test unittest run must not count as verification")
+	}
+	if _, err := normalizeVibeVerifyResult("Ran 4 tests in 0.003s\n\nOK", nil); err != nil {
+		t.Fatalf("real test run was rejected: %v", err)
+	}
+}
+
+func TestVibeRejectsMetadataOnlyProjectDuringSystemVerification(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	workDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", workDir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	for _, name := range []string{"DEVLOG.md", "project.json"} {
+		if err := os.WriteFile(filepath.Join(workDir, name), []byte("metadata"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if vibeHasSubstantialFiles(workDir) {
+		t.Fatal("metadata-only project must not count as substantive output")
+	}
+	session := &vibeNarrateSession{errs: []error{
+		fmt.Errorf("%w：本轮没有运行任何测试或构建命令", agent.ErrUnverifiedClaim),
+		errors.New("must not reach step two"),
+	}}
+	notices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ret":0}`)
+	}))
+	defer notices.Close()
+	manager := &VibeManager{cfg: config.VibeConfig{TimeoutMinutes: 1}, tasks: make(map[string]*vibeTask)}
+	task := &vibeTask{
+		client: ilink.NewClient(&ilink.Credentials{BotToken: "token", ILinkBotID: "bot", BaseURL: notices.URL}),
+		msg:    ilink.WeixinMessage{FromUserID: "user-1"},
+		meta: vibeProjectMeta{
+			ID: "p1", UserID: scopedU1, Status: "executing", WorkDir: workDir,
+			Plan: VibePlan{Steps: []string{"第一步", "第二步"}, Verify: []string{"git diff --check"}},
+		},
+	}
+	manager.tasks[scopedU1] = task
+	manager.runTask(context.Background(), scopedU1, task, &vibeNarrateAgent{fakeAgent: &fakeAgent{}, session: session}, 0)
+	if session.chats != 1 {
+		t.Fatalf("session chats=%d, metadata-only project must not advance", session.chats)
+	}
+	if task.meta.Status != "paused" || !strings.Contains(task.meta.LastError, "实际产出文件") {
+		t.Fatalf("metadata-only project should pause with a clear reason: status=%q error=%q", task.meta.Status, task.meta.LastError)
+	}
+	devlog, err := os.ReadFile(filepath.Join(workDir, "DEVLOG.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(devlog), "系统直接运行验证命令并通过") {
+		t.Fatal("metadata-only project must not record a successful system verification")
 	}
 }
 
@@ -485,7 +830,9 @@ func TestBuildStateBlueprint(t *testing.T) {
 }
 
 func TestSafeVibeCommand(t *testing.T) {
-	for _, command := range []string{"go test ./...", "go build ./...", "npm test", "python -m pytest", "git diff --check"} {
+	// The verify-command rewriter produces "python3 -m unittest discover", so
+	// the shared gate must accept it or verification is skipped as unreachable.
+	for _, command := range []string{"go test ./...", "go build ./...", "npm test", "python -m pytest", "python3 -m unittest discover", "python -m unittest test_todo", "git diff --check"} {
 		if !isSafeVibeCommand(command) {
 			t.Fatalf("safe command rejected: %s", command)
 		}

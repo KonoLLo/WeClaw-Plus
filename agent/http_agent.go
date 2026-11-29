@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -87,9 +88,6 @@ type HTTPAgent struct {
 	tools                 []map[string]any
 	elevationHandler      func(context.Context, string, string) (string, error)
 	searchHandler         func(context.Context, string) (string, error)
-	limiterMu             sync.Mutex
-	limiter               *RateLimiter
-	limiterModel          string
 }
 
 // DefaultHTTPTimeout is the request timeout for HTTP agents when the config
@@ -98,6 +96,11 @@ type HTTPAgent struct {
 // File analysis can take longer when the provider is congested, so the ceiling
 // is 300s; normal replies still return in well under a minute.
 const DefaultHTTPTimeout = 300 * time.Second
+
+// DefaultToolResultBudget caps the summarized tool output kept in one request.
+// Without it, multi-round shell output is never trimmed and can exhaust the
+// context budget.
+const DefaultToolResultBudget = 24000
 
 // HTTPAgentConfig holds configuration for the HTTP agent.
 type HTTPAgentConfig struct {
@@ -192,15 +195,22 @@ func (a *HTTPAgent) currentLimit() config.ModelLimit {
 	return NormalizeModelLimit(a.agentLimit, a.modelLimits[a.currentModel()])
 }
 
+// limiterRegistry shares rate limiters across agents that use the same
+// endpoint, key and model. Rebuilding the limiter on every /model switch or Vibe
+// clone reset RPD/RPM accounting and made the limits meaningless.
+var limiterRegistry sync.Map // fingerprint -> *RateLimiter
+
 func (a *HTTPAgent) currentLimiter() *RateLimiter {
 	model := a.currentModel()
-	a.limiterMu.Lock()
-	defer a.limiterMu.Unlock()
-	if a.limiter == nil || a.limiterModel != model {
-		a.limiter = NewRateLimiter(a.currentLimit())
-		a.limiterModel = model
+	limit := NormalizeModelLimit(a.agentLimit, a.modelLimits[model])
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d",
+		a.endpoint, a.apiKey, model, limit.RPM, limit.TPM, limit.RPD, limit.MaxConcurrency)))
+	key := fmt.Sprintf("%x", sum[:12])
+	if value, ok := limiterRegistry.Load(key); ok {
+		return value.(*RateLimiter)
 	}
-	return a.limiter
+	actual, _ := limiterRegistry.LoadOrStore(key, NewRateLimiter(limit))
+	return actual.(*RateLimiter)
 }
 
 // Info returns metadata about this agent.
@@ -591,6 +601,16 @@ func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID s
 		}
 		rebalanceToolMessages(msgs, a.toolResultBudget)
 		log.Printf("[shell] tool round %d finished (%d call(s))", round+1, len(res.toolCalls))
+	}
+	// The cap is a safety valve, not a failure: the tools already ran and their
+	// side effects are real. Ask for a plain summary instead of dropping the
+	// turn (and the user's history) entirely.
+	msgs = append(msgs, ChatMessage{
+		Role:    "user",
+		Content: "工具调用轮次已达上限。请直接基于以上工具结果给出最终回答，不要再调用工具。",
+	})
+	if reply, err := a.complete(ctx, msgs); err == nil && strings.TrimSpace(reply) != "" {
+		return reply, nil
 	}
 	return "", fmt.Errorf("工具调用轮数超过上限（%d）", maxRounds)
 }

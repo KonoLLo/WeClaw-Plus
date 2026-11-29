@@ -20,14 +20,15 @@ const (
 
 // CronScheduler runs cron jobs on schedule.
 type CronScheduler struct {
-	store        *CronStore
-	client       *ilink.Client
-	targetUser   string // user ID to send cron results to
-	getAgent     func(name string) agent.Agent
-	resolveRoute func(botID string) (*ilink.Client, func(name string) agent.Agent, bool)
-	cronParser   cron.Parser
-	running      sync.Map // job ID -> struct{}, tracks in-flight jobs
-	workers      chan CronJob
+	store         *CronStore
+	client        *ilink.Client
+	targetUser    string // user ID to send cron results to
+	getAgent      func(name string) agent.Agent
+	resolveRoute  func(botID string) (*ilink.Client, func(name string) agent.Agent, bool)
+	scopeResolver func(botID, rawUserID string) string
+	cronParser    cron.Parser
+	running       sync.Map // job ID -> struct{}, tracks in-flight jobs
+	workers       chan CronJob
 }
 
 // NewCronScheduler creates a scheduler.
@@ -46,6 +47,19 @@ func NewCronScheduler(store *CronStore, client *ilink.Client, targetUser string,
 // start after the scheduler.
 func (s *CronScheduler) SetRouteResolver(resolve func(botID string) (*ilink.Client, func(name string) agent.Agent, bool)) {
 	s.resolveRoute = resolve
+}
+
+// SetScopeResolver lets cron executions use the account-scoped user ID for the
+// agent conversation and quota checks, while replies still go to the raw ID.
+func (s *CronScheduler) SetScopeResolver(resolve func(botID, rawUserID string) string) {
+	s.scopeResolver = resolve
+}
+
+func (s *CronScheduler) scopedUser(job CronJob, rawUserID string) string {
+	if s.scopeResolver == nil || rawUserID == "" {
+		return ""
+	}
+	return s.scopeResolver(job.BotID, rawUserID)
 }
 
 func (s *CronScheduler) route(job CronJob) (*ilink.Client, func(name string) agent.Agent, bool) {
@@ -226,10 +240,18 @@ func (s *CronScheduler) executeJob(ctx context.Context, job CronJob) {
 		return
 	}
 
-	conversationID := fmt.Sprintf("cron:%s", job.ID)
+	scopedUserID := s.scopedUser(job, userID)
+	conversationID := scopedUserID
+	if conversationID == "" {
+		conversationID = fmt.Sprintf("cron:%s", job.ID)
+	}
 	prompt := fmt.Sprintf("【定时任务：%s】\n%s", job.Name, job.Message)
 
-	reply, err := ag.Chat(ctx, conversationID, prompt)
+	runCtx := ctx
+	if scopedUserID != "" {
+		runCtx = agent.WithQuotaUserID(ctx, scopedUserID)
+	}
+	reply, err := ag.Chat(runCtx, conversationID, prompt)
 	if err != nil {
 		log.Printf("[cron] agent error for job %q: %v", job.Name, err)
 		s.recordResult(job, "error", err.Error())
@@ -287,7 +309,14 @@ func (s *CronScheduler) reminderMessage(ctx context.Context, job CronJob, userID
 	if ag == nil {
 		return "", fmt.Errorf("提醒目标模型不可用")
 	}
-	reply, err := ag.Chat(ctx, userID, reminderChatPrompt(text))
+	conversationID := s.scopedUser(job, userID)
+	runCtx := ctx
+	if conversationID != "" {
+		runCtx = agent.WithQuotaUserID(ctx, conversationID)
+	} else {
+		conversationID = userID
+	}
+	reply, err := ag.Chat(runCtx, conversationID, reminderChatPrompt(text))
 	if err != nil {
 		return "", fmt.Errorf("提醒文案生成失败：%w", err)
 	}

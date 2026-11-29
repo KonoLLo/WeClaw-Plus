@@ -38,7 +38,7 @@ func TestCLIAgentHelperProcess(t *testing.T) {
 		fmt.Println(`{"type":"result","result":"failed","is_error":true}`)
 		select {}
 	case "scanner-error":
-		fmt.Println(strings.Repeat("x", 1024*1024+1))
+		fmt.Println(strings.Repeat("x", cliScannerMaxLineBytes+1))
 		select {}
 	case "success":
 		argsFile, err := os.OpenFile(os.Getenv("WECLAW_CLI_HELPER_ARGS_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

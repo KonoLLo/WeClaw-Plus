@@ -85,11 +85,11 @@ var repoTools = []map[string]any{
 		"type": "function",
 		"function": map[string]any{
 			"name":        "test_run",
-			"description": "运行白名单测试或构建命令，例如 go test ./...、npm test、pytest。程序记录真实退出码和输出。",
+			"description": "运行白名单测试或构建命令，例如 go test ./...、npm test、pytest、python3 -m unittest discover。程序记录真实退出码和输出。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"command": map[string]any{"type": "string", "description": "白名单测试或构建命令"},
+					"command": map[string]any{"type": "string", "description": "白名单测试或构建命令，一次只写一条"},
 				},
 				"required": []string{"command"},
 			},

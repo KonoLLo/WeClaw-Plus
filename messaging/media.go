@@ -87,6 +87,28 @@ func SendMediaFromPath(ctx context.Context, client *ilink.Client, toUserID, path
 	return sendMediaData(ctx, client, toUserID, filepath.Base(path), path, data, inferContentType(path), contextToken)
 }
 
+// SendMediaFromPathWithin sends a local file only when it stays inside one of
+// roots, reading from the already-open file handle. A symlink swapped after the
+// path check cannot escape the allowed directories, unlike SendMediaFromPath.
+func SendMediaFromPathWithin(ctx context.Context, client *ilink.Client, toUserID, path string, roots []string, contextToken string) error {
+	file, info, err := openAttachmentWithinRoots(path, roots)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if info.Size() > mediaDownloadMaxBytes {
+		return fmt.Errorf("媒体文件超过 %d 字节", mediaDownloadMaxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, mediaDownloadMaxBytes+1))
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败：%w", path, err)
+	}
+	if len(data) > mediaDownloadMaxBytes {
+		return fmt.Errorf("媒体文件超过 %d 字节", mediaDownloadMaxBytes)
+	}
+	return sendMediaData(ctx, client, toUserID, filepath.Base(path), path, data, inferContentType(path), contextToken)
+}
+
 func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName, source string, data []byte, contentType, contextToken string) error {
 	if fileName == "" {
 		fileName = "file"
@@ -231,7 +253,7 @@ func classifyMedia(contentType, url string) (cdnMediaType int, itemType int) {
 func isImageExt(url string) bool {
 	ext := strings.ToLower(filepath.Ext(stripQuery(url)))
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".heic", ".heif", ".tiff", ".tif":
 		return true
 	}
 	return false
@@ -240,7 +262,7 @@ func isImageExt(url string) bool {
 func isVideoExt(url string) bool {
 	ext := strings.ToLower(filepath.Ext(stripQuery(url)))
 	switch ext {
-	case ".mp4", ".mov", ".webm", ".mkv", ".avi":
+	case ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".3gp":
 		return true
 	}
 	return false

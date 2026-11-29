@@ -110,13 +110,18 @@ func TestTaskCenterRetryCompletesOriginal(t *testing.T) {
 	}
 	base, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx, _, _ := center.Begin(context.WithValue(base, retryTaskIDKey{}, "old"), userID, "chat", "AI 回复", "{}", true, nil)
+	ctx, finish, _ := center.Begin(context.WithValue(base, retryTaskIDKey{}, "old"), userID, "chat", "AI 回复", "{}", true, nil)
 	if ctx.Err() != nil {
 		t.Fatal("retry context canceled")
 	}
 	task, _, _ := center.Get(userID, "old")
+	if task.Status != "retrying" {
+		t.Fatalf("original task must stay retrying while the retry runs: %+v", task)
+	}
+	finish(taskStatusSucceeded, nil)
+	task, _, _ = center.Get(userID, "old")
 	if task.Status != taskStatusSucceeded || task.FinishedAt == nil {
-		t.Fatalf("original retry not completed: %+v", task)
+		t.Fatalf("original retry not completed after child finished: %+v", task)
 	}
 }
 

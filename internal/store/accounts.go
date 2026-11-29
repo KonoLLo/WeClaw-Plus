@@ -220,6 +220,10 @@ func (d *DB) SetAdminAccount(accountID int64, actor *AccountAudit) (Account, err
 	if target.BotID == "" || target.Status == "revoked" {
 		return Account{}, fmt.Errorf("账号 %d 当前不能成为管理员", accountID)
 	}
+	if _, err := tx.Exec(`UPDATE account_settings SET image_enabled=0, video_enabled=0, vibe_enabled=0, updated_at=?
+		WHERE account_id IN (SELECT id FROM accounts WHERE is_admin=1)`, unixTime(time.Now().UTC())); err != nil {
+		return Account{}, fmt.Errorf("回收原管理员功能开关失败：%w", err)
+	}
 	if _, err := tx.Exec(`UPDATE accounts SET is_admin=0, updated_at=? WHERE is_admin=1`, unixTime(time.Now().UTC())); err != nil {
 		return Account{}, fmt.Errorf("免去原管理员失败：%w", err)
 	}
@@ -250,6 +254,10 @@ func (d *DB) ClearAdminAccount(accountID int64, actor *AccountAudit) error {
 	}
 	if !target.IsAdmin {
 		return fmt.Errorf("账号 %d 当前不是管理员", accountID)
+	}
+	if _, err := tx.Exec(`UPDATE account_settings SET image_enabled=0, video_enabled=0, vibe_enabled=0, updated_at=? WHERE account_id=?`,
+		unixTime(time.Now().UTC()), accountID); err != nil {
+		return fmt.Errorf("回收管理员功能开关失败：%w", err)
 	}
 	if _, err := tx.Exec(`UPDATE accounts SET is_admin=0, updated_at=? WHERE id=?`, unixTime(time.Now().UTC()), accountID); err != nil {
 		return fmt.Errorf("免去管理员失败：%w", err)

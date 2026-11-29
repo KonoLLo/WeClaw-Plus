@@ -12,7 +12,7 @@ const vibeSystemPrompt = `你是在微信里工作的编程与办公自动化 Ag
 规则：
 1. 优先使用 workspace_import、repo_tree、repo_search、repo_read、test_run、file_write 完成仓库导入、读取、搜索、测试和写入；server_shell 只用于这些工具覆盖不到的高级操作。当前目录就是项目根目录。
 2. 先检查目录和现有文件，再修改；不要凭空假设文件存在。
-3. 代码修改后运行合适的构建或测试。不要执行删除、停止服务、安装系统软件、改防火墙等高风险命令。
+3. 代码修改后运行合适的构建或测试。Python 测试必须写在继承 unittest.TestCase 的类里，测试方法名以 test_ 开头；不要把 pytest 风格的裸 test_ 函数当作用例。不要执行删除、停止服务、安装系统软件、改防火墙等高风险命令。
 4. 需要安装系统包、管理服务或 Docker 时，调用 vibe_request_elevation 提交命令和原因，等待用户审批；不得用 server_shell 绕过。
 5. 不提供交互式 root shell，不执行 docker exec/run、systemctl edit/link 等命令。
 6. 不要声称执行过没有实际调用的命令；工具失败时根据真实错误修正。
@@ -108,7 +108,7 @@ func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSes
 		RPD:                   a.agentLimit.RPD,
 		MaxConcurrency:        a.agentLimit.MaxConcurrency,
 		ModelLimits:           a.modelLimits,
-		ToolResultBudget:      24000,
+		ToolResultBudget:      DefaultToolResultBudget,
 		FailClosedOnToolError: true,
 	})
 	clone.model = a.currentModel()
@@ -160,21 +160,55 @@ func (s *VibeSession) Chat(ctx context.Context, message string) (string, error) 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	s.lastReport = ToolExecutionReport{}
-	reply, err := s.agent.chatWithLimit(ctx, s.conversationID, message, 30)
+	reply, report, err := s.chatOnce(ctx, message)
 	if err != nil {
 		return "", err
 	}
-	if report, ok := s.agent.TakeToolReport(s.conversationID); ok {
+	if reason, _ := vibeEvidenceProblem(reply, report); reason != "" {
+		// Once the history holds a successful step, weaker models restate that
+		// result instead of running the tools again. Give one corrective round
+		// before handing the failure to the user.
+		var second ToolExecutionReport
+		reply, second, err = s.chatOnce(ctx, reason+"\n请现在实际调用工具完成这一步，并把工具的真实输出作为结论依据；不要复述之前轮次的结果。")
+		report = mergeToolReports(report, second)
 		s.lastReport = report
-		if checked, valid := ValidateToolReply(reply, report); !valid {
-			return "", fmt.Errorf("检测到未验证的执行声明：%s", checked)
-		}
-		if checked, valid := ValidateTestReply(reply, report); !valid {
-			return "", fmt.Errorf("检测到未验证的测试声明：%s", checked)
-		}
-		if err := DetectVibeRefusal(reply, report); err != nil {
+		if err != nil {
 			return "", err
 		}
+		if reason, sentinel := vibeEvidenceProblem(reply, report); reason != "" {
+			if sentinel != nil {
+				return "", fmt.Errorf("%w（已自动提醒一次仍未执行）", sentinel)
+			}
+			return "", fmt.Errorf("%w：%s（已自动提醒一次仍未执行）", ErrUnverifiedClaim, reason)
+		}
 	}
+	s.lastReport = report
 	return reply, nil
+}
+
+func (s *VibeSession) chatOnce(ctx context.Context, message string) (string, ToolExecutionReport, error) {
+	reply, err := s.agent.chatWithLimit(ctx, s.conversationID, message, 30)
+	if err != nil {
+		return "", ToolExecutionReport{}, err
+	}
+	report, ok := s.agent.TakeToolReport(s.conversationID)
+	if !ok {
+		return reply, ToolExecutionReport{}, nil
+	}
+	return reply, report, nil
+}
+
+// vibeEvidenceProblem keeps the anti-fabrication gate and returns the reason so
+// the caller can feed it straight back to the model.
+func vibeEvidenceProblem(reply string, report ToolExecutionReport) (string, error) {
+	if err := DetectVibeRefusal(reply, report); err != nil {
+		return refusalDetail(err), err
+	}
+	if checked, valid := ValidateToolReply(reply, report); !valid {
+		return "检测到未验证的执行声明：" + checked, ErrUnverifiedClaim
+	}
+	if checked, valid := ValidateTestReply(reply, report); !valid {
+		return "检测到未验证的测试声明：" + checked, ErrUnverifiedClaim
+	}
+	return "", nil
 }

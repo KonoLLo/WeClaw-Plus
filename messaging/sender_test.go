@@ -1,6 +1,11 @@
 package messaging
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -33,6 +38,30 @@ func TestBuildSendMessageRequestUsesOpenClaw244BaseInfo(t *testing.T) {
 	}
 	if req.Msg.FromUserID != "bot" || req.Msg.ToUserID != "user" || req.Msg.ClientID != "cid" {
 		t.Fatalf("unexpected msg routing: %+v", req.Msg)
+	}
+}
+
+func TestSendTextReplyUsesUniqueClientIDs(t *testing.T) {
+	ids := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request ilink.SendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode send request: %v", err)
+		}
+		ids <- request.Msg.ClientID
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ret":0}`)
+	}))
+	defer server.Close()
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "token", ILinkBotID: "bot", BaseURL: server.URL})
+	for i := 0; i < 2; i++ {
+		if err := SendTextReply(context.Background(), client, "user", "hello", "ctx", "same-inbound-id"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second := <-ids, <-ids
+	if first == "" || second == "" || first == second {
+		t.Fatalf("text replies reused client IDs: %q, %q", first, second)
 	}
 }
 

@@ -87,7 +87,6 @@ func TestMemoryStoreUpsertAutoEvictsOldestAutoNotManual(t *testing.T) {
 			CreatedAt: time.Unix(int64(1000+i), 0).UTC(),
 		})
 	}
-	store.nextID = int64(memoryAutoMaxPerUser + 1)
 	store.mu.Unlock()
 
 	added, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "用户刚学会的新事实", Category: "note"})

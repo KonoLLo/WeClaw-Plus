@@ -55,10 +55,10 @@ type memoryFile struct {
 // MemoryStore persists short user notes in the unified SQLite database. It is
 // safe for concurrent use by multiple handler goroutines.
 type MemoryStore struct {
-	mu     sync.Mutex
-	db     *store.DB
-	data   memoryFile
-	nextID int64
+	mu      sync.Mutex
+	db      *store.DB
+	data    memoryFile
+	removed map[string][]int64
 }
 
 func DefaultMemoryStorePath() (string, error) {
@@ -99,9 +99,6 @@ func (s *MemoryStore) load() error {
 	}
 	for _, record := range records {
 		s.data.Users[record.UserID] = append(s.data.Users[record.UserID], record.Entry)
-		if record.Entry.ID > s.nextID {
-			s.nextID = record.Entry.ID
-		}
 	}
 	return nil
 }
@@ -131,14 +128,11 @@ func (s *MemoryStore) Add(userID, text string) (MemoryEntry, error) {
 	}
 
 	entry := MemoryEntry{
-		ID:        s.nextID + 1,
 		Text:      text,
 		CreatedAt: time.Now().UTC(),
 	}
-	s.nextID = entry.ID
 	s.data.Users[userID] = append(entries, entry)
 	if err := s.saveLocked(userID); err != nil {
-		s.nextID = entry.ID - 1
 		if len(entries) == 0 {
 			delete(s.data.Users, userID)
 		} else {
@@ -146,7 +140,8 @@ func (s *MemoryStore) Add(userID, text string) (MemoryEntry, error) {
 		}
 		return MemoryEntry{}, err
 	}
-	return entry, nil
+	saved := s.data.Users[userID]
+	return saved[len(saved)-1], nil
 }
 
 // UpsertAuto stores a fact learned from chat. Auto entries are deduplicated,
@@ -240,29 +235,35 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 		if oldestAuto < 0 {
 			return MemoryEntry{}, false, ErrMemoryFull
 		}
+		evictedID := entries[oldestAuto].ID
 		next := make([]MemoryEntry, 0, len(entries)-1)
 		next = append(next, entries[:oldestAuto]...)
 		next = append(next, entries[oldestAuto+1:]...)
 		entries = next
+		if s.removed == nil {
+			s.removed = make(map[string][]int64)
+		}
+		s.removed[userID] = append(s.removed[userID], evictedID)
 	}
 
 	now := time.Now().UTC()
 	entry := MemoryEntry{
-		ID:        s.nextID + 1,
 		Text:      text,
 		Source:    memorySourceAuto,
 		Category:  category,
 		CreatedAt: now,
 	}
-	s.nextID = entry.ID
 	entries = append(entries, entry)
 	s.data.Users[userID] = entries
 	if err := s.saveLocked(userID); err != nil {
-		s.nextID = entry.ID - 1
 		s.data.Users[userID] = original
+		if len(s.removed[userID]) > 0 {
+			s.removed[userID] = s.removed[userID][:len(s.removed[userID])-1]
+		}
 		return MemoryEntry{}, false, err
 	}
-	return entry, true, nil
+	saved := s.data.Users[userID]
+	return saved[len(saved)-1], true, nil
 }
 
 func (s *MemoryStore) List(userID string) []MemoryEntry {
@@ -316,15 +317,30 @@ func (s *MemoryStore) Forget(userID string, id int64) (MemoryEntry, bool, error)
 	} else {
 		s.data.Users[userID] = next
 	}
+	if s.removed == nil {
+		s.removed = make(map[string][]int64)
+	}
+	s.removed[userID] = append(s.removed[userID], id)
 	if err := s.saveLocked(userID); err != nil {
 		s.data.Users[userID] = entries
+		s.removed[userID] = s.removed[userID][:len(s.removed[userID])-1]
 		return MemoryEntry{}, false, err
 	}
 	return removed, true, nil
 }
 
 func (s *MemoryStore) saveLocked(userID string) error {
-	return s.db.ReplaceMemoryEntries(userID, s.data.Users[userID])
+	entries, err := s.db.SyncMemoryEntries(userID, s.data.Users[userID], s.removed[userID])
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		delete(s.data.Users, userID)
+	} else {
+		s.data.Users[userID] = entries
+	}
+	delete(s.removed, userID)
+	return nil
 }
 
 func normalizeMemoryText(text string) string {

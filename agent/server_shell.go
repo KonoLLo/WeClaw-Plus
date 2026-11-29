@@ -184,6 +184,8 @@ var confirmShellPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(fdisk|parted|losetup|swapoff|mount|umount)\b`),
 	regexp.MustCompile(`(?i)\bchattr\b|\bsetfacl\b`),
 	regexp.MustCompile(`(?i)>\s*/(etc|boot|root|usr|var|opt)/`),
+	regexp.MustCompile(`(?i)\bgit\s+(clean\b|reset\s+--hard\b|checkout\s+--\s|restore\s+--)`),
+	regexp.MustCompile(`(?i)\bdd\b[^|;]*\bof=\S`),
 }
 
 // protectedShellPaths and protectedShellServices guard the game server, the
@@ -299,10 +301,109 @@ func ClearShellPending(conversationID string) {
 	delete(shellPendingStore.items, conversationID)
 }
 
+// splitShellSegments splits on ; && || | and newlines while respecting quotes,
+// so nested commands can be inspected individually.
+func splitShellSegments(command string) []string {
+	var segments []string
+	var builder strings.Builder
+	var quote byte
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote != 0 {
+			builder.WriteByte(c)
+			if c == '\\' && quote == '"' && i+1 < len(command) {
+				i++
+				builder.WriteByte(command[i])
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			builder.WriteByte(c)
+		case '\\':
+			builder.WriteByte(c)
+			if i+1 < len(command) {
+				i++
+				builder.WriteByte(command[i])
+			}
+		case ';', '\n':
+			segments = append(segments, builder.String())
+			builder.Reset()
+		case '&', '|':
+			segments = append(segments, builder.String())
+			builder.Reset()
+			if i+1 < len(command) && command[i+1] == c {
+				i++
+			}
+		default:
+			builder.WriteByte(c)
+		}
+	}
+	if strings.TrimSpace(builder.String()) != "" {
+		segments = append(segments, builder.String())
+	}
+	return segments
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// wrappedShellCommand skips xargs options, placeholders and counts, returning
+// the command actually being executed.
+func wrappedShellCommand(fields []string) []string {
+	for i, field := range fields {
+		if field == "{}" || field == "\\;" || field == "+" || strings.HasPrefix(field, "-") || isAllDigits(field) {
+			continue
+		}
+		return fields[i:]
+	}
+	return nil
+}
+
+// shellCommandVariants returns the raw command plus commands hidden behind
+// xargs and find -exec/-execdir, so the confirmation gate sees the real action.
+func shellCommandVariants(command string) []string {
+	variants := []string{command}
+	for _, segment := range splitShellSegments(command) {
+		fields := strings.Fields(segment)
+		if len(fields) == 0 {
+			continue
+		}
+		for i, field := range fields {
+			if (field == "xargs" || strings.HasSuffix(field, "/xargs")) && i+1 < len(fields) {
+				if child := wrappedShellCommand(fields[i+1:]); len(child) > 0 {
+					variants = append(variants, strings.Join(child, " "))
+				}
+				continue
+			}
+			if (field == "-exec" || field == "-execdir") && i+1 < len(fields) {
+				variants = append(variants, strings.Join(fields[i+1:], " "))
+			}
+		}
+	}
+	return variants
+}
+
 func needsShellConfirmation(command string) bool {
-	for _, re := range confirmShellPatterns {
-		if re.MatchString(command) {
-			return true
+	for _, variant := range shellCommandVariants(command) {
+		for _, re := range confirmShellPatterns {
+			if re.MatchString(variant) {
+				return true
+			}
 		}
 	}
 	return false
@@ -318,12 +419,44 @@ func normalizeShellCommandPaths(command string) string {
 }
 
 func sensitiveShellCommand(command string) bool {
-	lower := strings.ToLower(normalizeShellCommandPaths(command))
-	return strings.Contains(lower, ".weclaw") || strings.Contains(lower, "/proc/") && strings.Contains(lower, "environ")
+	for _, variant := range shellCommandVariants(command) {
+		if sensitiveShellCommandVariant(variant) {
+			return true
+		}
+	}
+	return false
+}
+
+func sensitiveShellCommandVariant(command string) bool {
+	normalized := strings.ToLower(normalizeShellCommandPaths(command))
+	raw := strings.ToLower(command)
+	for _, text := range []string{raw, normalized} {
+		for _, needle := range []string{".weclaw", "account-vault", "/proc/self/environ", "/proc/1/environ"} {
+			if strings.Contains(text, needle) {
+				return true
+			}
+		}
+		// Wildcard or quoted paths such as /root/.we*aw defeat substring
+		// matching on ".weclaw"; the /root prefix still catches them.
+		if strings.Contains(text, "/root/") || strings.HasSuffix(text, "/root") {
+			return true
+		}
+	}
+	return false
 }
 
 func protectedShellCommand(command string) bool {
-	lower := strings.ToLower(normalizeShellCommandPaths(command))
+	for _, variant := range shellCommandVariants(command) {
+		if protectedShellCommandVariant(variant) {
+			return true
+		}
+	}
+	return false
+}
+
+func protectedShellCommandVariant(command string) bool {
+	normalized := strings.ToLower(normalizeShellCommandPaths(command))
+	raw := strings.ToLower(command)
 	destructive := false
 	for _, re := range destructiveShellPatterns {
 		if re.MatchString(command) {
@@ -334,9 +467,11 @@ func protectedShellCommand(command string) bool {
 	if !destructive {
 		return false
 	}
-	for _, path := range protectedShellPaths {
-		if strings.Contains(lower, path) {
-			return true
+	for _, text := range []string{raw, normalized} {
+		for _, path := range protectedShellPaths {
+			if strings.Contains(text, path) {
+				return true
+			}
 		}
 	}
 	return protectedShellServices.MatchString(command)

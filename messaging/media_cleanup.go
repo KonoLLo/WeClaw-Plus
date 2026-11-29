@@ -53,7 +53,12 @@ func (h *Handler) cleanupIncomingMedia() {
 		log.Printf("[media] removed %d expired inbound file(s)", removed)
 	}
 	if h.artifacts != nil {
-		if count, err := h.artifacts.Clean(""); err != nil {
+		accountID := h.AccountID()
+		if accountID <= 0 {
+			log.Printf("[artifacts] skip expired cleanup: account id unknown")
+			return
+		}
+		if count, err := h.artifacts.CleanAccount(accountID); err != nil {
 			log.Printf("[artifacts] expired cleanup failed: %v", err)
 		} else if count > 0 {
 			log.Printf("[artifacts] removed %d expired record(s)", count)

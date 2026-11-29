@@ -326,6 +326,50 @@ func rememberInboundMedia(botID string, msg ilink.WeixinMessage, mediaPath, mime
 		size = info.Size()
 	}
 	rememberQuoteMedia(botID, msg.FromUserID, "inbound", mediaPath, mime, name, size, quoteIDsForMessage(msg)...)
+	latestInboundMediaStore.Store(botID+"\x00"+msg.FromUserID, quoteRecord{
+		ConversationID: msg.FromUserID,
+		Direction:      "inbound",
+		MediaPath:      mediaPath,
+		MediaMIME:      mime,
+		MediaName:      name,
+		MediaSize:      size,
+		CreatedAt:      time.Now().UnixMilli(),
+	})
+}
+
+var latestInboundMediaStore sync.Map // botID\x00conversationID -> quoteRecord
+
+// latestInboundMedia returns the most recent inbound media for a conversation so
+// a later "send that image back to me" can name a real path. The 14-day quote
+// retention is too old for this prompt; callers pass a short maxAge.
+func latestInboundMedia(botID, conversationID string, maxAge time.Duration) (quoteRecord, bool) {
+	if conversationID == "" {
+		return quoteRecord{}, false
+	}
+	value, ok := latestInboundMediaStore.Load(botID + "\x00" + conversationID)
+	if !ok {
+		return quoteRecord{}, false
+	}
+	record, ok := value.(quoteRecord)
+	if !ok || record.MediaPath == "" {
+		return quoteRecord{}, false
+	}
+	if time.Since(time.UnixMilli(record.CreatedAt)) > maxAge {
+		return quoteRecord{}, false
+	}
+	return record, true
+}
+
+const inboundMediaResendWindow = 2 * time.Hour
+
+// inboundMediaResendHint tells the model where the user's latest media lives so
+// a later "send that image back" can emit a real path instead of guessing.
+func inboundMediaResendHint(botID, conversationID string) string {
+	record, ok := latestInboundMedia(botID, conversationID, inboundMediaResendWindow)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("（系统记录：用户最近发送的媒体保存在 %s。若用户要求重新发送该媒体，请先用你本来的语气正常回复一句，再在单独一行原样输出该绝对路径；不要只输出路径。）", record.MediaPath)
 }
 
 func quoteIDsForMessage(msg ilink.WeixinMessage) []string {

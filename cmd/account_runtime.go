@@ -3,6 +3,8 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -179,10 +181,28 @@ func (m *runtimeManager) accountOffice(accountID int64) *messaging.OfficeEditor 
 }
 
 func accountOfficeFor(services accountRuntimeServices, accountID int64) *messaging.OfficeEditor {
-	if services.office == nil || runtime.GOOS == "windows" {
-		return services.office
+	if services.office == nil {
+		return nil
 	}
 	root := account.AccountRoot(accountID)
+	if runtime.GOOS == "windows" {
+		// AccountRoot uses the Linux /home/vibework layout; on Windows derive a
+		// per-account directory instead of falling back to the shared office roots
+		// (which would expose every account's documents).
+		home, err := os.UserHomeDir()
+		if err != nil {
+			log.Printf("[office] windows account root unavailable, office disabled: %v", err)
+			return nil
+		}
+		root = filepath.Join(home, ".weclaw", "accounts", fmt.Sprintf("account-%d", accountID))
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			log.Printf("[office] failed to create windows account root %s: %v", root, err)
+			return nil
+		}
+	}
+	if root == "" {
+		return nil
+	}
 	return services.office.ForRoots([]string{
 		root,
 		filepath.Join(root, "files"),

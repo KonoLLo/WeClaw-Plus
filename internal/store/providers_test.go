@@ -96,3 +96,86 @@ func TestAccountModelPersistence(t *testing.T) {
 		t.Fatalf("selection should be removed: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestAdminTransferRevokesOldAdminFeatures(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	first, err := db.RegisterAccount("bot-1", "wx-1", "First", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetAdminAccount(first.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAccountFeatures(first.ID, true, true, true); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := db.RegisterAccount("bot-2", "wx-2", "Second", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetAdminAccount(second.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	oldSettings, err := db.GetAccountSettings(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldSettings.ImageEnabled || oldSettings.VideoEnabled || oldSettings.VibeEnabled {
+		t.Fatalf("demoted admin kept feature flags: %#v", oldSettings)
+	}
+	newSettings, err := db.GetAccountSettings(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !newSettings.ImageEnabled || !newSettings.VideoEnabled || !newSettings.VibeEnabled {
+		t.Fatalf("new admin missing default features: %#v", newSettings)
+	}
+}
+
+func TestSetAccountDefaultAgentKeepsAdminFeatureDefaults(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	admin, err := db.RegisterAccount("bot-admin", "wx-admin", "Admin", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetAdminAccount(admin.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAccountDefaultAgent(admin.ID, "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := db.GetAccountSettings(admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !settings.ImageEnabled || !settings.VideoEnabled || !settings.VibeEnabled {
+		t.Fatalf("admin defaults lost after setting agent: %#v", settings)
+	}
+
+	ordinary, err := db.RegisterAccount("bot-user", "wx-user", "User", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAccountDefaultAgent(ordinary.ID, "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = db.GetAccountSettings(ordinary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.ImageEnabled || settings.VideoEnabled || settings.VibeEnabled {
+		t.Fatalf("ordinary account must default to disabled features: %#v", settings)
+	}
+}

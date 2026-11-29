@@ -163,18 +163,24 @@ func (h *Handler) dataUser(rawUserID string) string {
 	return store.ScopedUserID(accountID, rawUserID)
 }
 
+// ScopedUser exposes the account-scoped user ID for components that execute on
+// behalf of a user outside the message path (e.g. cron jobs).
+func (h *Handler) ScopedUser(rawUserID string) string {
+	return h.dataUser(rawUserID)
+}
+
 func (h *Handler) defaultAgentUsesNativeCommands() bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	defaultName := strings.ToLower(strings.TrimSpace(h.defaultName))
-	if strings.Contains(defaultName, "hermes") {
+	if defaultName == "hermes" {
 		return true
 	}
 
 	if ag, ok := h.agents[h.defaultName]; ok {
 		info := ag.Info()
-		if strings.Contains(strings.ToLower(filepath.Base(info.Command)), "hermes") {
+		if strings.EqualFold(filepath.Base(info.Command), "hermes") {
 			return true
 		}
 	}
@@ -183,7 +189,7 @@ func (h *Handler) defaultAgentUsesNativeCommands() bool {
 		if meta.Name != h.defaultName {
 			continue
 		}
-		if strings.Contains(strings.ToLower(filepath.Base(meta.Command)), "hermes") {
+		if strings.EqualFold(filepath.Base(meta.Command), "hermes") {
 			return true
 		}
 	}
@@ -931,12 +937,22 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 		log.Printf("[handler] ignored merged messages from unlisted user %s", msgs[0].FromUserID)
 		return
 	}
-	for _, msg := range msgs {
+	// A setup draft consumes messages one by one. Only the messages that belong
+	// to the draft are dispatched here; the rest must continue through the
+	// normal merge path instead of being marked seen and dropped.
+	var remaining []ilink.WeixinMessage
+	for i, msg := range msgs {
 		if active, _ := h.setupDraftState(h.dataUser(msg.FromUserID)); active {
 			h.HandleMessage(ctx, client, msg)
-			return
+			continue
 		}
+		remaining = append(remaining, msgs[i:]...)
+		break
 	}
+	if len(remaining) == 0 {
+		return
+	}
+	msgs = remaining
 
 	clientID := NewClientID()
 	anchor := msgs[len(msgs)-1]
@@ -1131,7 +1147,7 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 			failedPaths = append(failedPaths, attachmentPath)
 			continue
 		}
-		if err := SendMediaFromPath(ctx, client, msg.FromUserID, attachmentPath, msg.ContextToken); err != nil {
+		if err := SendMediaFromPathWithin(ctx, client, msg.FromUserID, attachmentPath, allowedRoots, msg.ContextToken); err != nil {
 			log.Printf("[handler] failed to send attachment to %s: %v", msg.FromUserID, err)
 			failedPaths = append(failedPaths, attachmentPath)
 			if sendErr == nil {
@@ -1168,7 +1184,11 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 }
 
 func (h *Handler) allowedAttachmentRoots(agentName, userID string) []string {
-	roots := []string{DefaultAttachmentWorkspace()}
+	var roots []string
+	roots = append(roots, h.mediaSaveDirForUser(userID))
+	if h.artifacts != nil {
+		roots = append(roots, h.artifacts.allowedRoots(userID)...)
+	}
 	if h.saveDir != "" {
 		roots = append(roots, h.saveDir)
 	}
@@ -1277,6 +1297,9 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 
 	if len(attachments) == 0 && !strings.HasPrefix(strings.TrimSpace(message), "/") {
 		message = h.attachPendingIncomingFile(userID, info.Type, message)
+		if hint := inboundMediaResendHint(client.BotID(), msg.FromUserID); hint != "" {
+			message = hint + "\n\n" + message
+		}
 	}
 	log.Printf("[handler] dispatching to agent (%s) for %s", info, userID)
 
@@ -1316,15 +1339,18 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		}
 	}
 
+	if len(attachments) > 0 {
+		// Multimodal agents receive image bytes but not always a usable path;
+		// appending paths lets the model resend a file on request.
+		message = agent.MessageWithAttachmentFallback(message, attachments)
+	}
 	if attachmentProgressAgent, ok := ag.(agent.AttachmentProgressChatAgent); ok {
 		reply, err = attachmentProgressAgent.ChatWithAttachmentsAndProgress(taskCtx, userID, message, attachments, h.toolProgressForwarder(ctx, client, msg))
 	} else if attachmentAgent, ok := ag.(agent.AttachmentChatAgent); ok {
 		reply, err = attachmentAgent.ChatWithAttachments(taskCtx, userID, message, attachments)
 	} else if progressAgent, ok := ag.(agent.ProgressChatAgent); ok {
-		message = agent.MessageWithAttachmentFallback(message, attachments)
 		reply, err = progressAgent.ChatWithProgress(taskCtx, userID, message, h.toolProgressForwarder(ctx, client, msg))
 	} else {
-		message = agent.MessageWithAttachmentFallback(message, attachments)
 		reply, err = ag.Chat(taskCtx, userID, message)
 	}
 	elapsed := time.Since(start)
@@ -1424,7 +1450,7 @@ func isHermesAgent(ag agent.Agent) bool {
 	info := ag.Info()
 	command := strings.ToLower(filepath.Base(info.Command))
 	name := strings.ToLower(strings.TrimSpace(info.Name))
-	return strings.Contains(command, "hermes") || strings.Contains(name, "hermes")
+	return command == "hermes" || name == "hermes"
 }
 
 func runHermesCLI(ctx context.Context, command string, args ...string) (string, error) {

@@ -142,6 +142,9 @@ func (a *CLIAgent) ChatWithAttachments(ctx context.Context, conversationID strin
 	}
 }
 
+// cliScannerMaxLineBytes bounds one stream-json event line.
+const cliScannerMaxLineBytes = 8 << 20
+
 // chatClaude uses claude -p with stream-json to get structured output and session persistence.
 func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, message string) (string, error) {
 	args := []string{"-p", message, "--output-format", "stream-json", "--verbose"}
@@ -165,6 +168,20 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 		log.Printf("[cli] resuming session (command=%s, session=%s, conversation=%s)", a.command, sessionID, conversationID)
 	} else {
 		log.Printf("[cli] starting new conversation (command=%s, conversation=%s)", a.command, conversationID)
+	}
+
+	// A stale session makes every later turn fail. Drop it on failure so the next
+	// message starts a fresh conversation instead of repeating the same error.
+	fail := func(err error) (string, error) {
+		if !hasSession {
+			return "", err
+		}
+		a.mu.Lock()
+		delete(a.sessions, conversationID)
+		a.saveSessions()
+		a.mu.Unlock()
+		log.Printf("[cli] dropped unusable session (session=%s, conversation=%s): %v", sessionID, conversationID, err)
+		return "", fmt.Errorf("%w（已重置该会话，请重新发送）", err)
 	}
 
 	cmd := exec.CommandContext(ctx, a.command, args...)
@@ -229,7 +246,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 	var assistantTexts []string
 
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 1024*1024), 1024*1024) // 1MB buffer for large responses
+	scanner.Buffer(make([]byte, 0, cliScannerMaxLineBytes), cliScannerMaxLineBytes)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -250,7 +267,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 		switch event.Type {
 		case "result":
 			if event.IsError {
-				return "", fmt.Errorf("%s 返回错误：%s", a.name, event.Result)
+				return fail(fmt.Errorf("%s 返回错误：%s", a.name, event.Result))
 			}
 			result = event.Result
 		case "assistant":
@@ -266,7 +283,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("读取 %s 输出失败：%w", a.name, err)
+		return fail(fmt.Errorf("读取 %s 输出失败：%w", a.name, err))
 	}
 
 	// If the result event had an empty result, fall back to accumulated assistant texts.
@@ -278,9 +295,9 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 		if result == "" {
 			errMsg := strings.TrimSpace(stderr.String())
 			if errMsg != "" {
-				return "", fmt.Errorf("%s 异常退出：%w，stderr：%s", a.name, err, errMsg)
+				return fail(fmt.Errorf("%s 异常退出：%w，stderr：%s", a.name, err, errMsg))
 			}
-			return "", fmt.Errorf("%s 异常退出：%w", a.name, err)
+			return fail(fmt.Errorf("%s 异常退出：%w", a.name, err))
 		}
 		// If we got a result but exit code is non-zero (e.g. hook failures), still return the result
 	}
@@ -296,7 +313,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 
 	result = strings.TrimSpace(result)
 	if result == "" {
-		return "", fmt.Errorf("%s 没有返回内容", a.name)
+		return fail(fmt.Errorf("%s 没有返回内容", a.name))
 	}
 
 	return result, nil
