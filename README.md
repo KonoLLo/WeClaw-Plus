@@ -13,10 +13,6 @@
 >
 > 当前版本：**1.5.1** · 许可证：[MIT](LICENSE)
 
-> **1.5.1 更新摘要**：Vibe 的 shell 默认启用 bubblewrap 沙箱（`vibe.sandbox`）；移除全部旧命令（`/mod`、`/s`、`/se`、`/word`、`/excel`、`/memory`、`/clear`、`/info`、`/cwd` 等）；修复任意消息触发产出物批量重发；系统回执、错误与空回复统一人设化包裹；本机运维问题不再误走联网搜索；文件回执精简与 shell 输出格式约束；GitHub Actions 升级到 Node24 版本。
-
-> **1.5.0 更新摘要**：完成一轮全量安全与稳定性审计（P0～P3 共 47 项已修复）：附件与文件读取的跨账号隔离与 TOCTOU 加固、Shell 身份与凭据路径保护、危险命令确认门覆盖 `xargs`/`find -exec` 形态、Vibe 证据校验、重试竞态与单任务约束、记忆差量同步、数据库连接级 PRAGMA、配额与清理策略、Windows Office 目录隔离等。发行资产仍为 `WeClaw-Plus_*` 裸二进制及逐文件 `.sha256`。
-
 ## 项目简介
 
 WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与多种模型/Agent 之间提供消息桥接，并补齐长期使用所需的任务、文件、记忆、知识库、多账号隔离和运维能力。
@@ -263,6 +259,11 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o w
 - 上游项目：[fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw)
 - 参考实现：[@tencent-weixin/openclaw-weixin](https://npmx.dev/package/@tencent-weixin/openclaw-weixin)
 - 联合创作：**KonoLLo × QoderCN**
+
+## 更新摘要
+
+- **1.5.1**：Vibe 的 shell 默认启用 bubblewrap 沙箱（`vibe.sandbox`）；移除全部旧命令（`/mod`、`/s`、`/se`、`/word`、`/excel`、`/memory`、`/clear`、`/info`、`/cwd` 等）；修复任意消息触发产出物批量重发；系统回执、错误与空回复统一人设化包裹；本机运维问题不再误走联网搜索；文件回执精简与 shell 输出格式约束；GitHub Actions 升级到 Node24 版本。
+- **1.5.0**：完成一轮全量安全与稳定性审计（P0～P3 共 47 项已修复）：附件与文件读取的跨账号隔离与 TOCTOU 加固、Shell 身份与凭据路径保护、危险命令确认门覆盖 `xargs`/`find -exec` 形态、Vibe 证据校验、重试竞态与单任务约束、记忆差量同步、数据库连接级 PRAGMA、配额与清理策略、Windows Office 目录隔离等。发行资产仍为 `WeClaw-Plus_*` 裸二进制及逐文件 `.sha256`。
 
 ## 许可证
 
