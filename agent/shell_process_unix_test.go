@@ -13,7 +13,7 @@ func TestServerShellTimeoutKillsChildProcessGroup(t *testing.T) {
 	sh := NewServerShell(0, 0)
 	sh.Timeout = 150 * time.Millisecond
 	started := time.Now()
-	_, err := sh.Run(context.Background(), "sleep 30 &")
+	_, err := sh.Run(context.Background(), "sleep 30 & wait")
 	elapsed := time.Since(started)
 	if err == nil || !strings.Contains(err.Error(), "超时") {
 		t.Fatalf("expected timeout, got %v", err)

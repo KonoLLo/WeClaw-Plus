@@ -165,6 +165,52 @@ weclaw upgrade
 
 升级器从本仓库最新 Release 下载，先比较版本，再校验 SHA256、备份二进制和数据库；systemd 模式下自动重启，失败自动恢复旧版本。
 
+## GitHub Actions
+
+仓库自带两套工作流：
+
+- `.github/workflows/ci.yml`：分支推送或 Pull Request 时运行 `go build`、`go test`、`go vet`，并生成预发布构建。
+- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Linux/Windows/macOS 的 amd64/arm64 产物，生成 `.sha256` 和 `WeClaw-Plus_checksums.txt`，并创建 GitHub Release。
+
+### Fork 后启用 Actions
+
+1. Fork 本仓库。
+2. 打开自己仓库的 **Actions** 页面；若提示 fork 未启用 Actions，点击启用。
+3. 进入 **Settings → Actions → General**，确认 **Allow all actions and reusable workflows**。
+4. 不需要配置 PAT 或额外 Secret；工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，并已声明 `permissions: contents: write`。
+
+### 触发构建
+
+分支构建：
+
+```bash
+git push origin your-branch
+```
+
+发布构建：
+
+```bash
+git tag -a v1.4.1 -m "WeClaw·Plus 1.4.1"
+git push origin v1.4.1
+```
+
+也可以在 Actions 页面手动运行 Release 工作流：
+
+```bash
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.1
+```
+
+手动运行前，目标标签必须已经存在。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
+
+### 排障
+
+- **Actions 页面显示 0 次运行**：先在 Settings → Actions → General 中临时关闭再重新开启 Actions；fork 仓库可能出现开关显示开启但事件未投递的情况。
+- **Release 没有生成**：检查标签是否匹配 `v*`，以及 **Actions → Release → Run workflow** 是否可用。
+- **没有权限创建 Release**：确认工作流权限允许写入，且仓库 Actions 未被组织策略禁用。
+- **只想构建、不发布**：使用 CI 工作流的 Artifact，或 Fork 后不推送 `v*` 标签，只在 Actions 页面手动运行并下载产物。
+
+v1.4.1 的发行包已按上述流程等价构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
+
 ## 文档
 
 - [进阶操作指南](ADVANCED.md)：每个功能的详细命令、配置、边界和排障。

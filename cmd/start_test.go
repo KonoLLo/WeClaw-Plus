@@ -69,7 +69,7 @@ func TestReleaseWorkflowBuildsDocumentedArchives(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(workflow)
-	for _, want := range []string{"needs: test", "go-version: '1.25'", "go test ./...", "go vet ./...", "WeClaw-Plus_${VERSION}", "weclaw_${{ matrix.goos }}"} {
+	for _, want := range []string{"needs: test", "go-version: '1.25'", "go test ./...", "go vet ./...", "WeClaw-Plus_${VERSION}", "weclaw_${{ matrix.goos }}", "workflow_dispatch", "github.event.inputs.tag"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("release workflow missing %q", want)
 		}
@@ -78,7 +78,7 @@ func TestReleaseWorkflowBuildsDocumentedArchives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"WeClaw-Plus_1.4.1_linux_amd64.tar.gz", "WeClaw-Plus_1.4.1_windows_amd64.zip", "KonoLLo × QoderCN", "个人定制版"} {
+	for _, want := range []string{"WeClaw-Plus_1.4.1_linux_amd64.tar.gz", "WeClaw-Plus_1.4.1_windows_amd64.zip", "KonoLLo × QoderCN", "个人定制版", "Fork 后启用 Actions", "gh workflow run Release"} {
 		if !strings.Contains(string(readme), want) {
 			t.Fatalf("README missing documented item %q", want)
 		}

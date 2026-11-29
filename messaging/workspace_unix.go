@@ -16,7 +16,11 @@ import (
 )
 
 func chownWorkspacePath(path, username string) error {
-	u, err := user.Lookup(strings.TrimSpace(username))
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil
+	}
+	u, err := user.Lookup(username)
 	if err != nil {
 		return err
 	}
@@ -40,7 +44,11 @@ func chownWorkspacePath(path, username string) error {
 }
 
 func chownWorkspaceFile(file *os.File, username string) error {
-	u, err := user.Lookup(strings.TrimSpace(username))
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil
+	}
+	u, err := user.Lookup(username)
 	if err != nil {
 		return err
 	}
@@ -56,7 +64,13 @@ func chownWorkspaceFile(file *os.File, username string) error {
 }
 
 func configureWorkspaceCommand(cmd *exec.Cmd, username string) error {
-	u, err := user.Lookup(strings.TrimSpace(username))
+	username = strings.TrimSpace(username)
+	if username == "" {
+		cmd.Env = append(agent.CleanShellEnv("", ""),
+			"GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "NO_COLOR=1", "TERM=dumb", "CLICOLOR=0")
+		return nil
+	}
+	u, err := user.Lookup(username)
 	if err != nil {
 		return err
 	}
