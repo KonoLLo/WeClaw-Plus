@@ -11,7 +11,7 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.4.1** · 许可证：[MIT](LICENSE)
+> 当前版本：**1.4.2** · 许可证：[MIT](LICENSE)
 
 ## 项目简介
 
@@ -57,14 +57,14 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-tar -xzf WeClaw-Plus_1.4.1_linux_amd64.tar.gz
+tar -xzf WeClaw-Plus_1.4.2_linux_amd64.tar.gz
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 weclaw version
 weclaw login
 weclaw start -f
 ```
 
-Windows：解压 `WeClaw-Plus_1.4.1_windows_amd64.zip`，双击 `WeClaw-Plus_windows_amd64.exe` 即可启动；命令行用法：
+Windows：解压 `WeClaw-Plus_1.4.2_windows_amd64.zip`，双击 `WeClaw-Plus_windows_amd64.exe` 即可启动；命令行用法：
 
 ```bat
 WeClaw-Plus_windows_amd64.exe version
@@ -93,7 +93,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.1" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.2" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -190,17 +190,17 @@ git push origin your-branch
 发布构建：
 
 ```bash
-git tag -a v1.4.1 -m "WeClaw·Plus 1.4.1"
-git push origin v1.4.1
+git tag -a v1.4.2 -m "WeClaw·Plus 1.4.2"
+git push origin v1.4.2
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.1
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.2
 ```
 
-手动运行前，目标标签必须已经存在。示例中的 `v1.4.1` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
+手动运行前，目标标签必须已经存在。示例中的 `v1.4.2` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
 
 ### 排障
 
@@ -209,7 +209,7 @@ gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.
 - **没有权限创建 Release**：确认工作流权限允许写入，且仓库 Actions 未被组织策略禁用。
 - **只想构建、不发布**：使用 CI 工作流的 Artifact，或 Fork 后不推送 `v*` 标签，只在 Actions 页面手动运行并下载产物。
 
-v1.4.1 的发行包已按上述流程等价构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
+v1.4.2 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
 
 ## 文档
 
@@ -251,7 +251,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o wec
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o weclaw.exe .
 ```
 
-仓库配置了 GitHub Actions Release 工作流（`.github/workflows/release.yml`），设计为推送 `v*` 标签时构建多平台产物、生成 SHA256 并创建 Release；v1.4.1 发行包同时提供了等价的本地构建与手动发布路径。
+仓库配置了 GitHub Actions Release 工作流（`.github/workflows/release.yml`），推送 `v*` 标签时会构建多平台产物、生成 SHA256 并创建 Release；也支持手动运行工作流或从源码本地构建。
 
 ## 上游与致谢
 

@@ -2,7 +2,7 @@
 
 本文是 [README](README.md) 的进阶文档，详细说明各功能的配置、命令、边界与排障。项目全称为 **WeClaw·Plus**，GitHub 仓库 slug 为 `WeClaw-Plus`，安装后的命令仍为 `weclaw`。
 
-本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.4.1**。
+本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.4.2**。
 
 **这是个人定制 fork，不是上游官方版本。**
 - 升级只用 `weclaw upgrade`：它已改为从本仓库的最新 Release 下载，不会切回官方版。不要执行上游一键安装脚本，也不要手动下载官方二进制覆盖。
@@ -46,16 +46,16 @@
 ### 用发行版（Linux）
 
 ```bash
-tar -xzf WeClaw-Plus_1.4.1_linux_amd64.tar.gz
+tar -xzf WeClaw-Plus_1.4.2_linux_amd64.tar.gz
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
-weclaw version    # 应显示 1.4.1
+weclaw version    # 应显示 1.4.2
 weclaw login      # 微信扫码
 weclaw start -f   # 前台试跑
 ```
 
 ### 用发行版（Windows）
 
-解压 `WeClaw-Plus_1.4.1_windows_amd64.zip`，得到 `WeClaw-Plus_windows_amd64.exe`，**双击即可运行**：
+解压 `WeClaw-Plus_1.4.2_windows_amd64.zip`，得到 `WeClaw-Plus_windows_amd64.exe`，**双击即可运行**：
 
 - 窗口会先列出免费 Key 的申请地址（Gemini / 智谱 / Tavily / Brave）；首次缺少聊天 Agent 时，向导支持直接粘贴 Gemini 和智谱 Key。Tavily/Brave Key 需按下方“配置参考”写入 `search`。
 - 首次运行会显示微信扫码；之后双击直接连上。关闭窗口 = 停止机器人，要长期挂着就最小化。
@@ -74,7 +74,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.1" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.2" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -689,7 +689,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.1" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.2" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 

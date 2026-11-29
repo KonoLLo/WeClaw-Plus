@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish, for example v1.4.1'
+        description: 'Release tag to build and publish, for example v1.4.2'
         required: true
 
 permissions:
