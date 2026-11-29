@@ -215,7 +215,7 @@ v1.5.1 发行包由 GitHub Actions 工作流自动构建并发布；发行资产
 ## 文档
 
 - [进阶操作指南](ADVANCED.md)：每个功能的详细命令、配置、边界和排障。
-- [README](README.md)：项目简介、快速开始和发行说明。
+- [CHANGELOG](CHANGELOG.md)：版本更新记录。
 - [LICENSE](LICENSE)：MIT 许可证。
 
 ## 项目结构
@@ -234,6 +234,7 @@ v1.5.1 发行包由 GitHub Actions 工作流自动构建并发布；发行资产
 ├── install.sh      # Linux/macOS 安装脚本
 ├── install.ps1     # Windows 安装脚本
 ├── ADVANCED.md     # 进阶操作指南
+├── CHANGELOG.md    # 版本更新记录
 └── README.md       # 项目说明
 ```
 
