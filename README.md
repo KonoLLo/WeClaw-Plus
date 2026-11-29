@@ -200,7 +200,7 @@ git push origin v1.4.1
 gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.1
 ```
 
-手动运行前，目标标签必须已经存在。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
+手动运行前，目标标签必须已经存在。示例中的 `v1.4.1` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
 
 ### 排障
 
