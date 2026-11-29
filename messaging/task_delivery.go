@@ -96,6 +96,9 @@ func deliverTaskResultParts(result taskDeliveryResult, sendText func() error, se
 }
 
 func (h *Handler) deliverChatTaskResult(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID, taskID string) {
+	if strings.TrimSpace(reply) == "" {
+		reply = h.emptyReplyFallback(ctx)
+	}
 	if taskID == "" || h.taskCenter == nil {
 		_ = h.sendReplyWithMedia(ctx, client, msg, agentName, reply, clientID)
 		return

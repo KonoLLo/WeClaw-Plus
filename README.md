@@ -11,7 +11,9 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.5.0** · 许可证：[MIT](LICENSE)
+> 当前版本：**1.5.1** · 许可证：[MIT](LICENSE)
+
+> **1.5.1 更新摘要**：Vibe 的 shell 默认启用 bubblewrap 沙箱（`vibe.sandbox`）；移除全部旧命令（`/mod`、`/s`、`/se`、`/word`、`/excel`、`/memory`、`/clear`、`/info`、`/cwd` 等）；修复任意消息触发产出物批量重发；系统回执、错误与空回复统一人设化包裹；本机运维问题不再误走联网搜索；文件回执精简与 shell 输出格式约束；GitHub Actions 升级到 Node24 版本。
 
 > **1.5.0 更新摘要**：完成一轮全量安全与稳定性审计（P0～P3 共 47 项已修复）：附件与文件读取的跨账号隔离与 TOCTOU 加固、Shell 身份与凭据路径保护、危险命令确认门覆盖 `xargs`/`find -exec` 形态、Vibe 证据校验、重试竞态与单任务约束、记忆差量同步、数据库连接级 PRAGMA、配额与清理策略、Windows Office 目录隔离等。发行资产仍为 `WeClaw-Plus_*` 裸二进制及逐文件 `.sha256`。
 
@@ -59,8 +61,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.0/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.0/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -97,7 +99,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.0" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.1" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -144,6 +146,7 @@ weclaw start -f   # 前台运行，便于查看日志
 - 普通账号默认只使用基础能力；生图、生视频、Vibe 需要管理员通过 `/accounts feature` 开启。
 - API 默认只监听本机，且必须配置 `WECLAW_API_TOKEN`。
 - `server_shell` 默认关闭；开启后仍受保护名单、危险命令二次确认、账号身份降权和输出/超时限制约束。
+- Vibe 的 shell 在 Linux 上默认用 bubblewrap 沙箱执行：只暴露项目目录和账号 HOME，系统目录只读，宿主进程与其他账号不可见；可用 `vibe.sandbox` 调整。
 - 升级先校验 SHA256，备份旧二进制和数据库；启动失败自动回滚。
 - 本项目仅用于个人学习与自用，请自行评估第三方模型、搜索和部署服务的安全边界。
 
@@ -165,7 +168,7 @@ weclaw upgrade
 
 升级器从本仓库最新 Release 下载，先比较版本，再校验 SHA256、备份二进制和数据库；systemd 模式下自动重启，失败自动恢复旧版本。
 
-> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.5.0 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
+> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.5.1 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
 
 ## GitHub Actions
 
@@ -192,17 +195,17 @@ git push origin your-branch
 发布构建：
 
 ```bash
-git tag -a v1.5.0 -m "WeClaw·Plus 1.5.0"
-git push origin v1.5.0
+git tag -a v1.5.1 -m "WeClaw·Plus 1.5.1"
+git push origin v1.5.1
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.5.0
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.5.1
 ```
 
-手动运行前，目标标签必须已经存在。示例中的 `v1.5.0` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
+手动运行前，目标标签必须已经存在。示例中的 `v1.5.1` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
 
 ### 排障
 
@@ -211,7 +214,7 @@ gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.5.
 - **没有权限创建 Release**：确认工作流权限允许写入，且仓库 Actions 未被组织策略禁用。
 - **只想构建、不发布**：使用 CI 工作流的 Artifact，或 Fork 后不推送 `v*` 标签，只在 Actions 页面手动运行并下载产物。
 
-v1.5.0 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
+v1.5.1 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
 
 ## 文档
 

@@ -133,8 +133,8 @@ func runStart(cmd *cobra.Command, args []string) error {
 		log.Printf("Available agents: %v (default: %s)", names, cfg.DefaultAgent)
 	}
 
-	// Serialize runtime config writes: /mod and /se can save from separate
-	// message goroutines and must not interleave truncated writes.
+	// Serialize runtime config writes: /model and /search source can save from
+	// separate message goroutines and must not interleave truncated writes.
 	var cfgSaveMu sync.Mutex
 	saveCfg := func(mutate func()) error {
 		cfgSaveMu.Lock()

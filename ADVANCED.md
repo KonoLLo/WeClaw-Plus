@@ -2,9 +2,7 @@
 
 本文是 [README](README.md) 的进阶文档，详细说明各功能的配置、命令、边界与排障。项目全称为 **WeClaw·Plus**，GitHub 仓库 slug 为 `WeClaw-Plus`，安装后的命令仍为 `weclaw`。
 
-本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.5.0**。
-
-> 1.5.0 修复了安全与稳定性审计发现的 P0～P3 全部条目（跨账号文件访问、Shell 凭据路径、危险命令包裹形态、Vibe 重试竞态、记忆并发覆盖、数据库 PRAGMA、配额与清理、Windows Office 目录隔离等）。命令与配置的用法不变，升级后可继续使用原有配置。
+本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.5.1**。
 
 **这是个人定制 fork，不是上游官方版本。**
 - 升级只用 `weclaw upgrade`：它已改为从本仓库的最新 Release 下载，不会切回官方版。不要执行上游一键安装脚本，也不要手动下载官方二进制覆盖。
@@ -33,7 +31,9 @@
 | 多账号 | 同一进程绑定多个微信机器人；账号编号按扫码顺序固定，管理员唯一；每账号独立 Key、模型、记忆、任务和 Linux 用户 |
 | 服务商配置 | `/setup` 引导选择服务商、输入 Key、自动列模型或手动添加免费模型；`/accounts` 供管理员分配功能权限 |
 | 全中文界面 | 微信里可见的帮助、状态、错误、确认提示、定时任务、生图/视频进度、模型切换回执全部为中文；模型名、命令名、扩展名、API 状态码等技术标识保留原文 |
-| 服务器命令 | 开启后助手可在本机执行 shell：查看 docker 容器、服务状态、磁盘、日志，也能按指令运维；危险命令拦截，仅限白名单用户 |
+| 服务器命令 | 开启后助手可在本机执行 shell：查看 docker 容器、服务状态、磁盘、日志，也能按指令运维；危险命令拦截，仅限白名单用户；运维/诊断结果会同时给出命令与原始输出 |
+| 系统回执 | 文件回执、提醒回执、搜索/链接结果、错误与空回复都会用人设台词包裹系统正文，正文逐字保留，不会改成生硬模板 |
+| Vibe 沙箱 | Linux 默认用 bubblewrap 执行 Vibe 的 shell：系统目录只读、其他账号与 `/root` 不可见；`vibe.sandbox` 可设 auto/required/off |
 | Windows 双击启动 | 双击 exe 直接运行，窗口里给出 Key 申请地址并引导粘贴，首次配置不用手动改 JSON |
 | 中止 | `/stop` 可打断回复、Vibe、生图、生视频 |
 
@@ -48,11 +48,11 @@
 ### 用发行版（Linux）
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.0/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.0/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
-weclaw version    # 应显示 1.5.0
+weclaw version    # 应显示 1.5.1
 weclaw login      # 微信扫码
 weclaw start -f   # 前台试跑
 ```
@@ -78,7 +78,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.0" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.1" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -143,7 +143,7 @@ docker run --rm --env-file /etc/weclaw.env -v ~/.weclaw:/root/.weclaw -v weclaw-
 - `/help all`：显示完整英文命令，不混排中文别名。
 - `/help cn`（也可 `/帮助 cn`）：显示完整中文命令形式。
 
-英文命令和中文别名都可以直接使用，旧指令作为隐藏别名兼容。
+英文命令和中文别名都可以直接使用。
 
 ### 核心命令
 
@@ -166,6 +166,17 @@ docker run --rm --env-file /etc/weclaw.env -v ~/.weclaw:/root/.weclaw -v weclaw-
 | `/vibe` | `/项目` | Vibe 自动项目流程 |
 | `/mem` | `/记忆` | 长期记忆管理 |
 | `/cron` | `/定时` | 定时任务 |
+
+### 切换服务商与模型
+
+服务商（Gemini、智谱 GLM、Claude Code 等）在 WeClaw 里表现为「助手」，切换分三层：
+
+1. **持久切换助手（= 切换服务商）**：`/agent` 列出全部助手与当前项，`/agent glm` 切到指定助手并写入配置，下一条消息起生效。
+   助手名快捷前缀仍然可用：`/gm`（gemini）、`/glm`、`/cc`（claude）、`/cx`（codex）、`/hm`（hermes）、`/qw`（qwen）、`/km`（kimi）、`/cs`（cursor）、`/oc`（openclaw）、`/cp`（copilot）等；单独发送即持久切换，与 `/agent` 等价，只是不出现在帮助里。
+2. **单次定向**：`/glm 你好` 或 `@glm 你好` 只让该助手回复这一条，不改变默认助手；`@a @b 消息` 可同时问多个助手。
+3. **同一助手内换模型**：`/model` 查看候选池与当前模型，`/model 2` 按编号切换，`/model <模型名>` 直接指定，`/model test` 检测哪些现在可用；选择持久保存。仅 HTTP 助手支持，ACP/CLI 助手在各自配置里选模型。
+
+服务商与助手一一对应：管理员用 `/setup` 向导填写 API Key、默认模型和 `models` 候选池，新增服务商就是新增一个助手。旧命令 `/gm`、`/glm`、`/cc` 不受「旧指令移除」影响，因为它们是助手前缀，不属于桥接命令。
 
 ### 账号性格
 
@@ -247,7 +258,7 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
 | `/search time day\|week\|month\|year\|off` | 限制时间范围 |
 | `/compact` | 手动压缩早期对话 |
 
-旧指令如 `/gm`、`/mod`、`/word`、`/s`、`/se` 仍可临时使用，但不再显示在帮助中。
+旧指令 `/gm`、`/mod`、`/word`、`/excel`、`/s`、`/se`、`/memory`、`/clear`、`/info`、`/cwd` 已移除；请使用 `/agent`、`/model`、`/export`、`/search`、`/mem`、`/new`、`/status`、`/cd`。
 
 ## 功能要点
 
@@ -297,18 +308,18 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 /cancel
 ```
 
-`/switch` 只对当前请求生效，不修改 `/mod` 的持久化选择。摘要保存在 `~/.weclaw/context/`，`/new` 会清除。
+`/switch` 只对当前请求生效，不修改 `/model` 的持久化选择。摘要保存在 `~/.weclaw/context/`，`/new` 会清除。
 
 ### 联网搜索
 
 - 普通聊天先做一次轻量判断，需要外部事实（新闻、价格、天气、赛事、政策等）才搜索：生成 1-3 个检索词 → 去重合并结果 → 并发读前几页正文 → 提炼成 ≤700 字资料注入作答。闲聊、创作不触发。
-- `/se on` / `/se off` 即时开关并回传“智能搜索已开启/已关闭”；状态写回 `config.json` 的 `search.disable_auto`，重启后保持。`/se` 列表里也会显示当前状态。
-- 自动联网最多读 6 页、`/s` 最多 4 页，每页约 2400 字；Tavily 直接返回服务端抓好的正文（不受反爬影响），其他源由本机抓取。只抓公网 http/https，内网和 PDF/图片跳过；抓不到就退回搜索片段。
+- `/search on` / `/search off` 即时开关并回传“智能搜索已开启/已关闭”；状态写回 `config.json` 的 `search.disable_auto`，重启后保持。`/search list` 里也会显示当前状态。
+- 自动联网最多读 6 页、`/search` 最多 4 页，每页约 2400 字；Tavily 直接返回服务端抓好的正文（不受反爬影响），其他源由本机抓取。只抓公网 http/https，内网和 PDF/图片跳过；抓不到就退回搜索片段。
 - 自建 SearXNG：WeClaw 侧不计次，适合替代有月度额度的商业搜索 API；实际能否稳定搜到中文结果取决于实例配置的上游引擎和网络。配置见下方“自建 SearXNG”。
-- `/se time day|week|month|year|off` 限制发布时间，默认不限，选择随 `~/.weclaw/search.json` 持久化。SearXNG 只有天/周/月/年四档，没有“三天”；且不支持时间过滤的引擎会被整家跳过（例如 `brave`、`bing`）。默认不限是为了让 `合并` 真正合并两路结果。
+- `/search time day|week|month|year|off` 限制发布时间，默认不限，选择随 `~/.weclaw/search.json` 持久化。SearXNG 只有天/周/月/年四档，没有“三天”；且不支持时间过滤的引擎会被整家跳过（例如 `brave`、`bing`）。默认不限是为了让 `合并` 真正合并两路结果。
 - `合并` 源：同时查自建 SearXNG 和内置 DuckDuckGo，按链接去重后交替排列；一路失败自动用另一路。开了时间过滤时只查 SearXNG（DuckDuckGo 没法按时间过滤，混进来会带回旧内容）。
 - 联网问题通常多等十几秒，最长约 30 秒封顶；闲聊速度不变。
-- 结果只给中文摘要（`/s` ≈400 字、自动 ≈700 字），不拼 URL（微信机器人文本里链接不可点）。
+- 结果只给中文摘要（`/search` ≈400 字、自动 ≈700 字），不拼 URL（微信机器人文本里链接不可点）。
 - 搜索源选择持久化在 `~/.weclaw/search.json`；`search.provider` 只是首次默认。智能搜索开关在 `config.json` 的 `search.disable_auto`。
 
 ### 自建 SearXNG
@@ -326,8 +337,8 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 - 反代要保留 `/search` 路径和查询参数，不要缓存搜索结果。
 - 反代有口令时填 `searxng_auth`：`Bearer xxx` 或 `Basic base64(用户名:密码)`；只填 token 会自动按 Bearer 发送。
 - 建议在 SearXNG 里启用 `google cse`、`360search`、`brave`、`bing`、`duckduckgo`；机房 IP 上 `baidu`、`sogou`、`quark` 通常会被验证码拦截，不是配置问题。
-- 配好后 `/se` 会多 `SearXNG` 和 `合并`（SearXNG + DuckDuckGo）两项，选择会持久化。
-- 时间范围（`/se time`）由 SearXNG 的 `time_range` 参数实现，只对支持该参数的引擎生效，不支持的引擎会被跳过（例如 `bing`）；`google cse`、`360search`、`duckduckgo` 支持。
+- 配好后 `/search list` 会多 `SearXNG` 和 `合并`（SearXNG + DuckDuckGo）两项，选择会持久化。
+- 时间范围（`/search time`）由 SearXNG 的 `time_range` 参数实现，只对支持该参数的引擎生效，不支持的引擎会被跳过（例如 `bing`）；`google cse`、`360search`、`duckduckgo` 支持。
 
 ### Gemini 免费模型
 
@@ -347,7 +358,7 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 }
 ```
 
-`/gm` 切过去，`/mod` 选型号。免费层有速率限制、高峰可能 503，内容会被 Google 用于改进产品。
+`/agent` 切过去，`/model` 选型号。免费层有速率限制、高峰可能 503，内容会被 Google 用于改进产品。
 
 ### 生图与生视频
 
@@ -477,6 +488,7 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
   "max_fix_rounds": 2,
   "archive_max_mb": 500,
   "allow_elevation": true,
+  "sandbox": "auto",
   "web_search": "model",
   "max_search_calls": 10,
   "retention_days": 14,
@@ -516,6 +528,7 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
 - 自动测试只允许 `go test/build/vet`、`npm/pnpm test/build`、`cargo test/build`、`pytest`、`git diff --check`。
 - 模型可自行决定是否联网，默认最多 10 次；网页内容按不可信数据处理。
 - 高权限命令通过 `vibe_request_elevation` 申请，微信回复「确认」或「拒绝」后才执行；保护名单仍生效。
+- Vibe 的 shell 默认在 bubblewrap 沙箱内运行（`sandbox`）：项目目录和账号 HOME 可写，`/usr`、`/etc` 等系统目录只读，其他账号目录、`/root`、`/var` 不可见，进程与宿主隔离。`auto` 缺 bwrap 时回退普通降权执行，`required` 缺 bwrap 时拒绝执行，`off` 关闭沙箱。需要系统级运维仍走 `vibe_request_elevation`。
 - 模型限流时任务暂停，用 `/model` 切换模型后 `/vibe confirm` 继续。
 - 结束项目保留 14 天；超过 5GB 或 50 个项目时清理最久未活动的已结束项目，活跃和置顶项目不删除。
 
@@ -663,7 +676,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 - 不支持 PDF（不读也不导出）；`.doc`/`.xls` 读不了，请另存为新格式。
 - 视频优先使用 Gemini 原生理解；未配置 Gemini 或接口失败时降级为 ffmpeg 抽帧，**降级模式听不到声音**。
 - iLink 不支持原生语音条，只能视频气泡或 mp3。
-- `/mod` 只对 HTTP 助手有效。
+- `/model` 只对 HTTP 助手有效。
 - 会话、记忆和 Vibe 项目按机器人账号及微信用户隔离；知识库是 SQLite FTS5 全文检索，不是向量检索，也没有独立的文档问答客户端。
 - 网页抓取可能被反爬/登录拦截，退回搜索片段；正文可能带少量导航文字。
 - 免费服务会波动：搜索、生图、生视频、TTS 都可能限流或停止免费。
@@ -684,7 +697,7 @@ weclaw upgrade
 ```
 
 - 升级前确认当前启动环境仍注入 `WECLAW_API_TOKEN`；新版缺少 Token 会拒绝启动，systemd 可能反复重启。
-- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.5.0 或更新版本，之后内置升级器恢复正常。
+- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.5.1 或更新版本，之后内置升级器恢复正常。
 - 从本仓库最新 Release（<https://github.com/KonoLLo/WeClaw-Plus/releases/latest>）下载对应平台的二进制并原地替换；会先比较版本号，本地比 Release 新时不动。
 - Linux + systemd：检测到 `weclaw` 服务在跑会自动 `systemctl restart weclaw`；前台或其他方式启动的，升级后自己重启。
 - Windows：在解压目录运行 `WeClaw-Plus_windows_amd64.exe upgrade`，完成后关闭机器人窗口、重新双击即可。
@@ -694,7 +707,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.0" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.1" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 

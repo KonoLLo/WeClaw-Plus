@@ -123,7 +123,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	if fileItem.Media == nil || (fileItem.Media.EncryptQueryParam == "" && fileItem.Media.FullURL == "") {
 		log.Printf("[handler] file has no media info from %s", msg.FromUserID)
 		if ack {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "这个文件没有下载信息，本鱼收不到。再发一次试试。", msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, "这个文件没有下载信息，我收不到。再发一次试试。", msg.ContextToken, clientID)
 		}
 		return
 	}
@@ -132,7 +132,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	if err != nil {
 		log.Printf("[handler] failed to download file from %s: %v", msg.FromUserID, err)
 		if ack {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "文件没接住："+err.Error(), msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "文件没接住，再发一次试试？"), msg.ContextToken, clientID)
 		}
 		return
 	}
@@ -175,7 +175,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	if err != nil {
 		log.Printf("[handler] failed to save incoming file: %v", err)
 		if ack {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "文件存不下来："+err.Error(), msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "文件没存下来，再发一次试试？"), msg.ContextToken, clientID)
 		}
 		return
 	}
@@ -233,26 +233,27 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	case empty:
 		reply = fmt.Sprintf("收到《%s》，但文件里是空的。", displayName)
 	case content != "" && truncated && kind != "":
-		reply = fmt.Sprintf("收到《%s》（%s），%s比较长，本鱼先读了前 %d 字。接下来直接说要查什么就行。", displayName, formatIncomingSize(len(data)), officeKindLabel(kind), incomingTextMaxChars)
+		reply = fmt.Sprintf("收到《%s》（%s），%s比较长，我先读了前 %d 字。", displayName, formatIncomingSize(len(data)), officeKindLabel(kind), incomingTextMaxChars)
 	case content != "" && truncated:
-		reply = fmt.Sprintf("收到《%s》（%s），文件比较长，本鱼先读了前 %d 字。接下来直接说要查什么就行。", displayName, formatIncomingSize(len(data)), incomingTextMaxChars)
+		reply = fmt.Sprintf("收到《%s》（%s），文件比较长，我先读了前 %d 字。", displayName, formatIncomingSize(len(data)), incomingTextMaxChars)
 	case content != "" && kind != "":
-		reply = fmt.Sprintf("收到《%s》（%s），%s已经读进来了。接下来直接说要查什么就行，比如“帮我总结一下这份文档”。", displayName, formatIncomingSize(len(data)), officeKindLabel(kind))
+		reply = fmt.Sprintf("收到《%s》（%s），%s已经读进来了。", displayName, formatIncomingSize(len(data)), officeKindLabel(kind))
 	case content != "":
-		reply = fmt.Sprintf("收到《%s》（%s），正文已经读进来了。接下来直接说要查什么就行，比如“帮我看看这段代码”。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s），正文已经读进来了。", displayName, formatIncomingSize(len(data)))
 	case encodingProblem:
-		reply = fmt.Sprintf("收到《%s》（%s），但这不是 UTF-8 编码，本鱼读出来是乱码。用记事本另存为 UTF-8 再发一次吧。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s），但这不是 UTF-8 编码，我读出来是乱码。用记事本另存为 UTF-8 再发一次吧。", displayName, formatIncomingSize(len(data)))
 	case ext == ".zip":
 		reply = fmt.Sprintf("收到《%s》（%s）。回复 /vibe <需求> 可以把它导入 Vibe 项目目录。", displayName, formatIncomingSize(len(data)))
 	case ext == ".doc":
-		reply = fmt.Sprintf("收到《%s》（%s），这是旧版 Word（.doc）格式，本鱼读不了。用 Office/WPS 另存为 .docx 再发一次。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s），这是旧版 Word（.doc）格式，我读不了。用 Office/WPS 另存为 .docx 再发一次。", displayName, formatIncomingSize(len(data)))
 	case ext == ".xls":
-		reply = fmt.Sprintf("收到《%s》（%s），这是旧版 Excel（.xls）格式，本鱼读不了。用 Office/WPS 另存为 .xlsx 再发一次。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s），这是旧版 Excel（.xls）格式，我读不了。用 Office/WPS 另存为 .xlsx 再发一次。", displayName, formatIncomingSize(len(data)))
 	case ext == ".pdf":
-		reply = fmt.Sprintf("收到《%s》（%s），PDF 本鱼不支持。先转成 .docx 或 txt 再发一次。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s），PDF 我不支持。先转成 .docx 或 txt 再发一次。", displayName, formatIncomingSize(len(data)))
 	default:
-		reply = fmt.Sprintf("收到《%s》（%s），已经存到服务器。这类文件本鱼读不了正文；如果是代码或文本，另存为 txt 或代码文件再发一次。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s），已经存到服务器。这类文件我读不了正文；如果是代码或文本，另存为 txt 或代码文件再发一次。", displayName, formatIncomingSize(len(data)))
 	}
+	reply = h.personaWrap(ctx, reply)
 	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 		log.Printf("[handler] failed to send file ack to %s: %v", msg.FromUserID, err)
 	}
@@ -456,7 +457,7 @@ func formatIncomingFilePrompt(p pendingIncomingFile, agentType, message string) 
 			if p.ReadErr != "" {
 				fmt.Fprintf(&b, "【%s；文件保存在服务器】\n", p.ReadErr)
 			} else {
-				b.WriteString("【本鱼没有读到正文，文件保存在服务器】\n")
+				b.WriteString("【我没有读到正文，文件保存在服务器】\n")
 			}
 		}
 		fmt.Fprintf(&b, "路径：%s\n\n", p.Path)

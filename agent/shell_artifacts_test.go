@@ -52,6 +52,24 @@ func TestRecordShellArtifactsTracksNewAndModifiedFiles(t *testing.T) {
 	}
 }
 
+func TestRecordShellArtifactsSkipsRegenerablePaths(t *testing.T) {
+	defer ClearShellArtifactsForTest("u-regenerable")
+	root := t.TempDir()
+	before := map[string]shellFileState{}
+	after := map[string]shellFileState{
+		filepath.Join(root, ".git", "config"):                     {Size: 92},
+		filepath.Join(root, ".git", "hooks", "pre-commit.sample"): {Size: 1643},
+		filepath.Join(root, "__pycache__", "mod.pyc"):             {Size: 512},
+		filepath.Join(root, "venv", "pyvenv.cfg"):                 {Size: 80},
+		filepath.Join(root, "main.py"):                            {Size: 128},
+	}
+	recordShellArtifacts("u-regenerable", root, before, after)
+	artifacts := TakeShellArtifacts("u-regenerable")
+	if len(artifacts) != 1 || filepath.Base(artifacts[0].Path) != "main.py" {
+		t.Fatalf("regenerable paths should not be registered, got %+v", artifacts)
+	}
+}
+
 func TestTakeShellArtifactsDropsExpired(t *testing.T) {
 	defer ClearShellArtifactsForTest("u-expired-artifacts")
 	shellArtifactStore.Lock()

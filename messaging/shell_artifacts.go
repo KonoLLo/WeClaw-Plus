@@ -27,7 +27,13 @@ func isArtifactSendRequest(text string) bool {
 	return false
 }
 
-func (h *Handler) handleArtifactSendRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID string) bool {
+// handleArtifactSendRequest resends registered shell artifacts, but only when
+// the message actually asks for files. Any other text must fall through to the
+// model; otherwise a stray message would dump the whole registration list.
+func (h *Handler) handleArtifactSendRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID, text string) bool {
+	if !isArtifactSendRequest(text) {
+		return false
+	}
 	userID := h.dataUser(msg.FromUserID)
 	artifacts := agent.TakeShellArtifacts(userID)
 	if len(artifacts) == 0 {

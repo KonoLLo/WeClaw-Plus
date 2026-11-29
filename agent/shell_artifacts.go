@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,6 +18,11 @@ const (
 	shellArtifactMaxFileBytes = 100 << 20
 	shellArtifactMaxTotal     = 200 << 20
 	shellSnapshotMaxEntries   = 20000
+
+	// Removal warnings fire when a single command deletes more than this many
+	// files or bytes from the workspace.
+	shellDestructiveWarnCount = 20
+	shellDestructiveWarnBytes = 10 << 20
 )
 
 type ShellArtifact struct {
@@ -85,6 +91,9 @@ func recordShellArtifacts(conversationID, root string, before, after map[string]
 	for path, state := range after {
 		previous, existed := before[path]
 		if existed && previous.Size == state.Size && previous.ModTime.Equal(state.ModTime) {
+			continue
+		}
+		if isRegenerableShellPath(path) {
 			continue
 		}
 		if state.Size > shellArtifactMaxFileBytes || state.Size <= 0 {
@@ -168,9 +177,52 @@ func (s *ServerShell) runTracked(ctx context.Context, cmd *exec.Cmd, conversatio
 			log.Printf("[shell] artifact snapshot after command failed: %v", err)
 		} else {
 			recordShellArtifacts(conversationID, workDir, before, after)
+			if s.OnDestructive != nil {
+				if summary := removedShellFiles(before, after); summary.Count >= shellDestructiveWarnCount || summary.Bytes >= shellDestructiveWarnBytes {
+					log.Printf("[shell] destructive change (conversation=%s): %d file(s), %d bytes removed", conversationID, summary.Count, summary.Bytes)
+					s.OnDestructive(summary.Count, summary.Bytes, summary.Sample)
+				}
+			}
 		}
 	}
 	return s.finishExecution(ctx, out, runErr)
+}
+
+type shellRemovalSummary struct {
+	Count  int
+	Bytes  int64
+	Sample []string
+}
+
+// removedShellFiles reports workspace files that disappeared between the two
+// snapshots, ignoring build/dependency directories that are expected to be
+// regenerated. Byte counts use the pre-command size.
+func removedShellFiles(before, after map[string]shellFileState) shellRemovalSummary {
+	var summary shellRemovalSummary
+	for path, state := range before {
+		if _, ok := after[path]; ok {
+			continue
+		}
+		if isRegenerableShellPath(path) {
+			continue
+		}
+		summary.Count++
+		summary.Bytes += state.Size
+		if len(summary.Sample) < 5 {
+			summary.Sample = append(summary.Sample, path)
+		}
+	}
+	return summary
+}
+
+func isRegenerableShellPath(path string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		switch part {
+		case "node_modules", ".git", "__pycache__", ".venv", "venv", "dist", "build", "target", "out", "obj", ".next", ".cache", "coverage":
+			return true
+		}
+	}
+	return false
 }
 
 func TakeShellArtifacts(conversationID string) []ShellArtifact {

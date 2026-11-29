@@ -556,7 +556,7 @@ func parseMemoryCommand(text string) (memoryCommand, bool) {
 		}
 		return memoryCommand{kind: memoryCmdRemember, arg: arg}, true
 	}
-	for _, prefix := range []string{"/记忆", "/memory", "/mem"} {
+	for _, prefix := range []string{"/记忆", "/mem"} {
 		low := strings.ToLower(t)
 		if low == prefix {
 			return memoryCommand{kind: memoryCmdList}, true

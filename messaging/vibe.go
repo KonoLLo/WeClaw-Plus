@@ -139,6 +139,7 @@ func NewVibeManager(cfg config.VibeConfig, shellUser string, search agent.Search
 	if cfg.CleanupIntervalHours <= 0 {
 		cfg.CleanupIntervalHours = 24
 	}
+	cfg.Sandbox = normalizeVibeSandbox(cfg.Sandbox)
 	if err := os.MkdirAll(cfg.Root, 0o711); err != nil {
 		return nil, fmt.Errorf("Vibe 根目录初始化失败：%w", err)
 	}
@@ -274,10 +275,22 @@ func (m *VibeManager) checkQuota(userID string, bytes int64) error {
 func (m *VibeManager) newShell(userID, workDir string) *agent.ServerShell {
 	shell := agent.NewServerShell(0, 0, m.shellUserFor(userID))
 	shell.WorkDir = workDir
+	shell.SandboxMode = m.cfg.Sandbox
 	shell.QuotaChecker = func(string) error {
 		return m.checkQuota(userID, 0)
 	}
 	return shell
+}
+
+func normalizeVibeSandbox(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off", "none", "disabled", "false":
+		return "off"
+	case "required":
+		return "required"
+	default:
+		return "auto"
+	}
 }
 
 func (m *VibeManager) SetUsageRecorder(recorder func(string, string, string, string, string, string, int, int, bool)) {
@@ -1738,6 +1751,10 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	}
 	officeProducer, canProduceOffice := session.(interface{ TakeOfficeArtifacts() []string })
 	shell := m.newShell(userID, workDir)
+	shell.OnDestructive = func(count int, removedBytes int64, sample []string) {
+		m.appendDevlog(task, fmt.Sprintf("## 删除告警\n\n本轮删除了 %d 个文件（%d KB），示例：%s", count, removedBytes>>10, strings.Join(sample, "、")))
+		_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("注意：本轮删除了 %d 个文件（%d KB）。如非预期，可回复 /undo 回滚到上一个检查点。", count, removedBytes>>10), msg.ContextToken, clientID)
+	}
 	for i, step := range plan.Steps {
 		if i < startStep {
 			continue

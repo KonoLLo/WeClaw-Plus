@@ -49,6 +49,7 @@ type ServerShellConfig struct {
 
 type VibeConfig struct {
 	Enabled              bool   `json:"enabled,omitempty"`
+	Sandbox              string `json:"sandbox,omitempty"` // auto|required|off, default auto
 	Root                 string `json:"root,omitempty"`
 	MaxSteps             int    `json:"max_steps,omitempty"`
 	TimeoutMinutes       int    `json:"timeout_minutes,omitempty"`
@@ -172,7 +173,7 @@ type AgentConfig struct {
 	APIKey              string                `json:"api_key,omitempty"`         // API key (http type)
 	Headers             map[string]string     `json:"headers,omitempty"`         // extra HTTP headers (http type)
 	MaxHistory          int                   `json:"max_history,omitempty"`     // max history (http type)
-	Models              []string              `json:"models,omitempty"`          // candidate pool for /mod (http type)
+	Models              []string              `json:"models,omitempty"`          // candidate pool for /model (http type)
 	StateKey            string                `json:"-"`                         // runtime-owned conversation state namespace
 	TimeoutSeconds      int                   `json:"timeout_seconds,omitempty"` // http agent request timeout (0 = default 300s)
 	MaxInputTokens      int                   `json:"max_input_tokens,omitempty"`

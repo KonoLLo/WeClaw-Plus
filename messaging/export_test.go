@@ -16,11 +16,10 @@ func TestParseExportCommand(t *testing.T) {
 		body string
 		ok   bool
 	}{
-		{"/word 报告", exportWord, "报告", true},
-		{"/word", exportWord, "", true},
-		{"/excel a | b", exportExcel, "a | b", true},
 		{"/导出 word 你好", exportWord, "你好", true},
 		{"/导出 excel x", exportExcel, "x", true},
+		{"/word 报告", 0, "", false},
+		{"/excel a | b", 0, "", false},
 		{"/wordpress", 0, "", false},
 		{"/other", 0, "", false},
 	}

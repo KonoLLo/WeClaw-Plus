@@ -73,13 +73,15 @@ func TestParseSearchEngineArgs(t *testing.T) {
 		arg  string
 		ok   bool
 	}{
-		{"/se", "", true},
-		{"/se 2", "2", true},
-		{"/SE tavily", "tavily", true},
-		{"/sengine 1", "1", true},
-		{"/搜源 2", "2", true},
+		{"/search list", "", true},
+		{"/search source 2", "2", true},
+		{"/SEARCH source tavily", "tavily", true},
+		{"/search source 1", "1", true},
+		{"/search on", "on", true},
+		{"/search time week", "time week", true},
+		{"/search 机票", "", false},
+		{"/se", "", false},
 		{"/s 机票", "", false},
-		{"/sefoo", "", false},
 	}
 	for _, c := range cases {
 		arg, ok := parseSearchEngineArgs(c.text)
@@ -91,8 +93,8 @@ func TestParseSearchEngineArgs(t *testing.T) {
 
 func TestSearchTimeRangeCommand(t *testing.T) {
 	h := newFakeSearchHandler()
-	if got := h.handleSearchEngineCommand("/se time day"); !strings.Contains(got, "不支持") {
-		t.Errorf("plain switcher should reject /se time, got %q", got)
+	if got := h.handleSearchEngineCommand("/search time day"); !strings.Contains(got, "不支持") {
+		t.Errorf("plain switcher should reject /search time, got %q", got)
 	}
 
 	f := &fakeTimeSwitcher{fakeSearchSwitcher: fakeSearchSwitcher{engines: []agent.SearchEngineInfo{
@@ -101,53 +103,53 @@ func TestSearchTimeRangeCommand(t *testing.T) {
 	}}, tr: "week"}
 	h.webSearch = f
 
-	if got := h.handleSearchEngineCommand("/se time"); !strings.Contains(got, "最近 7 天") {
+	if got := h.handleSearchEngineCommand("/search time"); !strings.Contains(got, "最近 7 天") {
 		t.Errorf("report = %q", got)
 	}
-	if got := h.handleSearchEngineCommand("/se time day"); got != "时间范围已设为最近 24 小时（只对 SearXNG 生效，Brave、Bing 不参与）" {
+	if got := h.handleSearchEngineCommand("/search time day"); got != "时间范围已设为最近 24 小时（只对 SearXNG 生效，Brave、Bing 不参与）" {
 		t.Errorf("set day = %q", got)
 	}
 	if f.TimeRange() != "day" {
 		t.Errorf("state = %q, want day", f.TimeRange())
 	}
-	if got := h.handleSearchEngineCommand("/se 时间 day"); got != "时间范围已设为最近 24 小时（只对 SearXNG 生效，Brave、Bing 不参与）" {
+	if got := h.handleSearchEngineCommand("/search 时间 day"); got != "时间范围已设为最近 24 小时（只对 SearXNG 生效，Brave、Bing 不参与）" {
 		t.Errorf("Chinese alias = %q", got)
 	}
-	if got := h.handleSearchEngineCommand("/se time off"); got != "时间范围已关闭" {
+	if got := h.handleSearchEngineCommand("/search time off"); got != "时间范围已关闭" {
 		t.Errorf("off = %q", got)
 	}
-	if got := h.handleSearchEngineCommand("/se time 去年"); !strings.Contains(got, "设置失败") {
+	if got := h.handleSearchEngineCommand("/search time 去年"); !strings.Contains(got, "设置失败") {
 		t.Errorf("invalid = %q", got)
 	}
-	if list := h.handleSearchEngineCommand("/se list"); !strings.Contains(list, "搜索结果时间：不限时间") {
+	if list := h.handleSearchEngineCommand("/search list"); !strings.Contains(list, "搜索结果时间：不限时间") {
 		t.Errorf("list should report time range:\n%s", list)
 	}
-	// /se off must still mean auto-search off, not time range.
-	if got := h.handleSearchEngineCommand("/se off"); got != "智能搜索已关闭" {
-		t.Errorf("/se off = %q", got)
+	// /search off must still mean auto-search off, not time range.
+	if got := h.handleSearchEngineCommand("/search off"); got != "智能搜索已关闭" {
+		t.Errorf("/search off = %q", got)
 	}
 }
 
 func TestSearchEngineListAndSwitch(t *testing.T) {
 	h := newFakeSearchHandler()
 
-	list := h.handleSearchEngineCommand("/se")
-	for _, want := range []string{"1) DuckDuckGo  ←当前", "2) Tavily（不可用：没配 api_key）", "/se <编号>"} {
+	list := h.handleSearchEngineCommand("/search list")
+	for _, want := range []string{"1) DuckDuckGo  ←当前", "2) Tavily（不可用：没配 api_key）", "/search source <编号>"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("list missing %q:\n%s", want, list)
 		}
 	}
 
-	if got := h.handleSearchEngineCommand("/se list"); !strings.Contains(got, "←当前") {
+	if got := h.handleSearchEngineCommand("/search list"); !strings.Contains(got, "←当前") {
 		t.Errorf("list word = %q", got)
 	}
-	if got := h.handleSearchEngineCommand("/se 2"); !strings.Contains(got, "切换失败") || !strings.Contains(got, "不可用") {
+	if got := h.handleSearchEngineCommand("/search source 2"); !strings.Contains(got, "切换失败") || !strings.Contains(got, "不可用") {
 		t.Errorf("switch to unavailable = %q", got)
 	}
-	if got := h.handleSearchEngineCommand("/se 9"); !strings.Contains(got, "编号超出范围") {
+	if got := h.handleSearchEngineCommand("/search source 9"); !strings.Contains(got, "编号超出范围") {
 		t.Errorf("out of range = %q", got)
 	}
-	if got := h.handleSearchEngineCommand("/se duckduckgo"); got != "已切到 DuckDuckGo" {
+	if got := h.handleSearchEngineCommand("/search source duckduckgo"); got != "已切到 DuckDuckGo" {
 		t.Errorf("switch by name = %q", got)
 	}
 }
@@ -160,28 +162,28 @@ func TestAutoSearchOnOffRepliesAndPersists(t *testing.T) {
 		return nil
 	})
 
-	if got := h.handleSearchEngineCommand("/se on"); got != "智能搜索已开启" {
-		t.Fatalf("/se on reply = %q, want 智能搜索已开启", got)
+	if got := h.handleSearchEngineCommand("/search on"); got != "智能搜索已开启" {
+		t.Fatalf("/search on reply = %q, want 智能搜索已开启", got)
 	}
 	if !h.autoSearchEnabled() {
-		t.Fatal("auto search should be enabled after /se on")
+		t.Fatal("auto search should be enabled after /search on")
 	}
-	if got := h.handleSearchEngineCommand("/se off"); got != "智能搜索已关闭" {
-		t.Fatalf("/se off reply = %q, want 智能搜索已关闭", got)
+	if got := h.handleSearchEngineCommand("/search off"); got != "智能搜索已关闭" {
+		t.Fatalf("/search off reply = %q, want 智能搜索已关闭", got)
 	}
 	if h.autoSearchEnabled() {
-		t.Fatal("auto search should be disabled after /se off")
+		t.Fatal("auto search should be disabled after /search off")
 	}
 	if len(saved) != 2 || !saved[0] || saved[1] {
 		t.Fatalf("persisted states = %v, want [true false]", saved)
 	}
 
-	list := h.handleSearchEngineCommand("/se")
+	list := h.handleSearchEngineCommand("/search list")
 	if !strings.Contains(list, "智能搜索（回复前自动联网）：已关闭") {
 		t.Errorf("list should show auto search state:\n%s", list)
 	}
-	if got := h.handleSearchEngineCommand("/se 开启"); got != "智能搜索已开启" {
-		t.Errorf("Chinese keyword /se 开启 = %q", got)
+	if got := h.handleSearchEngineCommand("/search 开启"); got != "智能搜索已开启" {
+		t.Errorf("Chinese keyword /search 开启 = %q", got)
 	}
 }
 
@@ -189,7 +191,7 @@ func TestAutoSearchSaveFailureStillSwitches(t *testing.T) {
 	h := newFakeSearchHandler()
 	h.SetAutoSearchSaver(func(bool) error { return fmt.Errorf("disk full") })
 
-	got := h.handleSearchEngineCommand("/se on")
+	got := h.handleSearchEngineCommand("/search on")
 	if !strings.Contains(got, "智能搜索已开启") || !strings.Contains(got, "保存配置失败") {
 		t.Fatalf("reply = %q, want switched state plus save warning", got)
 	}

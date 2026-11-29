@@ -632,7 +632,8 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		if findQuoteItem(msg) != nil {
 			text = "请看看我引用的这条消息。"
 		} else {
-			log.Printf("[handler] received non-text message from %s, skipping", msg.FromUserID)
+			log.Printf("[handler] received non-text message from %s, replying with hint", msg.FromUserID)
+			h.sendBridgeText(ctx, client, msg, "我这边只收到一条非文字消息（表情/位置之类），发文字或图片给我吧。", NewClientID())
 			return
 		}
 	}
@@ -682,7 +683,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.vibe.HandleCommand(ctx, client, msg, trimmed, clientID, h.AccountID(), h.getDefaultAgent()) {
 		return
 	}
-	if h.handleArtifactSendRequest(ctx, client, msg, clientID) {
+	if h.handleArtifactSendRequest(ctx, client, msg, clientID, text) {
 		return
 	}
 
@@ -735,6 +736,15 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.handleReminderRequest(ctx, client, msg, trimmed, clientID) {
 		return
 	}
+	// Engine subcommands must run before plain search detection: "/search list"
+	// and "/search source 2" are configuration, not queries.
+	if _, ok := parseSearchEngineArgs(trimmed); ok {
+		reply := h.handleSearchEngineCommand(trimmed)
+		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
+			log.Printf("[handler] failed to send /search reply: %v", err)
+		}
+		return
+	}
 	if query, ok := detectSearchRequest(trimmed); ok {
 		h.handleSearchRequest(ctx, client, msg, query, clientID)
 		return
@@ -752,21 +762,14 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.handleVoiceCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
-	if _, ok := parseSearchEngineArgs(trimmed); ok {
-		reply := h.handleSearchEngineCommand(trimmed)
-		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
-			log.Printf("[handler] failed to send /se reply: %v", err)
-		}
-		return
-	}
-	if trimmed == "/mod" || strings.HasPrefix(trimmed, "/mod ") || strings.HasPrefix(trimmed, "/mod-") {
+	if trimmed == "/model" || strings.HasPrefix(trimmed, "/model ") {
 		reply := h.handleModCommand(ctx, trimmed)
 		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
-			log.Printf("[handler] failed to send /mod reply: %v", err)
+			log.Printf("[handler] failed to send /model reply: %v", err)
 		}
 		return
 	}
-	if strings.HasPrefix(trimmed, "/cwd") {
+	if strings.HasPrefix(trimmed, "/cd") {
 		reply := h.handleCwd(ctx, userID, trimmed)
 		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
@@ -1023,12 +1026,13 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 				log.Printf("[handler] merged turn canceled for %s", anchor.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("出错了：%v", err)
+			reply = friendlyAgentError(err)
 		}
 	} else if len(attachments) > 0 {
-		reply = fmt.Sprintf("图片已保存：%s", attachments[0].Path)
+		reply = "图片收到了，但我这会儿还没完全启动好，等我缓过来你再发一次？"
 	} else {
-		reply = "[echo] " + mergedText
+		log.Printf("[handler] agent not ready for merged batch from %s", anchor.FromUserID)
+		reply = "我这会儿还没完全启动好，稍等一下再发一次？"
 	}
 
 	h.deliverChatTaskResult(ctx, client, anchor, defaultName, reply, clientID, taskID)
@@ -1057,11 +1061,11 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 				log.Printf("[handler] turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("出错了：%v", err)
+			reply = friendlyAgentError(err)
 		}
 	} else {
-		log.Printf("[handler] agent not ready, using echo mode for %s", msg.FromUserID)
-		reply = "[echo] " + text
+		log.Printf("[handler] agent not ready for %s", msg.FromUserID)
+		reply = "我这会儿还没完全启动好，稍等一下再发一次？"
 	}
 
 	h.deliverChatTaskResult(ctx, client, msg, defaultName, reply, clientID, taskID)
@@ -1083,7 +1087,7 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 			log.Printf("[handler] turn canceled for %s (agent %s)", msg.FromUserID, name)
 			return
 		}
-		reply = fmt.Sprintf("出错了：%v", err)
+		reply = friendlyAgentError(err)
 	}
 	h.deliverChatTaskResult(ctx, client, msg, name, reply, clientID, taskID)
 }
@@ -1104,7 +1108,7 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		go func(n string) {
 			ag, err := h.getAgent(ctx, n)
 			if err != nil {
-				ch <- result{name: n, reply: fmt.Sprintf("出错了：%v", err)}
+				ch <- result{name: n, reply: friendlyAgentError(err)}
 				return
 			}
 			reply, err, taskID := h.chatWithAgent(ctx, ag, client, msg, message)
@@ -1113,7 +1117,7 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 					ch <- result{name: n, canceled: true}
 					return
 				}
-				ch <- result{name: n, reply: fmt.Sprintf("出错了：%v", err)}
+				ch <- result{name: n, reply: friendlyAgentError(err)}
 				return
 			}
 			ch <- result{name: n, reply: reply, taskID: taskID}
@@ -1136,6 +1140,9 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) error {
 	imageURLs := ExtractImageURLs(reply)
 	attachmentPaths := extractLocalAttachmentPaths(reply)
+	if strings.TrimSpace(reply) == "" && len(imageURLs) == 0 && len(attachmentPaths) == 0 {
+		reply = h.emptyReplyFallback(ctx)
+	}
 	allowedRoots := h.allowedAttachmentRoots(agentName, h.dataUser(msg.FromUserID))
 	var sendErr error
 
@@ -1520,7 +1527,7 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 
 // handleCwd handles the /cwd command. It updates the working directory for all running agents.
 func (h *Handler) handleCwd(ctx context.Context, userID string, trimmed string) string {
-	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd"))
+	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cd"))
 	if arg == "" {
 		// No path provided — show current cwd of default agent
 		ag := h.getDefaultAgent()
@@ -2008,10 +2015,10 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 				log.Printf("[handler] media turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("出错了：%v", err)
+			reply = friendlyAgentError(err)
 		}
 	} else {
-		reply = fmt.Sprintf("图片已保存：%s", attachments[0].Path)
+		reply = "图片收到了，但我这会儿还没完全启动好，等我缓过来你再发一次？"
 	}
 
 	h.deliverChatTaskResult(ctx, client, msg, defaultName, reply, clientID, taskID)
@@ -2159,7 +2166,7 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 					if canceledReply(err) {
 						return
 					}
-					reply = fmt.Sprintf("出错了：%v", err)
+					reply = friendlyAgentError(err)
 				}
 			} else {
 				reply = analysis
@@ -2195,10 +2202,10 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 				log.Printf("[handler] media turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("出错了：%v", err)
+			reply = friendlyAgentError(err)
 		}
 	} else {
-		reply = fmt.Sprintf("视频已保存：%s", filePath)
+		reply = "视频收到了，但我这会儿还没完全启动好，等我缓过来你再发一次？"
 	}
 
 	h.deliverChatTaskResult(ctx, client, msg, defaultName, reply, clientID, taskID)

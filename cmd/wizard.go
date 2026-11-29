@@ -158,10 +158,10 @@ func runKeyWizard(reader *bufio.Reader, cfg *config.Config) error {
 	path, _ := config.ConfigPath()
 	fmt.Printf("\n已写入 %s\n", path)
 	if geminiKey != "" {
-		fmt.Println("  gemini：已保存（/gm 切换）")
+		fmt.Println("  gemini：已保存（/agent gemini 切换）")
 	}
 	if zhipuKey != "" {
-		fmt.Println("  glm：已保存（/glm 切换，生图生视频同用这把 Key）")
+		fmt.Println("  glm：已保存（/agent glm 切换，生图生视频同用这把 Key）")
 	}
 	fmt.Println()
 	return nil

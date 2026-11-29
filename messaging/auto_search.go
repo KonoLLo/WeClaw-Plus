@@ -31,6 +31,10 @@ func (h *Handler) autoSearchPrompt(ctx context.Context, userID, text string, ag 
 	if !h.autoSearchEnabled() || h.webSearch == nil {
 		return ""
 	}
+	if isLocalOpsQuery(text) {
+		log.Printf("[search] skip auto search for local ops question")
+		return ""
+	}
 	cc, ok := ag.(agent.CleanChatter)
 	if !ok {
 		return ""

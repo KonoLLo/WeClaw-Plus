@@ -9,7 +9,7 @@ import (
 	"github.com/fastclaw-ai/weclaw/agent"
 )
 
-// searchEngineSwitcher is the capability /se needs. SearchPool implements it;
+// searchEngineSwitcher is the capability /search source needs. SearchPool implements it;
 // a bare Searcher (tests, single-provider builds) does not.
 type searchEngineSwitcher interface {
 	SearchEngines() []agent.SearchEngineInfo
@@ -18,26 +18,33 @@ type searchEngineSwitcher interface {
 }
 
 // searchTimeRanger is optional: only SearXNG narrows results by publish date,
-// so /se time answers "不支持" for the other backends.
+// so /search time answers "不支持" for the other backends.
 type searchTimeRanger interface {
 	SetTimeRange(string) error
 	TimeRange() string
 }
 
-var searchEngineCommands = []string{"/se", "/sengine", "/搜源"}
-
-// parseSearchEngineArgs splits "/se", "/se 2", "/se tavily".
+// parseSearchEngineArgs splits the explicit engine subcommands:
+// "/search list", "/search source <n|name>", "/search on|off", "/search time ...".
+// A plain "/search <query>" is a web search, not engine configuration.
 func parseSearchEngineArgs(text string) (arg string, ok bool) {
 	t := strings.TrimSpace(text)
-	low := strings.ToLower(t)
-	for _, c := range searchEngineCommands {
-		lc := strings.ToLower(c)
-		if low == lc {
-			return "", true
-		}
-		if strings.HasPrefix(low, lc+" ") {
-			return strings.TrimSpace(t[len(lc):]), true
-		}
+	fields := strings.Fields(t)
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "/search") {
+		return "", false
+	}
+	sub := strings.ToLower(fields[1])
+	tail := strings.TrimSpace(strings.TrimPrefix(t, fields[0]))
+	tail = strings.TrimSpace(strings.TrimPrefix(tail, fields[1]))
+	switch sub {
+	case "list", "列表":
+		return "", true
+	case "source", "源":
+		return tail, true
+	case "on", "off", "开", "关", "开启", "关闭":
+		return sub, true
+	case "time", "tr", "时间", "时间范围":
+		return "time " + tail, true
 	}
 	return "", false
 }
@@ -48,7 +55,7 @@ func (h *Handler) handleSearchEngineCommand(text string) string {
 	}
 	arg, ok := parseSearchEngineArgs(text)
 	if !ok {
-		return "用法：/se 查看，/se <编号> 切换，/se on|off 开关智能搜索，/se time 限制时间范围"
+		return "用法：/search list 查看，/search source <编号> 切换，/search on|off 开关智能搜索，/search time 限制时间范围"
 	}
 	switch strings.ToLower(arg) {
 	case "on", "开", "开启":
@@ -82,10 +89,10 @@ func (h *Handler) handleSearchEngineCommand(text string) string {
 			}
 			lines = append(lines, line)
 		}
-		lines = append(lines, "用 /se <编号> 或 /se <名称> 切换")
-		lines = append(lines, "智能搜索（回复前自动联网）："+h.autoSearchLabel()+"，用 /se on 或 /se off 切换")
+		lines = append(lines, "用 /search source <编号> 或 /search source <名称> 切换")
+		lines = append(lines, "智能搜索（回复前自动联网）："+h.autoSearchLabel()+"，用 /search on 或 /search off 切换")
 		if tr, ok := h.webSearch.(searchTimeRanger); ok {
-			lines = append(lines, "搜索结果时间："+searchTimeRangeLabel(tr.TimeRange())+"，用 /se time day|week|month|year|off 切换（仅 SearXNG）")
+			lines = append(lines, "搜索结果时间："+searchTimeRangeLabel(tr.TimeRange())+"，用 /search time day|week|month|year|off 切换（仅 SearXNG）")
 		}
 		return modJoin(lines)
 	}
@@ -122,7 +129,7 @@ func (h *Handler) autoSearchLabel() string {
 	return "已关闭"
 }
 
-// splitTimeRangeArg matches "/se time week" and "/se 时间 off".
+// splitTimeRangeArg matches "/search time week" and "/search 时间 off".
 func splitTimeRangeArg(arg string) (string, bool) {
 	fields := strings.Fields(arg)
 	if len(fields) == 0 {
@@ -144,7 +151,7 @@ func (h *Handler) switchSearchTimeRange(v string) string {
 		return "当前搜索源不支持时间范围（只有 SearXNG 支持）"
 	}
 	if strings.TrimSpace(v) == "" {
-		return "当前时间范围：" + searchTimeRangeLabel(tr.TimeRange()) + "\n用 /se time day|week|month|year|off 切换"
+		return "当前时间范围：" + searchTimeRangeLabel(tr.TimeRange()) + "\n用 /search time day|week|month|year|off 切换"
 	}
 	if err := tr.SetTimeRange(v); err != nil {
 		return "设置失败：" + err.Error()

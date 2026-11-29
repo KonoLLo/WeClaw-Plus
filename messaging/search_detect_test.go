@@ -5,7 +5,7 @@ import "testing"
 func TestDetectSearchTable(t *testing.T) {
 	for _, s := range []string{
 		"搜一下 今天的天气",
-		"/s 上海到北京的机票",
+		"/search 上海到北京的机票",
 		"/搜 茅台股价",
 		"帮我查一下明天会不会下雨",
 		"搜索 最新的显卡价格",

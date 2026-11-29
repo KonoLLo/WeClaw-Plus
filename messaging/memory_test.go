@@ -130,7 +130,7 @@ func TestParseMemoryCommand(t *testing.T) {
 		{"帮我记住 我住在杭州", memoryCmdRemember, "我住在杭州", true},
 		{"/记忆", memoryCmdList, "", true},
 		{"/记忆 2", memoryCmdList, "2", true},
-		{"/memory 3", memoryCmdList, "3", true},
+		{"/memory 3", 0, "", false},
 		{"/mem", memoryCmdList, "", true},
 		{"/忘记 2", memoryCmdForget, "2", true},
 		{"/忘记 咖啡", memoryCmdForget, "咖啡", true},

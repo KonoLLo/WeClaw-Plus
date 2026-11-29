@@ -131,6 +131,25 @@ func TestParseCommand_Alias(t *testing.T) {
 	}
 }
 
+func TestParseCommand_BuiltinProviderAliases(t *testing.T) {
+	h := newTestHandler()
+	cases := map[string]string{
+		"/gm 你好":  "gemini",
+		"/glm 你好": "glm",
+		"@gm 你好":  "gemini",
+		"@cc 你好":  "claude",
+	}
+	for input, want := range cases {
+		names, msg := h.parseCommand(input)
+		if len(names) != 1 || names[0] != want || msg != "你好" {
+			t.Errorf("parseCommand(%q) = (%v,%q), want ([%s],你好)", input, names, msg, want)
+		}
+	}
+	if names, msg := h.parseCommand("/gm"); len(names) != 1 || names[0] != "gemini" || msg != "" {
+		t.Errorf("/gm should switch to gemini, got (%v,%q)", names, msg)
+	}
+}
+
 func TestParseCommand_CustomAlias(t *testing.T) {
 	h := newTestHandler()
 	h.customAliases = map[string]string{"ai": "claude", "c": "claude"}
@@ -283,7 +302,7 @@ func TestHandleCwdResetsRunningAgentSession(t *testing.T) {
 	ag := &fakeAgent{}
 	h.agents["copilot"] = ag
 
-	reply := h.handleCwd(context.Background(), "wechat-user", "/cwd "+tempDir)
+	reply := h.handleCwd(context.Background(), "wechat-user", "/cd "+tempDir)
 
 	if reply != "工作目录已切换到："+tempDir {
 		t.Fatalf("handleCwd() reply = %q, want %q", reply, "工作目录已切换到："+tempDir)

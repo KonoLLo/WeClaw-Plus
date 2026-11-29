@@ -31,12 +31,6 @@ const (
 func parseExportCommand(trimmed string) (exportKind, string, bool) {
 	text := strings.TrimSpace(trimmed)
 	lower := strings.ToLower(text)
-	if rest, ok := cutCommand(text, lower, "/word"); ok {
-		return exportWord, rest, true
-	}
-	if rest, ok := cutCommand(text, lower, "/excel"); ok {
-		return exportExcel, rest, true
-	}
 	if rest, ok := cutCommand(text, lower, "/导出"); ok {
 		fields := strings.Fields(rest)
 		if len(fields) == 0 {

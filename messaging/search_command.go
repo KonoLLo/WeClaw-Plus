@@ -14,7 +14,7 @@ import (
 
 const searchDeadline = 90 * time.Second
 
-var searchCmdPrefixes = []string{"/s", "/搜", "/search"}
+var searchCmdPrefixes = []string{"/搜", "/search"}
 
 // 只用明确的"要联网查"措辞；"查查这个方案"这类闲聊不在此列。
 var searchTriggers = []string{
@@ -30,6 +30,11 @@ func detectSearchRequest(text string) (string, bool) {
 		return "", false
 	}
 	low := strings.ToLower(t)
+	// Questions about this host's runtime state belong to the model, which can
+	// run server_shell; a web search would answer a different question.
+	if !strings.HasPrefix(low, "/search") && !strings.HasPrefix(low, "/搜") && isLocalOpsQuery(t) {
+		return "", false
+	}
 	for _, p := range searchCmdPrefixes {
 		lp := strings.ToLower(p)
 		if low == lp {
@@ -132,7 +137,7 @@ func (h *Handler) handleSearchRequest(ctx context.Context, client *ilink.Client,
 	}
 	if query == "" {
 		SendTextReply(ctx, client, msg.FromUserID,
-			"搜什么？直接说 搜一下 今天的天气，或者 /s 关键词", msg.ContextToken, clientID)
+			"搜什么？直接说 搜一下 今天的天气，或者 /search 关键词", msg.ContextToken, clientID)
 		return
 	}
 	_ = SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken)
@@ -142,7 +147,7 @@ func (h *Handler) handleSearchRequest(ctx context.Context, client *ilink.Client,
 	bundle, err := agent.DeepSearch(sctx, h.webSearch, []string{query}, 4)
 	if err != nil {
 		log.Printf("[search] failed: %v", err)
-		SendTextReply(ctx, client, msg.FromUserID, "这次没搜成："+err.Error(), msg.ContextToken, clientID)
+		SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "这次搜索没成功，换个说法或者稍后再试？"), msg.ContextToken, clientID)
 		return
 	}
 	log.Printf("[search] /s %q via %s: results=%d pages=%d", query, h.webSearch.Name(), len(bundle.Results), len(bundle.Pages))
@@ -153,7 +158,7 @@ func (h *Handler) handleSearchRequest(ctx context.Context, client *ilink.Client,
 		answer = fallbackSearchAnswer(bundle.Results)
 	}
 	SendTextReply(ctx, client, msg.FromUserID,
-		buildSearchReply(query, answer, bundle.Results, h.webSearch.Name(), time.Since(start)), msg.ContextToken, clientID)
+		h.personaWrap(ctx, buildSearchReply(query, answer, bundle.Results, h.webSearch.Name(), time.Since(start))), msg.ContextToken, clientID)
 }
 
 // fallbackSearchAnswer keeps /s useful when the summary model times out:

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
@@ -16,7 +17,7 @@ func TestIsArtifactSendRequest(t *testing.T) {
 			t.Fatalf("send intent not recognized: %q", text)
 		}
 	}
-	for _, text := range []string{"怎么发给我？", "如何发送文件", "为什么发给我？", "写一份文档"} {
+	for _, text := range []string{"怎么发给我？", "如何发送文件", "为什么发给我？", "写一份文档", "/mod", "/model", "/status", "/help"} {
 		if isArtifactSendRequest(text) {
 			t.Fatalf("non-command text recognized as send intent: %q", text)
 		}
@@ -25,9 +26,30 @@ func TestIsArtifactSendRequest(t *testing.T) {
 
 func TestHandleArtifactSendRequestWithoutArtifacts(t *testing.T) {
 	h := NewHandler(nil, nil)
-	if h.handleArtifactSendRequest(context.Background(), nil, ilink.WeixinMessage{FromUserID: "no-artifacts"}, "client") {
+	if h.handleArtifactSendRequest(context.Background(), nil, ilink.WeixinMessage{FromUserID: "no-artifacts"}, "client", "发给我") {
 		t.Fatal("request without artifacts should fall through to the model")
 	}
+}
+
+func TestArtifactSendRequiresExplicitIntent(t *testing.T) {
+	h := NewHandler(nil, nil)
+	msg := ilink.WeixinMessage{FromUserID: "artifact-intent-user"}
+	work := t.TempDir()
+	err := agent.CaptureShellArtifacts("artifact-intent-user", work, func() error {
+		return os.WriteFile(filepath.Join(work, "result.txt"), []byte("hi"), 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if h.handleArtifactSendRequest(context.Background(), nil, msg, "client", "/mod") {
+		t.Fatal("a stray command must not trigger artifact resend")
+	}
+	artifacts := agent.TakeShellArtifacts("artifact-intent-user")
+	if len(artifacts) != 1 {
+		t.Fatalf("registration should stay untouched, got %d", len(artifacts))
+	}
+	agent.TakeShellArtifacts("artifact-intent-user")
 }
 
 func TestUnknownFormatIsSentAsFile(t *testing.T) {

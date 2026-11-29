@@ -43,24 +43,11 @@ var commandAliasRules = []commandAliasRule{
 	{from: "/资料", to: "/kb"},
 	{from: "/产物", to: "/artifacts"},
 
-	{from: "/clear", to: "/new"},
-	{from: "/info", to: "/status"},
-	{from: "/cwd", to: "/cd"},
-	{from: "/mod-t", to: "/model test"},
-	{from: "/modt", to: "/model test"},
-	{from: "/mod", to: "/model"},
-	{from: "/word", to: "/export word"},
-	{from: "/excel", to: "/export excel"},
-	{from: "/img", to: "/image"},
 	{from: "/图", to: "/image"},
 	{from: "/说", to: "/voice"},
 	{from: "/音色", to: "/voice voices"},
-	{from: "/voices", to: "/voice voices"},
-	{from: "/sengine", to: "/se"},
-	{from: "/搜源", to: "/se"},
+	{from: "/搜源", to: "/search source"},
 	{from: "/搜", to: "/search"},
-	{from: "/s", to: "/search"},
-	{from: "/memory", to: "/mem"},
 	{from: "/记住", to: "/mem add"},
 	{from: "/忘记", to: "/mem forget"},
 }
@@ -111,12 +98,12 @@ func normalizeCanonicalCommand(text string) string {
 		}
 	case "/model":
 		if rest == "" || strings.EqualFold(rest, "list") {
-			return "/mod"
+			return "/model"
 		}
 		if strings.EqualFold(rest, "test") || strings.EqualFold(rest, "-t") || strings.EqualFold(rest, "t") {
-			return "/mod-t"
+			return "/model test"
 		}
-		return "/mod " + rest
+		return "/model " + rest
 	case "/mem":
 		fields := strings.Fields(rest)
 		if len(fields) == 0 || strings.EqualFold(fields[0], "list") {
@@ -149,9 +136,9 @@ func normalizeCanonicalCommand(text string) string {
 		return "/语音 " + rest
 	case "/cd":
 		if rest == "" {
-			return "/cwd"
+			return "/cd"
 		}
-		return "/cwd " + rest
+		return "/cd " + rest
 	case "/search":
 		return normalizeSearchCommand(rest)
 	default:
@@ -162,19 +149,20 @@ func normalizeCanonicalCommand(text string) string {
 func normalizeSearchCommand(rest string) string {
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
-		return "/s"
+		return "/search"
 	}
 	fields := strings.Fields(rest)
+	tail := strings.TrimSpace(strings.TrimPrefix(rest, fields[0]))
 	switch strings.ToLower(fields[0]) {
 	case "on", "off", "开", "关", "开启", "关闭":
-		return "/se " + rest
-	case "time":
-		return "/se " + rest
+		return "/search " + rest
+	case "time", "tr", "时间", "时间范围":
+		return "/search time " + tail
 	case "list", "列表":
-		return "/se"
+		return "/search list"
 	case "source", "源":
-		return "/se " + strings.TrimSpace(rest[len(fields[0]):])
+		return "/search source " + tail
 	default:
-		return "/s " + rest
+		return "/search " + rest
 	}
 }

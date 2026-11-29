@@ -121,7 +121,7 @@ func parseReminderRequestAt(text string, now time.Time) (reminderRequest, bool) 
 		}
 	}
 	if repeatKind == "" && reminderUnsupportedDateRe.MatchString(stripped) {
-		return reminderRequest{Err: "这个日期说法本鱼还没支持。换成“明天早上 9 点”“3 天后”“每天下午 5 点”这种说法试试。"}, true
+		return reminderRequest{Err: "这个日期说法我还没支持。换成“明天早上 9 点”“3 天后”“每天下午 5 点”这种说法试试。"}, true
 	}
 
 	relative := reminderRelativeHalfRe.FindStringSubmatchIndex(stripped)
@@ -372,7 +372,7 @@ func reminderRelativeTime(text string, m []int, half bool, now time.Time) (time.
 		d += unitDuration / 2
 	}
 	if d <= 0 || d > reminderMaxDuration {
-		return time.Time{}, fmt.Errorf("提醒时间太远了，本鱼最多支持十年内。")
+		return time.Time{}, fmt.Errorf("提醒时间太远了，我最多支持十年内。")
 	}
 	at := now.Add(d).Truncate(time.Second)
 	if !at.After(now) {
@@ -583,11 +583,11 @@ func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Clien
 		return false
 	}
 	if h.cronStore == nil {
-		_ = SendTextReply(ctx, client, msg.FromUserID, "定时提醒没启用（cron 存储没加载）。", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "定时提醒没启用（cron 存储没加载）。"), msg.ContextToken, clientID)
 		return true
 	}
 	if req.Err != "" {
-		_ = SendTextReply(ctx, client, msg.FromUserID, req.Err, msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, req.Err), msg.ContextToken, clientID)
 		return true
 	}
 
@@ -607,7 +607,7 @@ func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Clien
 	}
 	if err := h.cronStore.Add(job); err != nil {
 		log.Printf("[reminder] failed to add job for %s: %v", msg.FromUserID, err)
-		_ = SendTextReply(ctx, client, msg.FromUserID, "提醒没存下来，稍后再试。", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "提醒没存下来，稍后再试。"), msg.ContextToken, clientID)
 		return true
 	}
 	log.Printf("[reminder] added job %s for %s (%s)", job.ID, msg.FromUserID, req.Schedule)
@@ -618,7 +618,7 @@ func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Clien
 	}
 	reply := fmt.Sprintf("好，定好了。\n\n时间：%s\n\n内容：%s\n\n任务号：%s\n\n取消：/cron delete %s\n\n到点我会像聊天一样发给你，你可以直接接着回；没收到就随便发句话，我给你补上。",
 		when, req.Content, job.ID, job.ID)
-	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+	if err := SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, reply), msg.ContextToken, clientID); err != nil {
 		log.Printf("[reminder] failed to send confirmation to %s: %v", msg.FromUserID, err)
 	}
 	return true
