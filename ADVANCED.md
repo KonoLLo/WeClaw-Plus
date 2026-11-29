@@ -680,6 +680,7 @@ weclaw upgrade
 ```
 
 - 升级前确认当前启动环境仍注入 `WECLAW_API_TOKEN`；新版缺少 Token 会拒绝启动，systemd 可能反复重启。
+- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.4.2 或更新版本，之后内置升级器恢复正常。
 - 从本仓库最新 Release（<https://github.com/KonoLLo/WeClaw-Plus/releases/latest>）下载对应平台的二进制并原地替换；会先比较版本号，本地比 Release 新时不动。
 - Linux + systemd：检测到 `weclaw` 服务在跑会自动 `systemctl restart weclaw`；前台或其他方式启动的，升级后自己重启。
 - Windows：在解压目录运行 `WeClaw-Plus_windows_amd64.exe upgrade`，完成后关闭机器人窗口、重新双击即可。
