@@ -68,8 +68,10 @@ func (g *ImageGen) GenerateImage(ctx context.Context, prompt, size string) (stri
 	}
 	if size == "" {
 		size = g.size
+	} else if normalized := NormalizeImageSize(size); normalized != "" {
+		size = normalized
 	} else {
-		size = NormalizeImageSize(size)
+		size = g.size
 	}
 	body, _ := json.Marshal(map[string]string{"model": g.model, "prompt": prompt, "size": size})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint, bytes.NewReader(body))

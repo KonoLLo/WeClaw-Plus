@@ -13,15 +13,17 @@ import (
 	"unicode/utf8"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/store"
 	"github.com/google/uuid"
 )
 
 const (
-	incomingTextMaxBytes  = 256 << 10 // read at most 256 KiB of a text file
-	incomingTextMaxChars  = 60000     // and at most 60k characters
-	pendingIncomingTTL    = 30 * time.Minute
-	pendingIncomingWait   = 2 * time.Second
-	recentFileFallbackAge = 30 * time.Minute
+	incomingTextMaxBytes    = 256 << 10 // read at most 256 KiB of a text file
+	incomingTextMaxChars    = 60000     // and at most 60k characters
+	pendingIncomingTTL      = 30 * time.Minute
+	pendingIncomingWait     = 2 * time.Second
+	recentFileFallbackAge   = 30 * time.Minute
+	legacyIncomingAccountID = 1
 )
 
 type pendingIncomingFile struct {
@@ -115,7 +117,7 @@ func decodeIncomingText(data []byte) (string, bool) {
 // access of its own.
 func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, fileItem *ilink.FileItem, ack bool) {
 	clientID := NewClientID()
-	saveDir := h.mediaSaveDir()
+	saveDir := h.mediaSaveDirForUser(h.dataUser(msg.FromUserID))
 	log.Printf("[handler] received file %q from %s, saving to %s", fileItem.FileName, msg.FromUserID, saveDir)
 
 	if fileItem.Media == nil || (fileItem.Media.EncryptQueryParam == "" && fileItem.Media.FullURL == "") {
@@ -143,25 +145,52 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	if fileName == "" {
 		fileName = fmt.Sprintf("file_%s", time.Now().Format("20060102-150405"))
 	}
-	fileName = fmt.Sprintf("%s_%s", time.Now().Format("150405"), fileName)
+	fileName = fmt.Sprintf("%s_%s_%s", time.Now().Format("150405"), uuid.New().String()[:8], fileName)
 	filePath := filepath.Join(saveDir, fileName)
 
-	if err := os.MkdirAll(saveDir, 0o755); err != nil {
-		log.Printf("[handler] failed to create save dir: %v", err)
-		return
+	writeFile := func() error {
+		if err := os.MkdirAll(saveDir, 0o755); err != nil {
+			return err
+		}
+		file, err := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := file.Write(data); err != nil {
+			file.Close()
+			_ = os.Remove(filePath)
+			return err
+		}
+		if err := file.Close(); err != nil {
+			_ = os.Remove(filePath)
+			return err
+		}
+		return nil
 	}
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
-		log.Printf("[handler] failed to write file: %v", err)
+	if manager := h.StorageManager(); manager != nil {
+		err = manager.WriteWithQuota(h.AccountID(), int64(len(data))+8192, writeFile)
+	} else {
+		err = writeFile()
+	}
+	if err != nil {
+		log.Printf("[handler] failed to save incoming file: %v", err)
 		if ack {
 			_ = SendTextReply(ctx, client, msg.FromUserID, "文件存不下来："+err.Error(), msg.ContextToken, clientID)
 		}
 		return
 	}
 
+	if err := chownGeneratedAccountFile(h.AccountID(), filePath); err != nil {
+		log.Printf("[handler] failed to assign incoming file owner: %v", err)
+		return
+	}
+
 	sidecarPath := filePath + ".sidecar.md"
-	sidecarContent := fmt.Sprintf("---\nid: %s\nfrom_user_id: %s\nmessage_id: %d\n---\n", uuid.New().String(), msg.FromUserID, msg.MessageID)
+	sidecarContent := fmt.Sprintf("---\nid: %s\nfrom_user_id: %s\nmessage_id: %d\n---\n", uuid.New().String(), h.dataUser(msg.FromUserID), msg.MessageID)
 	if err := os.WriteFile(sidecarPath, []byte(sidecarContent), 0o644); err != nil {
 		log.Printf("[handler] failed to write sidecar: %v", err)
+	} else if err := chownGeneratedAccountFile(h.AccountID(), sidecarPath); err != nil {
+		log.Printf("[handler] failed to assign sidecar owner: %v", err)
 	}
 
 	textFile := isTextFile(displayName, data)
@@ -180,7 +209,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	log.Printf("[handler] saved incoming file to %s (%d bytes, text=%t, kind=%q, encoding_error=%t, read_error=%t, chars=%d, truncated=%t)", filePath, len(data), textFile, kind, encodingProblem, readErr != "", utf8.RuneCountInString(content), truncated)
 	rememberInboundMedia(client.BotID(), msg, filePath, mime.TypeByExtension(filepath.Ext(displayName)), displayName)
 
-	h.pendingFiles.Store(msg.FromUserID, pendingIncomingFile{
+	h.pendingFiles.Store(h.dataUser(msg.FromUserID), pendingIncomingFile{
 		Name:      displayName,
 		Path:      filePath,
 		Content:   content,
@@ -214,7 +243,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	case encodingProblem:
 		reply = fmt.Sprintf("收到《%s》（%s），但这不是 UTF-8 编码，本鱼读出来是乱码。用记事本另存为 UTF-8 再发一次吧。", displayName, formatIncomingSize(len(data)))
 	case ext == ".zip":
-		reply = fmt.Sprintf("收到《%s》（%s）。回复 /ws import 可以直接把它导入代码工作区。", displayName, formatIncomingSize(len(data)))
+		reply = fmt.Sprintf("收到《%s》（%s）。回复 /vibe <需求> 可以把它导入 Vibe 项目目录。", displayName, formatIncomingSize(len(data)))
 	case ext == ".doc":
 		reply = fmt.Sprintf("收到《%s》（%s），这是旧版 Word（.doc）格式，本鱼读不了。用 Office/WPS 另存为 .docx 再发一次。", displayName, formatIncomingSize(len(data)))
 	case ext == ".xls":
@@ -286,63 +315,86 @@ func (h *Handler) findRecentIncomingFile(userID string) (pendingIncomingFile, bo
 }
 
 func (h *Handler) findRecentIncomingFileWithExt(userID, ext string) (pendingIncomingFile, bool) {
-	dir := h.mediaSaveDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return pendingIncomingFile{}, false
+	baseDir := h.mediaSaveDir()
+	dirs := []string{h.mediaSaveDirForUser(userID)}
+	accountID, rawUserID, parseErr := store.ParseScopedUserID(userID)
+	if parseErr != nil {
+		accountID = legacyIncomingAccountID
+		rawUserID = userID
+	}
+	if accountID == legacyIncomingAccountID && dirs[0] != baseDir {
+		dirs = append(dirs, baseDir)
 	}
 	var best pendingIncomingFile
 	var bestMod time.Time
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".sidecar.md") {
-			continue
-		}
-		if ext != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSuffix(name, ".sidecar.md")), strings.ToLower(ext)) {
-			continue
-		}
-		sidecarInfo, err := entry.Info()
-		if err != nil || time.Since(sidecarInfo.ModTime()) > recentFileFallbackAge {
-			continue
-		}
-		sidecar, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil || !strings.Contains(string(sidecar), "from_user_id: "+userID+"\n") {
-			continue
-		}
-		path := filepath.Join(dir, strings.TrimSuffix(name, ".sidecar.md"))
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) > recentFileFallbackAge {
-			continue
-		}
-		if !info.ModTime().After(bestMod) {
-			continue
-		}
-		data, err := os.ReadFile(path)
+	var barrier time.Time
+	if value, ok := h.incomingBarrier.Load(userID); ok {
+		barrier = value.(time.Time)
+	}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
-		displayName := displayNameFromStoredFile(name)
-		extraction := extractIncomingContent(displayName, data)
-		// Images and videos also get sidecars for quote recall. They are not
-		// text uploads, so a later "analyze this code" question must not pick
-		// an old screenshot as its attachment.
-		if ext == "" && extraction.Kind == "" && !isTextFile(displayName, data) {
-			continue
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".sidecar.md") {
+				continue
+			}
+			if ext != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSuffix(name, ".sidecar.md")), strings.ToLower(ext)) {
+				continue
+			}
+			sidecarInfo, err := entry.Info()
+			if err != nil || time.Since(sidecarInfo.ModTime()) > recentFileFallbackAge || (!barrier.IsZero() && sidecarInfo.ModTime().Before(barrier)) {
+				continue
+			}
+			sidecar, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			body := string(sidecar)
+			ownerMatch := strings.Contains(body, "from_user_id: "+userID+"\n")
+			if !ownerMatch && accountID == legacyIncomingAccountID && dir == baseDir {
+				ownerMatch = strings.Contains(body, "from_user_id: "+rawUserID+"\n")
+			}
+			if !ownerMatch {
+				continue
+			}
+			path := filepath.Join(dir, strings.TrimSuffix(name, ".sidecar.md"))
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) > recentFileFallbackAge || (!barrier.IsZero() && info.ModTime().Before(barrier)) {
+				continue
+			}
+			if !info.ModTime().After(bestMod) {
+				continue
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			displayName := displayNameFromStoredFile(name)
+			extraction := extractIncomingContent(displayName, data)
+			// Images and videos also get sidecars for quote recall. They are not
+			// text uploads, so a later "analyze this code" question must not pick
+			// an old screenshot as its attachment.
+			if ext == "" && extraction.Kind == "" && !isTextFile(displayName, data) {
+				continue
+			}
+			readErr := ""
+			if extraction.Err != nil {
+				readErr = officeReadError(extraction.Kind)
+			}
+			best = pendingIncomingFile{
+				Name:      displayName,
+				Path:      path,
+				Content:   extraction.Content,
+				Kind:      extraction.Kind,
+				ReadErr:   readErr,
+				Truncated: extraction.Truncated,
+				Received:  info.ModTime(),
+			}
+			bestMod = info.ModTime()
 		}
-		readErr := ""
-		if extraction.Err != nil {
-			readErr = officeReadError(extraction.Kind)
-		}
-		best = pendingIncomingFile{
-			Name:      displayName,
-			Path:      path,
-			Content:   extraction.Content,
-			Kind:      extraction.Kind,
-			ReadErr:   readErr,
-			Truncated: extraction.Truncated,
-			Received:  info.ModTime(),
-		}
-		bestMod = info.ModTime()
 	}
 	return best, best.Path != ""
 }
@@ -373,6 +425,9 @@ func formatIncomingFilePrompt(p pendingIncomingFile, agentType, message string) 
 		fmt.Fprintf(&b, "（%s）", name)
 	}
 	b.WriteString("]\n")
+	if p.Kind == "word" || p.Kind == "excel" {
+		fmt.Fprintf(&b, "原文件路径：%s\n需要修改原文件时，先调用 office_inspect，再用 office_apply_edits 另存副本；不要只根据正文摘要猜测格式。\n", p.Path)
+	}
 	if embed {
 		if p.Truncated {
 			b.WriteString("【文件较长，只读入了前面一部分】\n")

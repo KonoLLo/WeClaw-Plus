@@ -7,6 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -30,6 +33,29 @@ func signalTerminate(p *os.Process) error {
 	return p.Signal(syscall.SIGTERM)
 }
 
+func processMatchesExecutable(pid int, exePath string) bool {
+	if pid <= 0 {
+		return false
+	}
+	actual, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return false
+	}
+	return sameExecutablePath(strings.TrimSuffix(actual, " (deleted)"), exePath)
+}
+
 func killByName(exePath string) {
-	_ = exec.Command("pkill", "-f", exePath+" start").Run()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == os.Getpid() || !processMatchesExecutable(pid, exePath) {
+			continue
+		}
+		if process, err := os.FindProcess(pid); err == nil {
+			_ = signalTerminate(process)
+		}
+	}
 }

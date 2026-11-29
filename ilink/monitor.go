@@ -28,24 +28,35 @@ const (
 	inboundPendingLimit = 1_000
 )
 
+var monitorWorkerIdleTTL = 5 * time.Minute
+
 var (
-	inboundDebounceMS atomic.Int64
-	inboundMaxBatch   atomic.Int64
+	inboundDebounceMS         atomic.Int64
+	inboundAttachmentDebounce atomic.Int64
+	inboundMaxBatch           atomic.Int64
 )
 
 func init() {
 	inboundDebounceMS.Store(800)
+	inboundAttachmentDebounce.Store(5000)
 	inboundMaxBatch.Store(8)
 }
 
 // ConfigureInbound sets the per-sender merge window and maximum batch size.
 // Non-positive values keep the defaults (800ms, 8 messages).
-func ConfigureInbound(debounceMS, maxBatch int) {
+func ConfigureInbound(debounceMS, maxBatch int, attachmentDebounceMS ...int) {
 	if debounceMS <= 0 {
 		debounceMS = 800
 	}
 	if debounceMS > 10_000 {
 		debounceMS = 10_000
+	}
+	attachmentMS := 5_000
+	if len(attachmentDebounceMS) > 0 && attachmentDebounceMS[0] > 0 {
+		attachmentMS = attachmentDebounceMS[0]
+	}
+	if attachmentMS > 15_000 {
+		attachmentMS = 15_000
 	}
 	if maxBatch <= 0 {
 		maxBatch = 8
@@ -54,8 +65,9 @@ func ConfigureInbound(debounceMS, maxBatch int) {
 		maxBatch = 50
 	}
 	inboundDebounceMS.Store(int64(debounceMS))
+	inboundAttachmentDebounce.Store(int64(attachmentMS))
 	inboundMaxBatch.Store(int64(maxBatch))
-	log.Printf("[monitor] inbound merge: debounce=%dms max_batch=%d", debounceMS, maxBatch)
+	log.Printf("[monitor] inbound merge: debounce=%dms attachment_debounce=%dms max_batch=%d", debounceMS, attachmentMS, maxBatch)
 }
 
 func currentInboundDebounce() time.Duration {
@@ -227,6 +239,11 @@ func (m *Monitor) Run(ctx context.Context) error {
 		// Other server errors
 		if resp.Ret != 0 && resp.ErrCode != 0 {
 			log.Printf("[monitor] server error: ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
+			select {
+			case <-time.After(initialBackoff):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -430,11 +447,7 @@ const (
 
 func (m *Monitor) worker(ctx context.Context, userID string, wake chan struct{}) {
 	defer m.workerWG.Done()
-	defer func() {
-		m.workerMu.Lock()
-		delete(m.workers, userID)
-		m.workerMu.Unlock()
-	}()
+	defer func() { m.removeWorker(userID, wake) }()
 
 	for {
 		batch, result, wait := m.tryTakeBatch(userID)
@@ -452,13 +465,56 @@ func (m *Monitor) worker(ctx context.Context, userID string, wake chan struct{})
 			case <-timer.C:
 			}
 		default:
+			timer := time.NewTimer(monitorWorkerIdleTTL)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
 			case <-wake:
+				timer.Stop()
+			case <-timer.C:
+				m.removeWorker(userID, wake)
+				return
 			}
 		}
 	}
+}
+
+func (m *Monitor) removeWorker(userID string, wake chan struct{}) {
+	m.workerMu.Lock()
+	defer m.workerMu.Unlock()
+	if m.workers[userID] == wake {
+		delete(m.workers, userID)
+	}
+}
+
+func pendingHasImage(list []pendingMessage) bool {
+	for _, pm := range list {
+		for _, item := range pm.Message.ItemList {
+			if item.Type == ItemTypeImage {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pendingHasText(list []pendingMessage) bool {
+	for _, pm := range list {
+		for _, item := range pm.Message.ItemList {
+			switch item.Type {
+			case ItemTypeText:
+				if item.TextItem != nil && strings.TrimSpace(item.TextItem.Text) != "" {
+					return true
+				}
+			case ItemTypeVoice:
+				if item.VoiceItem != nil && strings.TrimSpace(item.VoiceItem.Text) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (m *Monitor) tryTakeBatch(userID string) (inFlightBatch, batchPollResult, time.Duration) {
@@ -491,7 +547,11 @@ func (m *Monitor) tryTakeBatch(userID string) (inFlightBatch, batchPollResult, t
 	}
 
 	newest := list[len(list)-1].ArrivedAt
-	wait := currentInboundDebounce() - time.Duration(now.UnixMilli()-newest)*time.Millisecond
+	debounce := currentInboundDebounce()
+	if pendingHasImage(list) && !pendingHasText(list) {
+		debounce = time.Duration(inboundAttachmentDebounce.Load()) * time.Millisecond
+	}
+	wait := debounce - time.Duration(now.UnixMilli()-newest)*time.Millisecond
 	if wait > 0 {
 		return inFlightBatch{}, batchWait, wait
 	}

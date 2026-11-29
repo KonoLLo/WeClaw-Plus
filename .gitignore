@@ -1,8 +1,16 @@
 # Binary
 weclaw
+weclaw.exe
+WeClaw-Plus
+WeClaw-Plus.exe
+dist/
 
 # Air hot reload
 tmp/
+
+# Python
+__pycache__/
+*.pyc
 
 # IDE
 .idea/

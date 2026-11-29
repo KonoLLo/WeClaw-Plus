@@ -23,6 +23,25 @@ type runningTask struct {
 // beginTask registers a cancellable turn so /stop can reach it while the
 // sender's normal worker is blocked on this task.
 func (h *Handler) beginTask(ctx context.Context, userID, label string, abort func(context.Context)) (context.Context, func()) {
+	taskCtx, finish, _ := h.beginTaskWithKind(ctx, userID, "generic", label, "", false, abort)
+	return taskCtx, func() { finish() }
+}
+
+func (h *Handler) beginTaskWithKind(ctx context.Context, userID, kind, label, payload string, retryable bool, abort func(context.Context)) (context.Context, func(...any), string) {
+	if h.taskCenter != nil {
+		taskCtx, finish, id := h.taskCenter.Begin(ctx, userID, kind, label, payload, retryable, abort)
+		return taskCtx, func(args ...any) {
+			status := ""
+			var taskErr error
+			if len(args) > 0 {
+				status, _ = args[0].(string)
+			}
+			if len(args) > 1 {
+				taskErr, _ = args[1].(error)
+			}
+			finish(status, taskErr)
+		}, id
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -41,7 +60,7 @@ func (h *Handler) beginTask(ctx context.Context, userID, label string, abort fun
 	h.tasksMu.Unlock()
 
 	var once sync.Once
-	finish := func() {
+	finish := func(args ...any) {
 		once.Do(func() {
 			h.tasksMu.Lock()
 			if tasks := h.tasks[userID]; tasks != nil {
@@ -54,10 +73,13 @@ func (h *Handler) beginTask(ctx context.Context, userID, label string, abort fun
 			cancel()
 		})
 	}
-	return taskCtx, finish
+	return taskCtx, finish, ""
 }
 
 func (h *Handler) stopUserTasks(userID string) []string {
+	if h.taskCenter != nil {
+		return h.taskCenter.StopUser(userID)
+	}
 	h.tasksMu.Lock()
 	tasks := h.tasks[userID]
 	delete(h.tasks, userID)
@@ -97,17 +119,17 @@ func (h *Handler) HandleUrgentMessage(ctx context.Context, client *ilink.Client,
 	if msg.MessageType != ilink.MessageTypeUser || msg.MessageState != ilink.MessageStateFinish {
 		return
 	}
-	if msg.FromUserID == "" || (len(h.allowedUsers) > 0 && !h.isAllowed(msg.FromUserID)) {
+	if msg.FromUserID == "" || !h.isAllowed(msg.FromUserID) {
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(extractText(msg)), "/stop") {
+	if !strings.EqualFold(normalizeBridgeCommand(extractText(msg)), "/stop") {
 		return
 	}
 	h.handleStopCommand(ctx, client, msg, "")
 }
 
 func (h *Handler) handleStopCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID string) {
-	labels := h.stopUserTasks(msg.FromUserID)
+	labels := h.stopUserTasks(h.dataUser(msg.FromUserID))
 	var reply string
 	switch len(labels) {
 	case 0:

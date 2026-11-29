@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/fastclaw-ai/weclaw/internal/atomicfile"
 )
 
 // SearchProvider is one entry in the /se table. A nil Searcher means the
@@ -63,13 +65,12 @@ func loadSearchState(path string) searchState {
 	return st
 }
 
-func saveSearchState(path string, st searchState) {
+func saveSearchState(path string, st searchState) error {
 	b, err := json.MarshalIndent(st, "", " ")
 	if err != nil {
-		return
+		return err
 	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	_ = os.WriteFile(path, b, 0o600)
+	return atomicfile.WriteFile(path, b, 0o600)
 }
 
 // timeRangeProvider is implemented by searchers that can narrow results by
@@ -233,7 +234,9 @@ func (p *SearchPool) SetSearchEngine(name string) error {
 	path := p.statePath
 	p.mu.Unlock()
 	if path != "" {
-		saveSearchState(path, st)
+		if err := saveSearchState(path, st); err != nil {
+			return fmt.Errorf("搜索源已切换，但保存失败：%w", err)
+		}
 	}
 	return nil
 }
@@ -253,7 +256,9 @@ func (p *SearchPool) SetTimeRange(v string) error {
 	path := p.statePath
 	p.mu.Unlock()
 	if path != "" {
-		saveSearchState(path, st)
+		if err := saveSearchState(path, st); err != nil {
+			return fmt.Errorf("搜索源已切换，但保存失败：%w", err)
+		}
 	}
 	return nil
 }

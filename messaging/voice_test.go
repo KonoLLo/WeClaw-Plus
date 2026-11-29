@@ -1,11 +1,36 @@
 package messaging
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 )
+
+func TestLastVoiceIsScopedByAccountUser(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	first, err := SaveLastVoice(scopedU1, []byte("first"), "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := SaveLastVoice("account:2/user:u1", []byte("second"), "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second || filepath.Dir(first) == filepath.Dir(second) {
+		t.Fatalf("voice paths are not isolated: %q %q", first, second)
+	}
+	if data, err := os.ReadFile(LastVoicePath(scopedU1)); err != nil || string(data) != "first" {
+		t.Fatalf("first voice=%q err=%v", data, err)
+	}
+	if data, err := os.ReadFile(LastVoicePath("account:2/user:u1")); err != nil || string(data) != "second" {
+		t.Fatalf("second voice=%q err=%v", data, err)
+	}
+}
 
 func TestSplitVoiceArg(t *testing.T) {
 	h := &Handler{tts: agent.NewTTS("")}

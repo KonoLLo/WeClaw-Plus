@@ -12,8 +12,8 @@ var Version = "dev"
 
 var rootCmd = &cobra.Command{
 	Use:     "weclaw",
-	Short:   "WeClaw · 定制版 — WeChat AI agent bridge",
-	Long:    "WeClaw · 定制版：把微信消息接入 AI Agent 的桥接服务，含命令行控制、智能搜索开关与服务器 Shell 能力。",
+	Short:   "WeClaw·Plus — WeChat AI agent bridge",
+	Long:    "WeClaw·Plus：个人增强版微信 AI Agent 桥接服务，含命令行控制、智能搜索、多账号隔离与服务器 Shell 能力。",
 	Version: Version,
 	RunE:    runStart, // default command is start
 }

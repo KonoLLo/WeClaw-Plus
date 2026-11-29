@@ -15,6 +15,39 @@ func (nopWriteCloser) Close() error {
 	return nil
 }
 
+func TestDispatchToTurnChDropsUnknownThread(t *testing.T) {
+	ag := NewACPAgent(ACPAgentConfig{Command: "/usr/local/bin/codex"})
+	first := make(chan *codexTurnEvent, 1)
+	second := make(chan *codexTurnEvent, 1)
+	ag.turnCh["thread-a"] = first
+	ag.turnCh["thread-b"] = second
+	ag.dispatchToTurnCh("unknown", &codexTurnEvent{Delta: "must not cross talks"})
+	select {
+	case <-first:
+		t.Fatal("unknown thread event reached the first conversation")
+	default:
+	}
+	select {
+	case <-second:
+		t.Fatal("unknown thread event reached the second conversation")
+	default:
+	}
+}
+
+func TestRejectedPermissionOutcome(t *testing.T) {
+	got := rejectedPermissionOutcome([]permissionOption{
+		{OptionID: "allow-once", Kind: "allow"},
+		{OptionID: "reject-once", Kind: "reject_once"},
+	})
+	if got["outcome"] != "selected" || got["optionId"] != "reject-once" {
+		t.Fatalf("permission outcome = %#v, want reject option", got)
+	}
+	got = rejectedPermissionOutcome([]permissionOption{{OptionID: "allow", Kind: "allow"}})
+	if got["outcome"] != "cancelled" {
+		t.Fatalf("permission outcome = %#v, want cancelled", got)
+	}
+}
+
 func TestACPAgentResetSessionFallsBackToCodexThreads(t *testing.T) {
 	ctx := context.Background()
 	ag := NewACPAgent(ACPAgentConfig{
@@ -24,13 +57,15 @@ func TestACPAgentResetSessionFallsBackToCodexThreads(t *testing.T) {
 	ag.stdin = nopWriteCloser{Writer: io.Discard}
 
 	var methods []string
-	ag.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+	var threadParams map[string]interface{}
+	ag.rpcCall = func(_ context.Context, method string, params interface{}) (json.RawMessage, error) {
 		methods = append(methods, method)
 
 		switch method {
 		case "session/new":
 			return nil, assertCodexMethodError("session/new")
 		case "thread/start":
+			threadParams, _ = params.(map[string]interface{})
 			return json.RawMessage(`{"thread":{"id":"thread-123"}}`), nil
 		default:
 			t.Fatalf("unexpected method: %s", method)
@@ -50,6 +85,9 @@ func TestACPAgentResetSessionFallsBackToCodexThreads(t *testing.T) {
 	}
 	if !ag.codexInitialized {
 		t.Fatal("codexInitialized = false, want true")
+	}
+	if threadParams["approvalPolicy"] != "on-request" || threadParams["sandbox"] != "workspace-write" {
+		t.Fatalf("unsafe Codex policy: %#v", threadParams)
 	}
 
 	wantMethods := []string{"session/new", "thread/start"}

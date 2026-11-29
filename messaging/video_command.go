@@ -103,17 +103,23 @@ func (h *Handler) handleVideoRequest(ctx context.Context, client *ilink.Client, 
 		log.Printf("[video] ack failed: %v", err)
 	}
 
-	taskCtx, finish := h.beginTask(ctx, msg.FromUserID, "生成视频", nil)
-	defer finish()
+	userID := h.dataUser(msg.FromUserID)
+	taskCtx, finish, taskID := h.beginTaskWithKind(ctx, userID, "video", "生成视频", encodeTaskPayload(map[string]any{"prompt": prompt, "size": size}), true, nil)
+	status := taskStatusSucceeded
+	var taskErr error
+	defer func() { finish(status, taskErr) }()
 	vctx, cancel := context.WithTimeout(taskCtx, videoGenDeadline)
 	defer cancel()
 	start := time.Now()
 	url, err := h.videoGen.GenerateVideo(vctx, prompt, size)
 	if taskCtx.Err() != nil {
+		status = taskStatusCanceled
 		log.Printf("[video] generation canceled for %s", msg.FromUserID)
 		return
 	}
 	if err != nil {
+		status = taskStatusFailed
+		taskErr = err
 		log.Printf("[video] generate failed: %v", err)
 		reply := "这次视频没生成出来：" + err.Error()
 		if strings.Contains(err.Error(), "1301") || strings.Contains(err.Error(), "敏感") {
@@ -122,14 +128,10 @@ func (h *Handler) handleVideoRequest(ctx context.Context, client *ilink.Client, 
 		SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID)
 		return
 	}
-	if err := SendMediaFromURL(ctx, client, msg.FromUserID, url, msg.ContextToken); err != nil {
-		log.Printf("[video] send failed: %v", err)
-		SendTextReply(ctx, client, msg.FromUserID,
-			"视频是生成好了，但发不出去："+err.Error()+"\n\n地址（会过期，要留就早点存）：\n\n"+url,
-			msg.ContextToken, clientID)
-		return
+	if err := deliverTaskResult(ctx, h.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
+		MediaURL: url,
+		Text:     fmt.Sprintf("%s · %s · %s · %.0fs", h.videoGen.Model(), size, prompt, time.Since(start).Seconds()),
+	}); err != nil {
+		log.Printf("[video] result delivery failed for %s: %v", msg.FromUserID, err)
 	}
-	SendTextReply(ctx, client, msg.FromUserID,
-		fmt.Sprintf("%s · %s · %s · %.0fs", h.videoGen.Model(), size, prompt, time.Since(start).Seconds()),
-		msg.ContextToken, clientID)
 }

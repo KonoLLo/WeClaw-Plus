@@ -1,10 +1,11 @@
 [Unit]
-Description=WeClaw - WeChat AI Agent Bridge
+Description=WeClaw·Plus - WeChat AI Agent Bridge
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/weclaw start
+EnvironmentFile=/etc/weclaw.env
+ExecStart=/usr/local/bin/weclaw start -f
 Restart=always
 RestartSec=5
 StandardOutput=journal

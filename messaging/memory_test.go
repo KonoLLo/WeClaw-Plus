@@ -9,39 +9,43 @@ import (
 	"unicode/utf8"
 )
 
+func openTestMemoryStore(t *testing.T, path string) *MemoryStore {
+	t.Helper()
+	s, err := NewMemoryStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
 func TestMemoryStoreAddListPersist(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "memory.json")
-	store, err := NewMemoryStore(path)
+	path := filepath.Join(t.TempDir(), "memory.db")
+	store := openTestMemoryStore(t, path)
+	first, err := store.Add(scopedU1, "喜欢喝美式")
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := store.Add("u1", "喜欢喝美式")
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := store.Add("u1", "对花生过敏")
+	second, err := store.Add(scopedU1, "对花生过敏")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.ID <= first.ID {
 		t.Fatalf("ids should increase: %d then %d", first.ID, second.ID)
 	}
-	if got := len(store.List("u2")); got != 0 {
+	if got := len(store.List(scopedU2)); got != 0 {
 		t.Fatalf("unexpected entries for other user: %d", got)
 	}
 
-	reopened, err := NewMemoryStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := reopened.List("u1")
+	reopened := openTestMemoryStore(t, path)
+	entries := reopened.List(scopedU1)
 	if len(entries) != 2 {
 		t.Fatalf("want 2 entries, got %d", len(entries))
 	}
 	if entries[0].Text != "喜欢喝美式" || entries[1].Text != "对花生过敏" {
 		t.Fatalf("unexpected entries: %#v", entries)
 	}
-	third, err := reopened.Add("u1", "周末常去爬山")
+	third, err := reopened.Add(scopedU1, "周末常去爬山")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,38 +55,32 @@ func TestMemoryStoreAddListPersist(t *testing.T) {
 }
 
 func TestMemoryStoreForget(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
+	entry, err := store.Add(scopedU1, "喜欢喝美式")
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := store.Add("u1", "喜欢喝美式")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Add("u2", "对花生过敏"); err != nil {
+	if _, err := store.Add(scopedU2, "对花生过敏"); err != nil {
 		t.Fatal(err)
 	}
 
-	removed, ok, err := store.Forget("u1", entry.ID)
+	removed, ok, err := store.Forget(scopedU1, entry.ID)
 	if err != nil || !ok || removed.Text != "喜欢喝美式" {
 		t.Fatalf("forget: removed=%#v ok=%v err=%v", removed, ok, err)
 	}
-	if len(store.List("u1")) != 0 {
+	if len(store.List(scopedU1)) != 0 {
 		t.Fatal("entry still present after forget")
 	}
-	if _, ok, _ := store.Forget("u1", entry.ID); ok {
+	if _, ok, _ := store.Forget(scopedU1, entry.ID); ok {
 		t.Fatal("forget reported success for a missing id")
 	}
-	if len(store.List("u2")) != 1 {
+	if len(store.List(scopedU2)) != 1 {
 		t.Fatal("forget changed another user's entries")
 	}
 }
 
 func TestMemoryStoreRejectsSecretsAndOversize(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 	for _, text := range []string{
 		"我的密码是 abc12345",
 		"api key: sk-1234567890abcdef",
@@ -90,32 +88,29 @@ func TestMemoryStoreRejectsSecretsAndOversize(t *testing.T) {
 		"token：abcdef123456",
 		"帮我保存 ghp_abcdefghijklmnopqrstuvwxyz123456",
 	} {
-		if _, err := store.Add("u1", text); !errors.Is(err, ErrMemorySecret) {
+		if _, err := store.Add(scopedU1, text); !errors.Is(err, ErrMemorySecret) {
 			t.Fatalf("secret %q: err=%v, want ErrMemorySecret", text, err)
 		}
 	}
-	if _, err := store.Add("u1", strings.Repeat("长", memoryMaxTextRunes+1)); !errors.Is(err, ErrMemoryTooLong) {
+	if _, err := store.Add(scopedU1, strings.Repeat("长", memoryMaxTextRunes+1)); !errors.Is(err, ErrMemoryTooLong) {
 		t.Fatalf("oversize err=%v, want ErrMemoryTooLong", err)
 	}
-	if _, err := store.Add("u1", "   "); !errors.Is(err, ErrMemoryEmpty) {
+	if _, err := store.Add(scopedU1, "   "); !errors.Is(err, ErrMemoryEmpty) {
 		t.Fatalf("empty err=%v, want ErrMemoryEmpty", err)
 	}
 }
 
 func TestMemoryStorePerUserLimit(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 	for i := 0; i < memoryMaxPerUser; i++ {
-		if _, err := store.Add("u1", "note "+strings.Repeat("x", i%5)); err != nil {
+		if _, err := store.Add(scopedU1, "note "+strings.Repeat("x", i%5)); err != nil {
 			t.Fatalf("add %d: %v", i, err)
 		}
 	}
-	if _, err := store.Add("u1", "one too many"); !errors.Is(err, ErrMemoryFull) {
+	if _, err := store.Add(scopedU1, "one too many"); !errors.Is(err, ErrMemoryFull) {
 		t.Fatalf("err=%v, want ErrMemoryFull", err)
 	}
-	if _, err := store.Add("u2", "other user still has room"); err != nil {
+	if _, err := store.Add(scopedU2, "other user still has room"); err != nil {
 		t.Fatalf("other user blocked: %v", err)
 	}
 }
@@ -252,67 +247,61 @@ func TestFormatMemoryListPagination(t *testing.T) {
 }
 
 func TestExecuteMemoryCommands(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 	h := &Handler{memoryStore: store}
 
-	reply := h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdRemember, arg: "喜欢喝美式"})
+	reply := h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdRemember, arg: "喜欢喝美式"})
 	if !strings.Contains(reply, "已记住第 1 条") || !strings.Contains(reply, "喜欢喝美式") {
 		t.Fatalf("unexpected remember reply: %q", reply)
 	}
-	reply = h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdRemember, arg: "咖啡不加糖"})
+	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdRemember, arg: "咖啡不加糖"})
 	if !strings.Contains(reply, "第 2 条") {
 		t.Fatalf("unexpected second remember reply: %q", reply)
 	}
 
-	reply = h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdList})
+	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdList})
 	if !strings.Contains(reply, "1. 喜欢喝美式") || !strings.Contains(reply, "2. 咖啡不加糖") {
 		t.Fatalf("unexpected list reply: %q", reply)
 	}
-	if got := h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdList, arg: "2"}); !strings.Contains(got, "只有 1 页") {
+	if got := h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdList, arg: "2"}); !strings.Contains(got, "只有 1 页") {
 		t.Fatalf("unexpected page-2 reply: %q", got)
 	}
-	if got := h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdList, arg: "abc"}); !strings.Contains(got, "页码要是数字") {
+	if got := h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdList, arg: "abc"}); !strings.Contains(got, "页码要是数字") {
 		t.Fatalf("unexpected invalid-page reply: %q", got)
 	}
 
-	reply = h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdForget, arg: "咖啡"})
+	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdForget, arg: "咖啡"})
 	if !strings.Contains(reply, "已忘记第 2 条") {
 		t.Fatalf("unexpected keyword forget reply: %q", reply)
 	}
-	reply = h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdForget, arg: "咖啡"})
+	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdForget, arg: "咖啡"})
 	if !strings.Contains(reply, "没找到") {
 		t.Fatalf("unexpected missing forget reply: %q", reply)
 	}
 
-	reply = h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdRemember, arg: "我的密码是 abc12345"})
+	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdRemember, arg: "我的密码是 abc12345"})
 	if !strings.Contains(reply, "不会保存") {
 		t.Fatalf("unexpected secret reply: %q", reply)
 	}
-	reply = h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdRemember})
+	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdRemember})
 	if !strings.Contains(reply, "用法") {
 		t.Fatalf("unexpected empty remember reply: %q", reply)
 	}
 }
 
 func TestExecuteMemoryForgetAmbiguous(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 	for _, text := range []string{"喜欢喝美式", "喜欢喝拿铁"} {
-		if _, err := store.Add("u1", text); err != nil {
+		if _, err := store.Add(scopedU1, text); err != nil {
 			t.Fatal(err)
 		}
 	}
 	h := &Handler{memoryStore: store}
-	reply := h.executeMemoryCommand("u1", memoryCommand{kind: memoryCmdForget, arg: "喜欢"})
+	reply := h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdForget, arg: "喜欢"})
 	if !strings.Contains(reply, "匹配到多条") || !strings.Contains(reply, "/忘记 1") {
 		t.Fatalf("unexpected ambiguous reply: %q", reply)
 	}
-	if len(store.List("u1")) != 2 {
+	if len(store.List(scopedU1)) != 2 {
 		t.Fatal("ambiguous keyword should not delete anything")
 	}
 }

@@ -11,7 +11,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/concurrency"
 )
+
+// sessionsFileMu serializes the shared sessions/activity read-modify-write cycle
+// across all CLI agents in this process.
+var sessionsFileMu sync.Mutex
+
+const cliSessionRetention = 90 * 24 * time.Hour
 
 // CLIAgent invokes a local CLI agent (claude, codex, etc.) via streaming JSON.
 type CLIAgent struct {
@@ -20,6 +29,7 @@ type CLIAgent struct {
 	args         []string          // extra args from config
 	cwd          string            // working directory
 	env          map[string]string // extra environment variables
+	user         string
 	model        string
 	systemPrompt string
 	mu           sync.Mutex
@@ -34,6 +44,7 @@ type CLIAgentConfig struct {
 	Args         []string          // extra args (e.g. ["--dangerously-skip-permissions"])
 	Cwd          string            // working directory (workspace)
 	Env          map[string]string // extra environment variables
+	User         string            // optional unprivileged OS identity
 	Model        string
 	SystemPrompt string
 }
@@ -50,6 +61,7 @@ func NewCLIAgent(cfg CLIAgentConfig) *CLIAgent {
 		args:         cfg.Args,
 		cwd:          cwd,
 		env:          cfg.Env,
+		user:         cfg.User,
 		model:        cfg.Model,
 		systemPrompt: cfg.SystemPrompt,
 		sessions:     make(map[string]string),
@@ -116,6 +128,11 @@ func (a *CLIAgent) Chat(ctx context.Context, conversationID string, message stri
 // ChatWithAttachments sends a message with local file attachment paths included
 // as text fallback for CLI agents.
 func (a *CLIAgent) ChatWithAttachments(ctx context.Context, conversationID string, message string, attachments []Attachment) (string, error) {
+	release, err := concurrency.Acquire(ctx)
+	if err != nil {
+		return "", fmt.Errorf("系统繁忙，请稍后重试：%w", err)
+	}
+	defer release()
 	message = MessageWithAttachmentFallback(message, attachments)
 	switch a.name {
 	case "codex":
@@ -154,10 +171,21 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 	if a.cwd != "" {
 		cmd.Dir = a.cwd
 	}
+	if a.user != "" {
+		if err := configureShellIdentity(cmd, a.user); err != nil {
+			return "", err
+		}
+	}
+	configureShellProcessGroup(cmd)
+	cmd.WaitDelay = 3 * time.Second
 	if len(a.env) > 0 {
-		cmdEnv, err := mergeEnv(os.Environ(), a.env)
+		baseEnv := cmd.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		cmdEnv, err := mergeEnv(baseEnv, a.env)
 		if err != nil {
-			return "", fmt.Errorf("build %s env: %w", a.name, err)
+			return "", fmt.Errorf("构建 %s 环境变量失败：%w", a.name, err)
 		}
 		cmd.Env = cmdEnv
 	}
@@ -166,14 +194,34 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", fmt.Errorf("create stdout pipe: %w", err)
+		return "", fmt.Errorf("创建标准输出管道失败：%w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("start %s: %w", a.name, err)
+		return "", fmt.Errorf("启动 %s 失败：%w", a.name, err)
 	}
 
 	log.Printf("[cli] spawned process (command=%s, pid=%d, conversation=%s)", a.command, cmd.Process.Pid, conversationID)
+
+	// Every path after Start must stop and reap the child. In particular, an
+	// is_error result or a scanner failure can return before stdout reaches EOF.
+	var waitErr error
+	cleanedUp := false
+	cleanup := func() error {
+		if cleanedUp {
+			return waitErr
+		}
+		cleanedUp = true
+		if cmd.Cancel != nil {
+			_ = cmd.Cancel()
+		} else if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		waitErr = cmd.Wait()
+		log.Printf("[cli] process exited (command=%s, pid=%d)", a.command, cmd.Process.Pid)
+		return waitErr
+	}
+	defer func() { _ = cleanup() }()
 
 	// Parse streaming JSON events
 	var result string
@@ -202,7 +250,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 		switch event.Type {
 		case "result":
 			if event.IsError {
-				return "", fmt.Errorf("%s returned error: %s", a.name, event.Result)
+				return "", fmt.Errorf("%s 返回错误：%s", a.name, event.Result)
 			}
 			result = event.Result
 		case "assistant":
@@ -217,24 +265,25 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("读取 %s 输出失败：%w", a.name, err)
+	}
 
 	// If the result event had an empty result, fall back to accumulated assistant texts.
 	if result == "" && len(assistantTexts) > 0 {
 		result = strings.Join(assistantTexts, "")
 	}
 
-	if err := cmd.Wait(); err != nil {
+	if err := cleanup(); err != nil {
 		if result == "" {
 			errMsg := strings.TrimSpace(stderr.String())
 			if errMsg != "" {
-				return "", fmt.Errorf("%s exited with error: %w, stderr: %s", a.name, err, errMsg)
+				return "", fmt.Errorf("%s 异常退出：%w，stderr：%s", a.name, err, errMsg)
 			}
-			return "", fmt.Errorf("%s exited with error: %w", a.name, err)
+			return "", fmt.Errorf("%s 异常退出：%w", a.name, err)
 		}
 		// If we got a result but exit code is non-zero (e.g. hook failures), still return the result
 	}
-
-	log.Printf("[cli] process exited (command=%s, pid=%d)", a.command, cmd.Process.Pid)
 
 	// Save session ID for multi-turn conversation
 	if newSessionID != "" {
@@ -247,11 +296,14 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 
 	result = strings.TrimSpace(result)
 	if result == "" {
-		return "", fmt.Errorf("%s returned empty response", a.name)
+		return "", fmt.Errorf("%s 没有返回内容", a.name)
 	}
 
 	return result, nil
 }
+
+type cliSessionMap map[string]map[string]string
+type cliSessionActivity map[string]map[string]int64
 
 // sessionsFilePath returns the path to the persistent sessions file (~/.weclaw/sessions.json).
 func sessionsFilePath() string {
@@ -262,73 +314,232 @@ func sessionsFilePath() string {
 	return filepath.Join(home, ".weclaw", "sessions.json")
 }
 
-// loadSessions reads persisted session mappings from disk for this agent.
-// Called once during construction; no lock needed as the agent is not yet shared.
+// sessionsActivityFilePath returns the independent activity file next to sessions.json.
+func sessionsActivityFilePath(sessionsPath string) string {
+	return filepath.Join(filepath.Dir(sessionsPath), "sessions-activity.json")
+}
+
+// readCLISessionFiles reads both files before either is changed. The legacy
+// sessions format was a plain conversationID -> sessionID map; in that format
+// the mappings belong to the agent currently loading them.
+func readCLISessionFiles(sessionsPath, legacyAgent string) (cliSessionMap, cliSessionActivity, error) {
+	all, err := readCLISessions(sessionsPath, legacyAgent)
+	if err != nil {
+		return nil, nil, err
+	}
+	activity, err := readCLISessionActivity(sessionsActivityFilePath(sessionsPath))
+	if err != nil {
+		return nil, nil, err
+	}
+	return all, activity, nil
+}
+
+func readCLISessions(path, legacyAgent string) (cliSessionMap, error) {
+	all := make(cliSessionMap)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return all, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read sessions file: %w", err)
+	}
+
+	var nested cliSessionMap
+	if err := json.Unmarshal(data, &nested); err == nil {
+		if nested == nil {
+			nested = make(cliSessionMap)
+		}
+		return nested, nil
+	}
+
+	var legacy map[string]string
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, fmt.Errorf("parse sessions file: %w", err)
+	}
+	if len(legacy) > 0 {
+		all[legacyAgent] = legacy
+	}
+	return all, nil
+}
+
+func readCLISessionActivity(path string) (cliSessionActivity, error) {
+	activity := make(cliSessionActivity)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return activity, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read sessions activity file: %w", err)
+	}
+	if err := json.Unmarshal(data, &activity); err != nil {
+		return nil, fmt.Errorf("parse sessions activity file: %w", err)
+	}
+	if activity == nil {
+		activity = make(cliSessionActivity)
+	}
+	return activity, nil
+}
+
+// expireCLISessions removes sessions with a recorded activity older than the
+// retention window. Sessions without an activity record are deliberately kept.
+func expireCLISessions(all cliSessionMap, activity cliSessionActivity, now time.Time) bool {
+	cutoff := now.Unix() - int64(cliSessionRetention/time.Second)
+	changed := false
+
+	for agentName, conversations := range all {
+		agentActivity := activity[agentName]
+		for conversationID := range conversations {
+			lastActive, recorded := agentActivity[conversationID]
+			if !recorded || lastActive >= cutoff {
+				continue
+			}
+			delete(conversations, conversationID)
+			delete(agentActivity, conversationID)
+			changed = true
+		}
+		if len(conversations) == 0 {
+			delete(all, agentName)
+			changed = true
+		}
+		if agentActivity == nil {
+			continue
+		}
+		if len(agentActivity) == 0 {
+			delete(activity, agentName)
+			changed = true
+		}
+	}
+
+	// Also remove stale activity whose session has already disappeared.
+	for agentName, agentActivity := range activity {
+		for conversationID, lastActive := range agentActivity {
+			if lastActive < cutoff {
+				delete(agentActivity, conversationID)
+				changed = true
+			}
+		}
+		if len(agentActivity) == 0 {
+			delete(activity, agentName)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// loadSessions reads persisted mappings and durably applies inactivity cleanup.
 func (a *CLIAgent) loadSessions() {
 	if a.sessionsPath == "" {
 		return
 	}
-	data, err := os.ReadFile(a.sessionsPath)
+	sessionsFileMu.Lock()
+	defer sessionsFileMu.Unlock()
+
+	all, activity, err := readCLISessionFiles(a.sessionsPath, a.name)
 	if err != nil {
-		return // file doesn't exist yet — normal for first run
-	}
-	var all map[string]map[string]string
-	if err := json.Unmarshal(data, &all); err != nil {
-		log.Printf("[cli] failed to parse sessions file: %v", err)
+		log.Printf("[cli] failed to read session files, refusing cleanup: %v", err)
 		return
 	}
-	if m, ok := all[a.name]; ok && len(m) > 0 {
-		a.sessions = m
-		log.Printf("[cli] loaded %d session(s) for %s", len(m), a.name)
+
+	changed := expireCLISessions(all, activity, time.Now())
+	a.sessions = make(map[string]string)
+	if sessions := all[a.name]; len(sessions) > 0 {
+		for conversationID, sessionID := range sessions {
+			a.sessions[conversationID] = sessionID
+		}
+		log.Printf("[cli] loaded %d session(s) for %s", len(a.sessions), a.name)
+	}
+	if !changed {
+		return
+	}
+	if err := persistCLISessionFiles(a.sessionsPath, all, activity); err != nil {
+		log.Printf("[cli] failed to persist expired session cleanup: %v", err)
 	}
 }
 
-// saveSessions writes the current session mappings to disk, preserving other agents' data.
-// Must be called while a.mu is held.
+// saveSessions writes this agent's mappings while preserving other agents.
+// Must be called while a.mu is held; sessionsFileMu protects the shared files.
 func (a *CLIAgent) saveSessions() {
 	if a.sessionsPath == "" {
 		return
 	}
-	// Ensure parent directory exists
-	if err := os.MkdirAll(filepath.Dir(a.sessionsPath), 0o700); err != nil {
-		log.Printf("[cli] failed to create sessions dir: %v", err)
+	sessionsFileMu.Lock()
+	defer sessionsFileMu.Unlock()
+
+	all, activity, err := readCLISessionFiles(a.sessionsPath, a.name)
+	if err != nil {
+		log.Printf("[cli] session file is unreadable or corrupt, refusing to overwrite: %v", err)
 		return
 	}
-	// Read existing file to preserve other agents' sessions
-	var all map[string]map[string]string
-	if data, err := os.ReadFile(a.sessionsPath); err == nil {
-		if err := json.Unmarshal(data, &all); err != nil {
-			log.Printf("[cli] sessions file is corrupt, refusing to overwrite: %v", err)
-			return
-		}
-	}
-	if all == nil {
-		all = make(map[string]map[string]string)
-	}
-	// Snapshot current sessions
+
 	if len(a.sessions) == 0 {
 		delete(all, a.name)
 	} else {
-		snap := make(map[string]string, len(a.sessions))
-		for k, v := range a.sessions {
-			snap[k] = v
+		snapshot := make(map[string]string, len(a.sessions))
+		for conversationID, sessionID := range a.sessions {
+			snapshot[conversationID] = sessionID
 		}
-		all[a.name] = snap
+		all[a.name] = snapshot
 	}
-	data, err := json.MarshalIndent(all, "", "  ")
+
+	if len(a.sessions) == 0 {
+		delete(activity, a.name)
+	} else {
+		now := time.Now().Unix()
+		agentActivity := make(map[string]int64, len(a.sessions))
+		for conversationID := range a.sessions {
+			agentActivity[conversationID] = now
+		}
+		activity[a.name] = agentActivity
+	}
+
+	// A successful save makes this agent's sessions active now. Cleanup applies
+	// only to other agents (and any stale orphaned activity records).
+	expireCLISessions(all, activity, time.Now())
+	if err := persistCLISessionFiles(a.sessionsPath, all, activity); err != nil {
+		log.Printf("[cli] failed to save sessions: %v", err)
+	}
+}
+
+func persistCLISessionFiles(sessionsPath string, all cliSessionMap, activity cliSessionActivity) error {
+	if err := writeCLIJSONAtomic(sessionsPath, all); err != nil {
+		return fmt.Errorf("write sessions file: %w", err)
+	}
+	if err := writeCLIJSONAtomic(sessionsActivityFilePath(sessionsPath), activity); err != nil {
+		return fmt.Errorf("write sessions activity file: %w", err)
+	}
+	return nil
+}
+
+// writeCLIJSONAtomic replaces path with a complete 0600 JSON file.
+func writeCLIJSONAtomic(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		log.Printf("[cli] failed to marshal sessions: %v", err)
-		return
+		return err
 	}
-	// Atomic write: temp file + rename to prevent corruption on crash
-	tmp := a.sessionsPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		log.Printf("[cli] failed to write sessions tmp file: %v", err)
-		return
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, a.sessionsPath); err != nil {
-		log.Printf("[cli] failed to rename sessions file: %v", err)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
 	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	defer tmp.Close()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 // chatCodex handles codex CLI invocation using "codex exec".
@@ -345,10 +556,21 @@ func (a *CLIAgent) chatCodex(ctx context.Context, message string) (string, error
 	if a.cwd != "" {
 		cmd.Dir = a.cwd
 	}
+	if a.user != "" {
+		if err := configureShellIdentity(cmd, a.user); err != nil {
+			return "", err
+		}
+	}
+	configureShellProcessGroup(cmd)
+	cmd.WaitDelay = 3 * time.Second
 	if len(a.env) > 0 {
-		cmdEnv, err := mergeEnv(os.Environ(), a.env)
+		baseEnv := cmd.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		cmdEnv, err := mergeEnv(baseEnv, a.env)
 		if err != nil {
-			return "", fmt.Errorf("build %s env: %w", a.name, err)
+			return "", fmt.Errorf("构建 %s 环境变量失败：%w", a.name, err)
 		}
 		cmd.Env = cmdEnv
 	}
@@ -359,14 +581,14 @@ func (a *CLIAgent) chatCodex(ctx context.Context, message string) (string, error
 	if err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
-			return "", fmt.Errorf("codex error: %w, stderr: %s", err, errMsg)
+			return "", fmt.Errorf("codex 出错：%w，stderr：%s", err, errMsg)
 		}
-		return "", fmt.Errorf("codex error: %w", err)
+		return "", fmt.Errorf("codex 出错：%w", err)
 	}
 
 	result := strings.TrimSpace(string(out))
 	if result == "" {
-		return "", fmt.Errorf("codex returned empty response")
+		return "", fmt.Errorf("codex 没有返回内容")
 	}
 	return result, nil
 }

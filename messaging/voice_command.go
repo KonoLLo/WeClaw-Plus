@@ -108,7 +108,7 @@ func (h *Handler) replyVoices(ctx context.Context, client *ilink.Client, msg ili
 }
 
 func (h *Handler) sendLastVoiceFile(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID string) {
-	path := LastVoicePath()
+	path := LastVoicePath(h.dataUser(msg.FromUserID))
 	if _, err := os.Stat(path); err != nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "还没有生成过语音，先让我说一句或唱一首吧。", msg.ContextToken, clientID)
 		return
@@ -136,7 +136,7 @@ func (h *Handler) speakText(ctx context.Context, client *ilink.Client, msg ilink
 		_ = SendTextReply(ctx, client, msg.FromUserID, "语音合成失败："+err.Error(), msg.ContextToken, clientID)
 		return
 	}
-	clipPath, err := SaveLastVoice(mp3, text)
+	clipPath, err := SaveLastVoiceWithStorage(h.dataUser(msg.FromUserID), mp3, text, h.StorageManager())
 	if err != nil {
 		log.Printf("[voice] save clip failed: %v", err)
 		_ = SendTextReply(ctx, client, msg.FromUserID, "音频保存失败："+err.Error(), msg.ContextToken, clientID)
@@ -145,13 +145,19 @@ func (h *Handler) speakText(ctx context.Context, client *ilink.Client, msg ilink
 	log.Printf("[voice] saved clip to %s", clipPath)
 
 	sendPath := clipPath
-	if FFmpegAvailable() {
-		videoPath := LastVoiceVideoPath()
+	if FFmpegAvailable() && h.CheckStorageWrite(h.AccountID(), 0) == nil {
+		videoPath := filepath.Join(filepath.Dir(clipPath), "voice.mp4")
 		vctx, vcancel := context.WithTimeout(ctx, 60*time.Second)
 		err := AudioToVideo(vctx, clipPath, videoPath)
 		vcancel()
 		if err != nil {
 			log.Printf("[voice] audio->video failed, falling back to mp3: %v", err)
+		} else if quotaErr := h.CheckStorageWrite(h.AccountID(), 0); quotaErr != nil {
+			_ = os.Remove(videoPath)
+			log.Printf("[voice] converted clip exceeded storage quota, falling back to mp3: %v", quotaErr)
+		} else if err := chownGeneratedAccountFile(h.AccountID(), videoPath); err != nil {
+			_ = os.Remove(videoPath)
+			log.Printf("[voice] failed to assign converted clip owner, falling back to mp3: %v", err)
 		} else {
 			sendPath = videoPath
 		}

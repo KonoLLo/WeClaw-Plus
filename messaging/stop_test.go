@@ -98,7 +98,7 @@ func TestChatWithAgentCanBeStopped(t *testing.T) {
 	ag := &blockingAgent{started: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
-		_, err := h.chatWithAgent(context.Background(), ag, nil, ilink.WeixinMessage{FromUserID: "user-a"}, "/slow")
+		_, err, _ := h.chatWithAgent(context.Background(), ag, nil, ilink.WeixinMessage{FromUserID: "user-a"}, "/slow")
 		done <- err
 	}()
 	select {

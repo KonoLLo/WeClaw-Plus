@@ -1,6 +1,8 @@
 package messaging
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,7 +153,7 @@ func TestComputeNextRun_Invalid(t *testing.T) {
 	s := NewCronScheduler(nil, nil, "", nil)
 	now := time.Now()
 
-	tests := []string{"bad", "every:-1m", "at:not-a-date", "every:0s"}
+	tests := []string{"bad", "every:-1m", "at:not-a-date", "every:0s", "every:30s"}
 	for _, sched := range tests {
 		_, err := s.ComputeNextRun(sched, now)
 		if err == nil {
@@ -204,8 +206,8 @@ func TestHandleCronCommand_List_Empty(t *testing.T) {
 	store := NewCronStore(filepath.Join(dir, "jobs.json"))
 	_ = store.Load()
 
-	reply := HandleCronCommand(store, "/cron list", "user1")
-	if reply != "No cron jobs configured." {
+	reply := HandleCronCommand(store, "/cron list", "user1", "bot-1")
+	if reply != "还没有配置任何定时任务。" {
 		t.Fatalf("unexpected reply: %q", reply)
 	}
 }
@@ -215,8 +217,8 @@ func TestHandleCronCommand_AddAndList(t *testing.T) {
 	store := NewCronStore(filepath.Join(dir, "jobs.json"))
 	_ = store.Load()
 
-	reply := HandleCronCommand(store, `/cron add "test" every:1h "hello world"`, "user1")
-	if !strings.Contains(reply, "added") {
+	reply := HandleCronCommand(store, `/cron add "test" every:1h "hello world"`, "user1", "bot-1")
+	if !strings.Contains(reply, "已添加") {
 		t.Fatalf("expected 'added' in reply: %q", reply)
 	}
 
@@ -226,7 +228,7 @@ func TestHandleCronCommand_AddAndList(t *testing.T) {
 		t.Fatalf("expected UserID 'user1', got %q", jobs[0].UserID)
 	}
 
-	reply = HandleCronCommand(store, "/cron list", "user1")
+	reply = HandleCronCommand(store, "/cron list", "user1", "bot-1")
 	if !strings.Contains(reply, "test") {
 		t.Fatalf("expected 'test' in list: %q", reply)
 	}
@@ -237,21 +239,21 @@ func TestHandleCronCommand_DeleteEnableDisable(t *testing.T) {
 	store := NewCronStore(filepath.Join(dir, "jobs.json"))
 	_ = store.Load()
 
-	HandleCronCommand(store, `/cron add "test" every:1h "hello"`, "user1")
+	HandleCronCommand(store, `/cron add "test" every:1h "hello"`, "user1", "bot-1")
 	id := store.List()[0].ID
 
-	reply := HandleCronCommand(store, "/cron disable "+id, "user1")
-	if !strings.Contains(reply, "disabled") {
+	reply := HandleCronCommand(store, "/cron disable "+id, "user1", "bot-1")
+	if !strings.Contains(reply, "已停用") {
 		t.Fatalf("unexpected: %q", reply)
 	}
 
-	reply = HandleCronCommand(store, "/cron enable "+id, "user1")
-	if !strings.Contains(reply, "enabled") {
+	reply = HandleCronCommand(store, "/cron enable "+id, "user1", "bot-1")
+	if !strings.Contains(reply, "已启用") {
 		t.Fatalf("unexpected: %q", reply)
 	}
 
-	reply = HandleCronCommand(store, "/cron delete "+id, "user1")
-	if !strings.Contains(reply, "deleted") {
+	reply = HandleCronCommand(store, "/cron delete "+id, "user1", "bot-1")
+	if !strings.Contains(reply, "已删除") {
 		t.Fatalf("unexpected: %q", reply)
 	}
 }
@@ -261,9 +263,35 @@ func TestHandleCronCommand_Usage(t *testing.T) {
 	store := NewCronStore(filepath.Join(dir, "jobs.json"))
 	_ = store.Load()
 
-	reply := HandleCronCommand(store, "/cron", "user1")
-	if !strings.Contains(reply, "Usage") {
+	reply := HandleCronCommand(store, "/cron", "user1", "bot-1")
+	if !strings.Contains(reply, "用法") {
 		t.Fatalf("expected usage: %q", reply)
+	}
+}
+
+func TestHandleCronCommand_AccountIsolation(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	HandleCronCommand(store, `/cron add "first" every:1h "one"`, "user1", "bot-1")
+	HandleCronCommand(store, `/cron add "second" every:1h "two"`, "user2", "bot-2")
+	first := store.ListOwned("user1", "bot-1")[0]
+
+	if got := HandleCronCommand(store, "/cron list", "user1", "bot-1"); strings.Contains(got, "second") || !strings.Contains(got, "first") {
+		t.Fatalf("list leaked another account's job: %q", got)
+	}
+	if got := HandleCronCommand(store, "/cron list", "user1", "bot-2"); strings.Contains(got, "first") || strings.Contains(got, "second") {
+		t.Fatalf("same user on another bot leaked jobs: %q", got)
+	}
+	if got := HandleCronCommand(store, "/cron disable "+first.ID, "user2", "bot-2"); !strings.Contains(got, "出错了") {
+		t.Fatalf("non-owner disable = %q", got)
+	}
+	if got := HandleCronCommand(store, "/cron delete "+first.ID, "user2", "bot-2"); !strings.Contains(got, "出错了") {
+		t.Fatalf("non-owner delete = %q", got)
+	}
+	if job, ok := store.Get(first.ID); !ok || !job.Enabled {
+		t.Fatal("non-owner mutated the job")
+	}
+	if got := HandleCronCommand(store, "/cron list", "", ""); got != "还没有配置任何定时任务。" {
+		t.Fatalf("empty scope should fail closed: %q", got)
 	}
 }
 
@@ -308,5 +336,253 @@ func TestCronStore_UpdateState(t *testing.T) {
 	}
 	if j.State.LastStatus != "ok" {
 		t.Fatalf("expected LastStatus=ok, got %q", j.State.LastStatus)
+	}
+}
+
+func TestCronStoreEnforcesJobQuotas(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	for i := 0; i < maxCronJobsPerOwner; i++ {
+		store.jobs = append(store.jobs, CronJob{ID: fmt.Sprintf("owner-%d", i), UserID: "u", BotID: "b"})
+	}
+	if err := store.Add(CronJob{UserID: "u", BotID: "b"}); err == nil {
+		t.Fatal("owner quota was not enforced")
+	}
+	store.jobs = nil
+	for i := 0; i < maxCronJobsGlobal; i++ {
+		store.jobs = append(store.jobs, CronJob{ID: fmt.Sprintf("global-%d", i), UserID: fmt.Sprintf("u%d", i)})
+	}
+	if err := store.Add(CronJob{UserID: "other"}); err == nil {
+		t.Fatal("global quota was not enforced")
+	}
+}
+
+func TestCronStoreMutationFailureRollsBackMemory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jobs.json")
+	store := NewCronStore(path)
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(CronJob{ID: "keep", UserID: "u", BotID: "b", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	store.path = dir
+	if err := store.Add(CronJob{ID: "ghost"}); err == nil {
+		t.Fatal("add should fail when persistence fails")
+	}
+	if err := store.Delete("keep"); err == nil {
+		t.Fatal("delete should fail when persistence fails")
+	}
+	if err := store.SetEnabled("keep", false); err == nil {
+		t.Fatal("set-enabled should fail when persistence fails")
+	}
+	if err := store.DeleteOwned("keep", "u", "b"); err == nil {
+		t.Fatal("owned delete should fail when persistence fails")
+	}
+	if err := store.SetEnabledOwned("keep", "u", "b", false); err == nil {
+		t.Fatal("owned set-enabled should fail when persistence fails")
+	}
+	jobs := store.List()
+	if len(jobs) != 1 || jobs[0].ID != "keep" || !jobs[0].Enabled {
+		t.Fatalf("failed writes changed memory: %+v", jobs)
+	}
+	reloaded := NewCronStore(path)
+	if err := reloaded.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := reloaded.List(); len(jobs) != 1 || jobs[0].ID != "keep" || !jobs[0].Enabled {
+		t.Fatalf("failed writes changed disk: %+v", jobs)
+	}
+}
+
+func TestCronPendingExecutionSurvivesRestartAndDuplicateTick(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	store := NewCronStore(path)
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	scheduledAt := time.Now().Add(-time.Minute)
+	if err := store.Add(CronJob{
+		ID: "restart", Name: "restart", Enabled: true, Schedule: "every:1h",
+		Message: "hello", Direct: true, UserID: "user",
+		State: JobState{NextRunAt: scheduledAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewCronScheduler(store, nil, "", nil)
+	s.workers = make(chan CronJob, cronWorkerCount)
+	s.tick(context.Background())
+	first, ok := store.Get("restart")
+	if !ok || first.State.PendingExecution == nil {
+		t.Fatalf("pending execution was not persisted: %+v", first)
+	}
+	wantID := cronExecutionID("restart", scheduledAt)
+	if first.State.PendingExecution.ID != wantID {
+		t.Fatalf("execution ID = %q, want %q", first.State.PendingExecution.ID, wantID)
+	}
+	if !first.State.NextRunAt.After(scheduledAt) {
+		t.Fatal("NextRunAt was not advanced with the ledger entry")
+	}
+
+	// The same due tick must not enqueue a second execution.
+	s.tick(context.Background())
+	if got := len(s.workers); got != 1 {
+		t.Fatalf("duplicate tick queued %d executions, want 1", got)
+	}
+
+	// Simulate a process restart: only the JSON ledger and schedule survive.
+	reloaded := NewCronStore(path)
+	if err := reloaded.Load(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewCronScheduler(reloaded, nil, "", nil)
+	restarted.workers = make(chan CronJob, cronWorkerCount)
+	restarted.recoverPending(context.Background())
+	restarted.recoverPending(context.Background())
+	if got := len(restarted.workers); got != 1 {
+		t.Fatalf("restart recovery queued %d executions, want 1", got)
+	}
+	recovered := <-restarted.workers
+	if recovered.State.PendingExecution == nil || recovered.State.PendingExecution.ID != wantID {
+		t.Fatalf("recovered wrong execution: %+v", recovered.State)
+	}
+
+	// Finish the recovered execution and verify the ledger is durable too.
+	restarted.executeJob(context.Background(), recovered)
+	finishedStore := NewCronStore(path)
+	if err := finishedStore.Load(); err != nil {
+		t.Fatal(err)
+	}
+	finished, _ := finishedStore.Get("restart")
+	if finished.State.PendingExecution != nil || finished.State.RunCount != 1 || finished.State.LastExecutionID != wantID {
+		t.Fatalf("recovered execution was not accounted for: %+v", finished.State)
+	}
+}
+
+func TestCronLateResultCannotOverwriteNewExecution(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(CronJob{
+		ID: "late", Name: "late", Enabled: true, Schedule: "every:1h", Message: "hello",
+		State: JobState{NextRunAt: time.Now().Add(-time.Minute)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewCronScheduler(store, nil, "", nil)
+	s.workers = make(chan CronJob, cronWorkerCount)
+	s.tick(context.Background())
+	oldJob := <-s.workers
+	oldID := oldJob.State.PendingExecution.ID
+	s.running.Delete(oldJob.ID)
+	s.recordResult(oldJob, "ok", "")
+
+	latest, _ := store.Get(oldJob.ID)
+	state := latest.State
+	state.PendingExecution = nil
+	state.NextRunAt = time.Now().Add(-time.Minute)
+	if err := store.UpdateState(oldJob.ID, state); err != nil {
+		t.Fatal(err)
+	}
+	s.tick(context.Background())
+	newJob := <-s.workers
+	newID := newJob.State.PendingExecution.ID
+	if newID == oldID {
+		t.Fatal("new execution reused the old execution ID")
+	}
+
+	s.recordResult(oldJob, "error", "late failure")
+	got, _ := store.Get(oldJob.ID)
+	if got.State.PendingExecution == nil || got.State.PendingExecution.ID != newID {
+		t.Fatalf("late result replaced the new pending execution: %+v", got.State)
+	}
+	if got.State.RunCount != 1 || got.State.LastStatus != "ok" || got.State.ErrorCount != 0 {
+		t.Fatalf("late result overwrote accounting: %+v", got.State)
+	}
+
+	s.recordResult(newJob, "ok", "")
+	got, _ = store.Get(oldJob.ID)
+	if got.State.PendingExecution != nil || got.State.RunCount != 2 || got.State.LastExecutionID != newID {
+		t.Fatalf("new result was not accounted for: %+v", got.State)
+	}
+}
+
+func TestCronRetryWaitsUntilRetryAfter(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	scheduledAt := time.Now().Add(-time.Minute)
+	if err := store.Add(CronJob{ID: "retry", Enabled: true, Schedule: "every:1h", State: JobState{NextRunAt: scheduledAt}}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewCronScheduler(store, nil, "", nil)
+	s.workers = make(chan CronJob, cronWorkerCount)
+	s.tick(context.Background())
+	job := <-s.workers
+	s.running.Delete(job.ID)
+	retryAt := time.Now().Add(time.Hour)
+	if err := store.RetryExecution(job.ID, job.State.PendingExecution.ID, retryAt); err != nil {
+		t.Fatal(err)
+	}
+	s.tick(context.Background())
+	if got := len(s.workers); got != 0 {
+		t.Fatalf("retry dispatched before RetryAfter: %d", got)
+	}
+	latest, _ := store.Get(job.ID)
+	latest.State.PendingExecution.RetryAfter = time.Now().Add(-time.Second)
+	if err := store.UpdateState(job.ID, latest.State); err != nil {
+		t.Fatal(err)
+	}
+	s.tick(context.Background())
+	if got := len(s.workers); got != 1 {
+		t.Fatalf("due retry dispatched %d executions, want 1", got)
+	}
+}
+
+func TestCronTickDoesNotDispatchWhenLedgerSaveFails(t *testing.T) {
+	dir := t.TempDir()
+	store := NewCronStore(filepath.Join(dir, "jobs.json"))
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(CronJob{
+		ID: "unsaved", Name: "unsaved", Enabled: true, Schedule: "every:1h",
+		State: JobState{NextRunAt: time.Now().Add(-time.Minute)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Writing over a directory fails, simulating an unavailable ledger.
+	store.path = dir
+	s := NewCronScheduler(store, nil, "", nil)
+	s.workers = make(chan CronJob, cronWorkerCount)
+	s.tick(context.Background())
+	if got := len(s.workers); got != 0 {
+		t.Fatalf("dispatched %d executions without a durable ledger", got)
+	}
+	got, _ := store.Get("unsaved")
+	if got.State.PendingExecution != nil {
+		t.Fatalf("failed save left an in-memory pending execution: %+v", got.State)
+	}
+	if _, running := s.running.Load("unsaved"); running {
+		t.Fatal("failed claim left the job marked running")
+	}
+}
+
+func TestCronStoreLoadsLegacyJobWithoutLedger(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	legacy := `{"version":1,"jobs":[{"id":"legacy","name":"legacy","enabled":true,"schedule":"every:1h","message":"hi","state":{"next_run_at":"2026-01-01T00:00:00Z","run_count":2}}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewCronStore(path)
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	job, ok := store.Get("legacy")
+	if !ok || job.State.PendingExecution != nil || job.State.LastExecutionID != "" || job.State.RunCount != 2 {
+		t.Fatalf("legacy state was not preserved: %+v", job.State)
 	}
 }

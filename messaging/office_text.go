@@ -94,10 +94,10 @@ func extractDocxText(data []byte) (string, bool, error) {
 	}
 	document, ok := entries["word/document.xml"]
 	if !ok {
-		return "", false, fmt.Errorf("docx has no word/document.xml")
+		return "", false, fmt.Errorf("docx 中缺少 word/document.xml")
 	}
 	if document.UncompressedSize64 > docxMaxXMLBytes {
-		return "", false, fmt.Errorf("docx document.xml is too large")
+		return "", false, fmt.Errorf("docx 的 document.xml 过大")
 	}
 	rc, err := document.Open()
 	if err != nil {
@@ -118,7 +118,7 @@ func extractDocxText(data []byte) (string, bool, error) {
 			break
 		}
 		if err != nil {
-			return "", false, fmt.Errorf("parse docx: %w", err)
+			return "", false, fmt.Errorf("解析 docx 失败：%w", err)
 		}
 		switch node := tok.(type) {
 		case xml.StartElement:
@@ -182,7 +182,7 @@ func extractXlsxText(data []byte) (string, bool, error) {
 	}
 	sheets := readXlsxSheets(entries)
 	if len(sheets) == 0 {
-		return "", false, fmt.Errorf("xlsx has no worksheets")
+		return "", false, fmt.Errorf("xlsx 中没有任何工作表")
 	}
 
 	var out incomingTextBuilder
@@ -200,7 +200,7 @@ func extractXlsxText(data []byte) (string, bool, error) {
 			continue
 		}
 		if file.UncompressedSize64 > xlsxMaxXMLBytes {
-			return "", false, fmt.Errorf("xlsx sheet %q is too large", sheet.Name)
+			return "", false, fmt.Errorf("xlsx 工作表 %q 过大", sheet.Name)
 		}
 		name := strings.TrimSpace(sheet.Name)
 		if name == "" {
@@ -225,10 +225,10 @@ func extractXlsxText(data []byte) (string, bool, error) {
 func openOfficeZip(data []byte) (map[string]*zip.File, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, fmt.Errorf("open document: %w", err)
+		return nil, fmt.Errorf("打开文档失败：%w", err)
 	}
 	if len(zr.File) > officeMaxZipEntries {
-		return nil, fmt.Errorf("document has too many zip entries")
+		return nil, fmt.Errorf("文档内文件条目过多")
 	}
 	entries := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
@@ -268,7 +268,7 @@ func readXlsxSharedStrings(file *zip.File) ([]string, bool, error) {
 			break
 		}
 		if err != nil {
-			return nil, false, fmt.Errorf("parse xlsx shared strings: %w", err)
+			return nil, false, fmt.Errorf("解析 xlsx 共享字符串失败：%w", err)
 		}
 		switch node := tok.(type) {
 		case xml.StartElement:
@@ -427,7 +427,7 @@ func readXlsxSheet(file *zip.File, shared []string, out *incomingTextBuilder) er
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("parse xlsx sheet: %w", err)
+			return fmt.Errorf("解析 xlsx 工作表失败：%w", err)
 		}
 		switch node := tok.(type) {
 		case xml.StartElement:

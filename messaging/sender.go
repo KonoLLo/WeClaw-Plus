@@ -43,18 +43,18 @@ func SendTypingState(ctx context.Context, client *ilink.Client, userID, contextT
 	// Get typing ticket
 	configResp, err := client.GetConfig(ctx, userID, contextToken)
 	if err != nil {
-		return fmt.Errorf("get config for typing: %w", err)
+		return fmt.Errorf("获取输入状态配置失败：%w", err)
 	}
 	if configResp.Ret != 0 {
-		return fmt.Errorf("get config failed: ret=%d errmsg=%s", configResp.Ret, configResp.ErrMsg)
+		return fmt.Errorf("获取配置失败：ret=%d，errmsg=%s", configResp.Ret, configResp.ErrMsg)
 	}
 	if configResp.TypingTicket == "" {
-		return fmt.Errorf("no typing_ticket returned from getconfig")
+		return fmt.Errorf("配置接口没有返回 typing_ticket")
 	}
 
 	// Send typing
 	if err := client.SendTyping(ctx, userID, configResp.TypingTicket, ilink.TypingStatusTyping); err != nil {
-		return fmt.Errorf("send typing: %w", err)
+		return fmt.Errorf("发送输入状态失败：%w", err)
 	}
 	cacheTypingTicket(userID, configResp.TypingTicket)
 
@@ -99,6 +99,10 @@ func invalidateCachedTypingTicket(userID string) {
 	typingTicketCache.Delete(userID)
 }
 
+func formatOutgoingText(text string) string {
+	return MarkdownToPlainText(wechatLines(sanitizeUserReply(text)))
+}
+
 // SendTextReply sends a text reply to a user through the iLink API.
 // If clientID is empty, a new one is generated.
 func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, clientID string) error {
@@ -108,12 +112,12 @@ func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, co
 	if contextToken == "" {
 		token, err := ilink.LoadContextToken(client.BotID(), toUserID)
 		if err != nil {
-			return fmt.Errorf("load context token: %w", err)
+			return fmt.Errorf("加载会话令牌失败：%w", err)
 		}
 		contextToken = token
 	}
 
-	filteredText := MarkdownToPlainText(text)
+	filteredText := formatOutgoingText(text)
 
 	req := buildSendMessageRequest(client, toUserID, contextToken, clientID, []ilink.MessageItem{
 		{
@@ -194,11 +198,11 @@ func buildSendMessageRequest(client *ilink.Client, toUserID, contextToken, clien
 func sendMessageRequest(ctx context.Context, client *ilink.Client, req *ilink.SendMessageRequest) error {
 	resp, err := client.SendMessage(ctx, req)
 	if err != nil {
-		return fmt.Errorf("send message: %w", err)
+		return fmt.Errorf("发送消息失败：%w", err)
 	}
 
 	if resp.Ret != 0 {
-		return fmt.Errorf("send message failed: ret=%d errmsg=%s", resp.Ret, resp.ErrMsg)
+		return fmt.Errorf("发送消息失败：ret=%d，errmsg=%s", resp.Ret, resp.ErrMsg)
 	}
 	rememberOutboundText(client, req, resp)
 	return nil

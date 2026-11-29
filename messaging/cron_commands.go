@@ -6,23 +6,24 @@ import (
 	"time"
 )
 
-const cronUsage = `Usage:
+const cronUsage = `用法：
   /cron list
-  /cron add "<name>" <schedule> "<message>"
-  /cron delete <id>
-  /cron enable <id>
-  /cron disable <id>
+  /cron add "<名称>" <时间规则> "<要执行的内容>"
+  /cron delete <编号>
+  /cron enable <编号>
+  /cron disable <编号>
 
-Schedule formats:
-  every:5m                    — run every 5 minutes
-  every:24h                   — run every 24 hours
-  at:2026-04-01T09:00:00      — one-shot at specific time
-  */30 * * * *                — cron expression (every 30 min)
-  0 9 * * 1-5                 — cron expression (weekdays 9am)`
+支持的定时规则：
+  every:5m                    — 每 5 分钟执行一次
+  every:24h                   — 每 24 小时执行一次
+  at:2026-04-01T09:00:00      — 在指定时间执行一次
+  */30 * * * *                — cron 表达式（每 30 分钟）
+  0 9 * * 1-5                 — cron 表达式（工作日 9 点）`
 
 // HandleCronCommand processes /cron subcommands.
-// userID is recorded on newly created jobs so results go back to the originating user.
-func HandleCronCommand(store *CronStore, text, userID string) string {
+// userID is the raw WeChat recipient and botID the account that created the
+// job, so a later tick can reply through the same bound account.
+func HandleCronCommand(store *CronStore, text, userID, botID string) string {
 	parts := strings.Fields(text)
 	if len(parts) < 2 {
 		return cronUsage
@@ -31,62 +32,62 @@ func HandleCronCommand(store *CronStore, text, userID string) string {
 
 	switch sub {
 	case "list":
-		return cronList(store)
+		return cronList(store, userID, botID)
 	case "add":
-		return cronAdd(store, text, userID)
+		return cronAdd(store, text, userID, botID)
 	case "delete", "del", "rm":
 		if len(parts) < 3 {
-			return "Usage: /cron delete <id>"
+			return "用法：/cron delete <编号>"
 		}
-		return cronDelete(store, parts[2])
+		return cronDelete(store, parts[2], userID, botID)
 	case "enable":
 		if len(parts) < 3 {
-			return "Usage: /cron enable <id>"
+			return "用法：/cron enable <编号>"
 		}
-		return cronSetEnabled(store, parts[2], true)
+		return cronSetEnabled(store, parts[2], userID, botID, true)
 	case "disable":
 		if len(parts) < 3 {
-			return "Usage: /cron disable <id>"
+			return "用法：/cron disable <编号>"
 		}
-		return cronSetEnabled(store, parts[2], false)
+		return cronSetEnabled(store, parts[2], userID, botID, false)
 	default:
 		return cronUsage
 	}
 }
 
-func cronList(store *CronStore) string {
-	jobs := store.List()
+func cronList(store *CronStore, userID, botID string) string {
+	jobs := store.ListOwned(userID, botID)
 	if len(jobs) == 0 {
-		return "No cron jobs configured."
+		return "还没有配置任何定时任务。"
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Cron Jobs (%d)\n\n", len(jobs)))
+	sb.WriteString(fmt.Sprintf("定时任务（%d 个）\n\n", len(jobs)))
 	for _, j := range jobs {
-		status := "enabled"
+		status := "已启用"
 		if !j.Enabled {
-			status = "disabled"
+			status = "已停用"
 		}
 		next := "—"
 		if !j.State.NextRunAt.IsZero() && j.Enabled {
 			next = j.State.NextRunAt.Format("01/02 15:04")
 		}
-		lastRun := "never"
+		lastRun := "从未运行"
 		if !j.State.LastRunAt.IsZero() {
 			lastRun = j.State.LastRunAt.Format("01/02 15:04")
 		}
 		sb.WriteString(fmt.Sprintf("[%s] %s (%s)\n", j.ID, j.Name, status))
-		sb.WriteString(fmt.Sprintf("  Schedule: %s\n", j.Schedule))
-		sb.WriteString(fmt.Sprintf("  Message: %s\n", truncateStr(j.Message, 60)))
-		sb.WriteString(fmt.Sprintf("  Next: %s | Last: %s | Runs: %d\n\n", next, lastRun, j.State.RunCount))
+		sb.WriteString(fmt.Sprintf("  时间规则：%s\n", j.Schedule))
+		sb.WriteString(fmt.Sprintf("  执行内容：%s\n", truncateStr(j.Message, 60)))
+		sb.WriteString(fmt.Sprintf("  下次运行：%s ｜ 上次运行：%s ｜ 已运行：%d 次\n\n", next, lastRun, j.State.RunCount))
 	}
 	return sb.String()
 }
 
 // cronAdd parses: /cron add "name" schedule "message"
-func cronAdd(store *CronStore, text, userID string) string {
+func cronAdd(store *CronStore, text, userID, botID string) string {
 	name, schedule, message, err := parseCronAddArgs(text)
 	if err != nil {
-		return fmt.Sprintf("Error: %v\n\n%s", err, cronUsage)
+		return fmt.Sprintf("出错了：%v\n\n%s", err, cronUsage)
 	}
 
 	job := CronJob{
@@ -95,6 +96,7 @@ func cronAdd(store *CronStore, text, userID string) string {
 		Schedule: schedule,
 		Message:  message,
 		UserID:   userID,
+		BotID:    botID,
 	}
 
 	if strings.HasPrefix(schedule, "at:") {
@@ -104,32 +106,32 @@ func cronAdd(store *CronStore, text, userID string) string {
 	parser := NewCronScheduler(nil, nil, "", nil)
 	next, err := parser.ComputeNextRun(schedule, time.Now())
 	if err != nil {
-		return fmt.Sprintf("Invalid schedule %q: %v", schedule, err)
+		return fmt.Sprintf("时间规则 %q 无效：%v", schedule, err)
 	}
 	job.State.NextRunAt = next
 
 	if err := store.Add(job); err != nil {
-		return fmt.Sprintf("Failed to add job: %v", err)
+		return fmt.Sprintf("添加定时任务失败：%v", err)
 	}
-	return fmt.Sprintf("Job %s added (next run: %s)", name, next.Format("01/02 15:04"))
+	return fmt.Sprintf("已添加定时任务「%s」（下次运行：%s）", name, next.Format("01/02 15:04"))
 }
 
-func cronDelete(store *CronStore, id string) string {
-	if err := store.Delete(id); err != nil {
-		return fmt.Sprintf("Error: %v", err)
+func cronDelete(store *CronStore, id, userID, botID string) string {
+	if err := store.DeleteOwned(id, userID, botID); err != nil {
+		return fmt.Sprintf("出错了：%v", err)
 	}
-	return fmt.Sprintf("Job %s deleted.", id)
+	return fmt.Sprintf("已删除定时任务 %s。", id)
 }
 
-func cronSetEnabled(store *CronStore, id string, enabled bool) string {
-	if err := store.SetEnabled(id, enabled); err != nil {
-		return fmt.Sprintf("Error: %v", err)
+func cronSetEnabled(store *CronStore, id, userID, botID string, enabled bool) string {
+	if err := store.SetEnabledOwned(id, userID, botID, enabled); err != nil {
+		return fmt.Sprintf("出错了：%v", err)
 	}
-	action := "enabled"
+	action := "已启用"
 	if !enabled {
-		action = "disabled"
+		action = "已停用"
 	}
-	return fmt.Sprintf("Job %s %s.", id, action)
+	return fmt.Sprintf("定时任务 %s %s。", id, action)
 }
 
 // parseCronAddArgs parses: /cron add "name" schedule "message"
@@ -138,31 +140,31 @@ func parseCronAddArgs(text string) (name, schedule, message string, err error) {
 
 	name, after, err = extractQuoted(after)
 	if err != nil {
-		return "", "", "", fmt.Errorf("name must be quoted: %w", err)
+		return "", "", "", fmt.Errorf("名称必须用双引号括起来：%w", err)
 	}
 
 	after = strings.TrimSpace(after)
 	if after == "" {
-		return "", "", "", fmt.Errorf("missing schedule and message")
+		return "", "", "", fmt.Errorf("缺少时间规则和执行内容")
 	}
 
 	lastQuote := strings.LastIndex(after, `"`)
 	if lastQuote <= 0 {
-		return "", "", "", fmt.Errorf("message must be quoted")
+		return "", "", "", fmt.Errorf("执行内容必须用双引号括起来")
 	}
 	secondLastQuote := strings.LastIndex(after[:lastQuote], `"`)
 	if secondLastQuote < 0 {
-		return "", "", "", fmt.Errorf("message must be quoted")
+		return "", "", "", fmt.Errorf("执行内容必须用双引号括起来")
 	}
 
 	schedule = strings.TrimSpace(after[:secondLastQuote])
 	message = after[secondLastQuote+1 : lastQuote]
 
 	if schedule == "" {
-		return "", "", "", fmt.Errorf("missing schedule")
+		return "", "", "", fmt.Errorf("缺少时间规则")
 	}
 	if message == "" {
-		return "", "", "", fmt.Errorf("missing message")
+		return "", "", "", fmt.Errorf("缺少执行内容")
 	}
 
 	return name, schedule, message, nil
@@ -171,11 +173,11 @@ func parseCronAddArgs(text string) (name, schedule, message string, err error) {
 func extractQuoted(s string) (quoted, rest string, err error) {
 	s = strings.TrimSpace(s)
 	if len(s) == 0 || s[0] != '"' {
-		return "", "", fmt.Errorf("expected opening quote")
+		return "", "", fmt.Errorf("缺少开头的双引号")
 	}
 	end := strings.Index(s[1:], `"`)
 	if end < 0 {
-		return "", "", fmt.Errorf("missing closing quote")
+		return "", "", fmt.Errorf("缺少结尾的双引号")
 	}
 	return s[1 : end+1], s[end+2:], nil
 }
@@ -184,5 +186,5 @@ func truncateStr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return s[:n] + "…"
 }

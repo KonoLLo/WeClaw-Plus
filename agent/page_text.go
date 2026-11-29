@@ -67,25 +67,15 @@ func fetchPageText(ctx context.Context, rawURL string, maxRunes int, allowPrivat
 		return "", errUnsafeURL
 	}
 	if !allowPrivate {
-		if err := checkPublicHost(ctx, u.Hostname()); err != nil {
+		if err := checkHostLiteral(u.Hostname()); err != nil {
 			return "", err
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, pageFetchTimeout)
 	defer cancel()
 
-	client := &http.Client{
-		Timeout: pageFetchTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("跳转次数太多")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return errUnsafeURL
-			}
-			return checkHostLiteral(req.URL.Hostname())
-		},
-	}
+	client := newPageHTTPClient(allowPrivate, net.DefaultResolver.LookupIPAddr)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", err
@@ -182,39 +172,134 @@ func truncateText(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-// checkPublicHost rejects localhost and hosts that resolve to private ranges.
-// DNS failures are left to the HTTP layer so the real error surfaces.
-func checkPublicHost(ctx context.Context, host string) error {
-	if host == "" {
-		return errUnsafeURL
+// pageResolver resolves and validates a host immediately before dialing. The
+// returned addresses are the exact ones used by net.Dialer, so a second DNS
+// lookup cannot substitute an unchecked address (DNS rebinding).
+type pageResolver struct {
+	allowPrivate bool
+	lookupIPAddr func(context.Context, string) ([]net.IPAddr, error)
+}
+
+func (r *pageResolver) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
 	}
 	host = strings.Trim(host, "[]")
-	if isLocalName(host) {
-		return errUnsafeURL
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateIP(ip) {
-			return errUnsafeURL
+	if !r.allowPrivate {
+		if err := checkHostLiteral(host); err != nil {
+			return nil, err
 		}
-		return nil
 	}
+
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		ips, err = r.LookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Dial only the validated addresses. Racing them preserves the default
+	// dialer's fallback behavior without ever performing another DNS lookup.
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan dialResult, len(ips))
+	dialer := &net.Dialer{Timeout: pageFetchTimeout, KeepAlive: 30 * time.Second}
+	for _, ip := range ips {
+		go func(ip net.IP) {
+			conn, err := dialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			results <- dialResult{conn: conn, err: err}
+		}(ip)
+	}
+
+	remaining := len(ips)
+	var lastErr error
+	for ; remaining > 0; remaining-- {
+		result := <-results
+		if result.err == nil {
+			cancel()
+			for i := 1; i < remaining; i++ {
+				extra := <-results
+				if extra.conn != nil {
+					extra.conn.Close()
+				}
+			}
+			return result.conn, nil
+		}
+		lastErr = result.err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ctx.Err()
+}
+
+func (r *pageResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	if !r.allowPrivate {
+		if err := checkHostLiteral(host); err != nil {
+			return nil, err
+		}
+	}
+	// Keep the DNS lookup bounded independently of the overall page timeout.
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(lctx, host)
+	addrs, err := r.lookupIPAddr(lctx, host)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	for _, a := range ips {
-		if isPrivateIP(a.IP) {
-			return errUnsafeURL
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("DNS 查询未返回地址：%s", host)
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		if addr.IP == nil || (!r.allowPrivate && isPrivateIP(addr.IP)) {
+			return nil, errUnsafeURL
 		}
+		ips = append(ips, addr.IP)
 	}
-	return nil
+	return ips, nil
+}
+
+func newPageHTTPClient(allowPrivate bool, lookupIPAddr func(context.Context, string) ([]net.IPAddr, error)) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// A proxy would resolve the target itself, bypassing the pinned resolver.
+	transport.Proxy = nil
+	transport.DialContext = (&pageResolver{
+		allowPrivate: allowPrivate,
+		lookupIPAddr: lookupIPAddr,
+	}).DialContext
+	return &http.Client{
+		Timeout:   pageFetchTimeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("跳转次数太多")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errUnsafeURL
+			}
+			if !allowPrivate {
+				if err := checkHostLiteral(req.URL.Hostname()); err != nil {
+					return err
+				}
+			}
+			// Hostnames are resolved, validated and pinned by DialContext for
+			// every new connection, including every redirect hop.
+			return nil
+		},
+	}
 }
 
 func checkHostLiteral(host string) error {
 	host = strings.Trim(host, "[]")
-	if isLocalName(host) {
+	if host == "" || isLocalName(host) {
 		return errUnsafeURL
 	}
 	if ip := net.ParseIP(host); ip != nil && isPrivateIP(ip) {

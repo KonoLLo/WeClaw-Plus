@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -125,13 +126,34 @@ func TestServerShellRunsConfirmedCommand(t *testing.T) {
 	}
 }
 
+func TestServerShellPendingQueueKeepsEveryCommand(t *testing.T) {
+	defer ClearShellPending("u-queue")
+	stageShellPending("u-queue", "rm -rf ./one")
+	stageShellPending("u-queue", "rm -rf ./two")
+	commands, _, ok := PeekShellPendingCommands("u-queue")
+	if !ok || len(commands) != 2 || commands[0] != "rm -rf ./one" || commands[1] != "rm -rf ./two" {
+		t.Fatalf("pending queue = %q ok=%v", commands, ok)
+	}
+	first, ok := TakeShellPending("u-queue")
+	if !ok || first != "rm -rf ./one" {
+		t.Fatalf("first = %q ok=%v", first, ok)
+	}
+	second, ok := TakeShellPending("u-queue")
+	if !ok || second != "rm -rf ./two" {
+		t.Fatalf("second = %q ok=%v", second, ok)
+	}
+	if _, ok := TakeShellPending("u-queue"); ok {
+		t.Fatal("queue should be empty")
+	}
+}
+
 func TestServerShellStagedCommandExpires(t *testing.T) {
 	defer ClearShellPending("u-expire")
 	stageShellPending("u-expire", "rm -rf ./old")
 	shellPendingStore.Lock()
-	item := shellPendingStore.items["u-expire"]
-	item.CreatedAt = time.Now().Add(-pendingShellTTL - time.Minute)
-	shellPendingStore.items["u-expire"] = item
+	items := shellPendingStore.items["u-expire"]
+	items[0].CreatedAt = time.Now().Add(-pendingShellTTL - time.Minute)
+	shellPendingStore.items["u-expire"] = items
 	shellPendingStore.Unlock()
 
 	if _, ok := TakeShellPending("u-expire"); ok {
@@ -150,6 +172,11 @@ func TestServerShellRefusesProtectedTargets(t *testing.T) {
 		"systemctl disable sing-box",
 		"pkill -f weclaw",
 		"truncate -s 0 /var/lib/mysql/ibdata1",
+		"sed -i 's/a/b/' /opt/qzsz/config.txt",
+		"find /opt/qzsz -delete",
+		"cp /tmp/new /opt/qzsz/config.txt",
+		"tee /opt/qzsz/config.txt",
+		"rm -rf /opt/./qzsz",
 	} {
 		if _, err := sh.RunFor(context.Background(), "u-protect", command); err == nil || !strings.Contains(err.Error(), "受保护") {
 			t.Fatalf("command %q was not refused: %v", command, err)
@@ -157,6 +184,27 @@ func TestServerShellRefusesProtectedTargets(t *testing.T) {
 	}
 	if _, ok := TakeShellPending("u-protect"); ok {
 		t.Fatal("protected commands must never be staged")
+	}
+}
+
+func TestServerShellRejectsWholeHostDeletion(t *testing.T) {
+	sh := NewServerShell(0, 0)
+	if _, err := sh.RunFor(context.Background(), "u-host", "find / -delete"); err == nil || !strings.Contains(err.Error(), "安全策略") {
+		t.Fatalf("whole-host deletion was not refused: %v", err)
+	}
+}
+
+func TestServerShellRejectsCredentialReads(t *testing.T) {
+	sh := NewServerShell(0, 0)
+	for _, command := range []string{
+		"cat /root/.weclaw/config.json",
+		"cat /root/./.weclaw/config.json",
+		"ls ~/.weclaw/accounts",
+		"cat /proc/1/environ",
+	} {
+		if _, err := sh.RunFor(context.Background(), "u-secret", command); err == nil || !strings.Contains(err.Error(), "凭据") {
+			t.Fatalf("credential read %q was not refused: %v", command, err)
+		}
 	}
 }
 
@@ -177,6 +225,90 @@ func TestServerShellTimeout(t *testing.T) {
 	}
 	if _, err := sh.Run(context.Background(), command); err == nil || !strings.Contains(err.Error(), "超时") {
 		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
+func TestServerShellQuotaGateRejectsBeforeStartingProcess(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "marker.txt")
+	command := `printf created > "` + marker + `"`
+	if runtime.GOOS == "windows" {
+		command = `echo created > "` + marker + `"`
+	}
+	calls := 0
+	sh := NewServerShell(0, 0)
+	sh.QuotaChecker = func(userID string) error {
+		calls++
+		if userID != "account:7/user:owner" {
+			t.Fatalf("quota userID=%q", userID)
+		}
+		return errors.New("账号配额不足")
+	}
+	ctx := WithQuotaUserID(context.Background(), "account:7/user:owner")
+	if _, err := sh.RunFor(ctx, "conversation", command); err == nil || !strings.Contains(err.Error(), "磁盘配额不足/数据盘预留不足") {
+		t.Fatalf("quota error=%v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("quota calls=%d, want 1", calls)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("rejected command created a file: %v", err)
+	}
+}
+
+func TestServerShellQuotaGateReportsPostExecutionExceeded(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "marker.txt")
+	command := `printf created > "` + marker + `"`
+	if runtime.GOOS == "windows" {
+		command = `echo created > "` + marker + `"`
+	}
+	calls := 0
+	sh := NewServerShell(0, 0)
+	sh.QuotaChecker = func(string) error {
+		calls++
+		if calls == 2 {
+			return errors.New("数据盘预留空间不足")
+		}
+		return nil
+	}
+	out, err := sh.RunFor(context.Background(), "account:7/user:owner", command)
+	if err == nil || !strings.Contains(err.Error(), "磁盘配额不足/数据盘预留不足") {
+		t.Fatalf("post-execution quota error=%v out=%q", err, out)
+	}
+	if calls != 2 {
+		t.Fatalf("quota calls=%d, want pre and post checks", calls)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("test command did not run: %v", err)
+	}
+}
+
+func TestServerShellQuotaGateAllowsNormalCommand(t *testing.T) {
+	calls := 0
+	sh := NewServerShell(0, 0)
+	sh.QuotaChecker = func(string) error {
+		calls++
+		return nil
+	}
+	command := `printf hello`
+	if runtime.GOOS == "windows" {
+		command = `echo hello`
+	}
+	out, err := sh.RunFor(context.Background(), "account:7/user:owner", command)
+	if err != nil || !strings.Contains(out, "hello") || calls != 2 {
+		t.Fatalf("out=%q err=%v quota calls=%d", out, err, calls)
+	}
+}
+
+func TestServerShellQuotaGateDoesNotStageRejectedCommand(t *testing.T) {
+	defer ClearShellPending("account:7/user:owner")
+	sh := NewServerShell(0, 0)
+	sh.QuotaChecker = func(string) error { return errors.New("账号配额不足") }
+	dir := t.TempDir()
+	if _, err := sh.RunFor(context.Background(), "account:7/user:owner", removeDirCommand(dir)); err == nil {
+		t.Fatal("expected quota rejection")
+	}
+	if _, _, ok := PeekShellPending("account:7/user:owner"); ok {
+		t.Fatal("quota-rejected command was staged")
 	}
 }
 

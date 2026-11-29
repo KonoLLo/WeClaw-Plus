@@ -21,6 +21,30 @@ func testMonitor(t *testing.T) *Monitor {
 	}
 }
 
+func TestMonitorWorkerExitsWhenIdle(t *testing.T) {
+	oldTTL := monitorWorkerIdleTTL
+	monitorWorkerIdleTTL = 10 * time.Millisecond
+	defer func() { monitorWorkerIdleTTL = oldTTL }()
+	m := testMonitor(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.ensureWorker(ctx, "idle-user")
+	deadline := time.Now().Add(time.Second)
+	for {
+		m.workerMu.Lock()
+		_, exists := m.workers["idle-user"]
+		m.workerMu.Unlock()
+		if !exists || time.Now().After(deadline) {
+			if exists {
+				t.Fatal("idle worker was not reclaimed")
+			}
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	m.workerWG.Wait()
+}
+
 func textMessage(id int64, user, text string) WeixinMessage {
 	return WeixinMessage{
 		MessageID:    id,
@@ -31,6 +55,16 @@ func textMessage(id int64, user, text string) WeixinMessage {
 			Type:     ItemTypeText,
 			TextItem: &TextItem{Text: text},
 		}},
+	}
+}
+
+func imageMessage(id int64, user string) WeixinMessage {
+	return WeixinMessage{
+		MessageID:    id,
+		FromUserID:   user,
+		MessageType:  MessageTypeUser,
+		MessageState: MessageStateFinish,
+		ItemList:     []MessageItem{{Type: ItemTypeImage, ImageItem: &ImageItem{}}},
 	}
 }
 
@@ -98,10 +132,12 @@ func TestAcceptMessagesPersistsAndDeduplicates(t *testing.T) {
 
 func TestTryTakeBatchWaitsForDebounceAndMerges(t *testing.T) {
 	oldDebounce := inboundDebounceMS.Load()
+	oldAttachment := inboundAttachmentDebounce.Load()
 	oldMax := inboundMaxBatch.Load()
-	ConfigureInbound(40, 8)
+	ConfigureInbound(40, 8, 5_000)
 	defer func() {
 		inboundDebounceMS.Store(oldDebounce)
+		inboundAttachmentDebounce.Store(oldAttachment)
 		inboundMaxBatch.Store(oldMax)
 	}()
 
@@ -131,12 +167,43 @@ func TestTryTakeBatchWaitsForDebounceAndMerges(t *testing.T) {
 	}
 }
 
-func TestCommandBypassesDebounce(t *testing.T) {
+func TestImageWaitsForFollowUpText(t *testing.T) {
 	oldDebounce := inboundDebounceMS.Load()
+	oldAttachment := inboundAttachmentDebounce.Load()
 	oldMax := inboundMaxBatch.Load()
-	ConfigureInbound(5_000, 8)
+	ConfigureInbound(40, 8, 5_000)
 	defer func() {
 		inboundDebounceMS.Store(oldDebounce)
+		inboundAttachmentDebounce.Store(oldAttachment)
+		inboundMaxBatch.Store(oldMax)
+	}()
+
+	m := testMonitor(t)
+	m.pending["user-a"] = []pendingMessage{{Message: imageMessage(50, "user-a"), ArrivedAt: time.Now().UnixMilli()}}
+	if _, result, wait := m.tryTakeBatch("user-a"); result != batchWait || wait < 4*time.Second {
+		t.Fatalf("image-only result=%v wait=%s, want attachment grace window", result, wait)
+	}
+
+	m.pending["user-a"][0].ArrivedAt = time.Now().Add(-5 * time.Second).UnixMilli()
+	m.pending["user-a"] = append(m.pending["user-a"], pendingMessage{Message: textMessage(51, "user-a", "这是什么"), ArrivedAt: time.Now().UnixMilli()})
+	if _, result, wait := m.tryTakeBatch("user-a"); result != batchWait || wait > 100*time.Millisecond {
+		t.Fatalf("image+text result=%v wait=%s, want normal debounce", result, wait)
+	}
+	time.Sleep(60 * time.Millisecond)
+	batch, result, _ := m.tryTakeBatch("user-a")
+	if result != batchReady || len(batch.Messages) != 2 {
+		t.Fatalf("merged batch result=%v messages=%d", result, len(batch.Messages))
+	}
+}
+
+func TestCommandBypassesDebounce(t *testing.T) {
+	oldDebounce := inboundDebounceMS.Load()
+	oldAttachment := inboundAttachmentDebounce.Load()
+	oldMax := inboundMaxBatch.Load()
+	ConfigureInbound(5_000, 8, 5_000)
+	defer func() {
+		inboundDebounceMS.Store(oldDebounce)
+		inboundAttachmentDebounce.Store(oldAttachment)
 		inboundMaxBatch.Store(oldMax)
 	}()
 

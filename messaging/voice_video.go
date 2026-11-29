@@ -72,6 +72,6 @@ func AudioToVideo(ctx context.Context, mp3Path, outPath string) error {
 	return os.Rename(tmp, outPath)
 }
 
-func LastVoiceVideoPath() string {
-	return filepath.Join(lastVoiceDir(), "voice.mp4")
+func LastVoiceVideoPath(userID string) string {
+	return filepath.Join(lastVoiceDir(userID), "voice.mp4")
 }

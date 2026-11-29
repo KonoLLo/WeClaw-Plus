@@ -48,7 +48,7 @@ func runConsoleMode() {
 func printWelcome() {
 	path, _ := config.ConfigPath()
 	fmt.Println("============================================================")
-	fmt.Printf("  WeClaw · 定制版  %s\n", rootCmd.Version)
+	fmt.Printf("  WeClaw·Plus  %s\n", rootCmd.Version)
 	fmt.Println("============================================================")
 	fmt.Printf("配置文件：%s\n", path)
 	fmt.Println()

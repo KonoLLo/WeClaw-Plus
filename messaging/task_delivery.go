@@ -1,0 +1,123 @@
+package messaging
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+
+	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/store"
+)
+
+const (
+	taskDeliveryPending = "pending"
+	taskDeliverySent    = "sent"
+	taskDeliveryFailed  = "failed"
+)
+
+type taskDeliveryResult struct {
+	Text        string   `json:"text,omitempty"`
+	MediaURL    string   `json:"media_url,omitempty"`
+	MediaPath   string   `json:"media_path,omitempty"`
+	Attachments []string `json:"attachments,omitempty"`
+	ImageURLs   []string `json:"image_urls,omitempty"`
+}
+
+func deliverTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult) error {
+	payload, _ := json.Marshal(result)
+	if center != nil && taskID != "" {
+		if err := center.SetDelivery(userID, taskID, taskDeliveryPending, string(payload), ""); err != nil {
+			return err
+		}
+	}
+	return deliverTaskResultPayload(ctx, center, client, toUserID, contextToken, clientID, userID, taskID, result)
+}
+
+func deliverTaskResultPayload(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult) error {
+	payload, _ := json.Marshal(result)
+	sendErr := deliverTaskResultParts(result,
+		func() error {
+			return SendTextReply(ctx, client, toUserID, sanitizeUserReply(result.Text), contextToken, clientID)
+		},
+		func(path string) error { return SendMediaFromPath(ctx, client, toUserID, path, contextToken) },
+		func(url string) error { return SendMediaFromURL(ctx, client, toUserID, url, contextToken) },
+	)
+	if center != nil && taskID != "" {
+		status, deliveryErr := taskDeliverySent, ""
+		if sendErr != nil {
+			status, deliveryErr = taskDeliveryFailed, sendErr.Error()
+		}
+		if err := center.SetDelivery(userID, taskID, status, string(payload), deliveryErr); err != nil {
+			return err
+		}
+	}
+	return sendErr
+}
+
+func deliverTaskResultParts(result taskDeliveryResult, sendText func() error, sendPath func(string) error, sendURL func(string) error) error {
+	var failures []error
+	for i, path := range result.Attachments {
+		if err := sendPath(path); err != nil {
+			failures = append(failures, fmt.Errorf("附件%d：%w", i+1, err))
+		}
+	}
+	for i, imageURL := range result.ImageURLs {
+		if err := sendURL(imageURL); err != nil {
+			failures = append(failures, fmt.Errorf("图片%d：%w", i+1, err))
+		}
+	}
+	if result.MediaURL != "" {
+		if err := sendURL(result.MediaURL); err != nil {
+			failures = append(failures, fmt.Errorf("媒体：%w", err))
+		}
+	} else if result.MediaPath != "" {
+		if err := sendPath(result.MediaPath); err != nil {
+			failures = append(failures, fmt.Errorf("媒体：%w", err))
+		}
+	}
+	if result.Text != "" {
+		if err := sendText(); err != nil {
+			failures = append(failures, fmt.Errorf("文本：%w", err))
+		}
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	messages := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		messages = append(messages, failure.Error())
+	}
+	return errors.New(strings.Join(messages, "；"))
+}
+
+func (h *Handler) deliverChatTaskResult(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID, taskID string) {
+	if taskID == "" || h.taskCenter == nil {
+		_ = h.sendReplyWithMedia(ctx, client, msg, agentName, reply, clientID)
+		return
+	}
+	userID := h.dataUser(msg.FromUserID)
+	roots := h.allowedAttachmentRoots(agentName, userID)
+	attachments := make([]string, 0)
+	for _, path := range extractLocalAttachmentPaths(reply) {
+		if isAllowedAttachmentPath(path, roots) {
+			attachments = append(attachments, path)
+		}
+	}
+	if err := deliverTaskResult(ctx, h.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
+		Text: reply, Attachments: attachments, ImageURLs: ExtractImageURLs(reply),
+	}); err != nil {
+		log.Printf("[handler] chat result delivery failed for %s: %v", msg.FromUserID, err)
+		_ = SendTextReply(ctx, client, msg.FromUserID, "结果未全部投递，可用 /jobs 查看或补发。", msg.ContextToken, clientID)
+	}
+}
+
+func resendTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string) error {
+	var result taskDeliveryResult
+	if err := json.Unmarshal([]byte(task.Result), &result); err != nil {
+		return fmt.Errorf("任务结果已损坏，无法补发")
+	}
+	return deliverTaskResultPayload(ctx, center, client, msg.FromUserID, msg.ContextToken, clientID, task.UserID, task.ID, result)
+}

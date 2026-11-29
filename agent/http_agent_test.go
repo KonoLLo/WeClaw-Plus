@@ -12,6 +12,51 @@ import (
 	"time"
 )
 
+func TestCompleteWithToolsFailClosedWhenProviderRejectsTools(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"tools unsupported"}}`))
+	}))
+	defer server.Close()
+	ag := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test", Shell: NewServerShell(0, 0), FailClosedOnToolError: true})
+	_, err := ag.completeWithToolsLimit(context.Background(), "u1", []ChatMessage{{Role: "user", Content: "test"}}, 3)
+	if err == nil || !strings.Contains(err.Error(), "拒绝工具调用") {
+		t.Fatalf("err=%v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d, want 1", calls)
+	}
+}
+
+func TestCompleteWithToolsNormalChatFallsBack(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Tools) > 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"tools unsupported"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"done"}}]}`))
+	}))
+	defer server.Close()
+	ag := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test", Shell: NewServerShell(0, 0)})
+	reply, err := ag.completeWithToolsLimit(context.Background(), "u1", []ChatMessage{{Role: "user", Content: "test"}}, 3)
+	if err != nil || reply != "done" {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls=%d, want 2", calls)
+	}
+}
+
 func TestHTTPAgentChatWithAttachmentsUsesNativeMediaContent(t *testing.T) {
 	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M3"} {
 		t.Run(model, func(t *testing.T) {
@@ -344,6 +389,10 @@ func TestHTTPAgentToolLoopStagesConfirmationCommand(t *testing.T) {
 	}
 	if out, _ := last.Content.(string); !strings.Contains(out, "用户本人确认") {
 		t.Fatalf("tool output = %v, want a confirmation request", last.Content)
+	}
+	report, ok := ag.TakeToolReport("u-confirm")
+	if !ok || report.Requested != 1 || report.Staged != 1 || report.Executed != 0 {
+		t.Fatalf("tool report = %+v ok=%v, want one staged command", report, ok)
 	}
 	command, ok := TakeShellPending("u-confirm")
 	if !ok || command != "rm -rf ./build-cache" {

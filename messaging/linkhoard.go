@@ -65,7 +65,7 @@ func FetchLinkMetadata(ctx context.Context, rawURL string) (*LinkMetadata, error
 
 	doc, err := html.Parse(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("parse HTML: %w", err)
+		return nil, fmt.Errorf("解析网页失败：%w", err)
 	}
 
 	meta := &LinkMetadata{}
@@ -207,7 +207,7 @@ func FetchViaJina(ctx context.Context, rawURL string) (*LinkMetadata, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Jina HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("Jina 返回 HTTP %d", resp.StatusCode)
 	}
 
 	meta := &LinkMetadata{}
@@ -240,7 +240,7 @@ func FetchViaJina(ctx context.Context, rawURL string) (*LinkMetadata, error) {
 
 	// Check for Jina failure (CAPTCHA, empty content)
 	if meta.Body == "" || strings.Contains(meta.Body, "环境异常") || strings.Contains(meta.Body, "CAPTCHA") {
-		return nil, fmt.Errorf("Jina returned empty or blocked content")
+		return nil, fmt.Errorf("Jina 返回了空内容或被拦截")
 	}
 
 	return meta, nil
@@ -263,12 +263,12 @@ func SaveLinkToLinkhoard(ctx context.Context, saveDir, rawURL string) (string, e
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("fetch failed: %w", err)
+		return "", fmt.Errorf("抓取失败：%w", err)
 	}
 
 	// Ensure save directory exists
 	if err := os.MkdirAll(saveDir, 0o755); err != nil {
-		return "", fmt.Errorf("create dir: %w", err)
+		return "", fmt.Errorf("创建目录失败：%w", err)
 	}
 
 	// Build frontmatter
@@ -310,7 +310,7 @@ func SaveLinkToLinkhoard(ctx context.Context, saveDir, rawURL string) (string, e
 	// Write markdown file
 	filePath := filepath.Join(saveDir, title+".md")
 	if err := os.WriteFile(filePath, []byte(sb.String()), 0o644); err != nil {
-		return "", fmt.Errorf("write file: %w", err)
+		return "", fmt.Errorf("写入文件失败：%w", err)
 	}
 
 	// Write sidecar

@@ -2,17 +2,25 @@ package messaging
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"os/user"
+	"path"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/account"
+	"github.com/fastclaw-ai/weclaw/internal/storage"
+	"github.com/fastclaw-ai/weclaw/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -32,40 +40,127 @@ type AgentMeta struct {
 
 // Handler processes incoming WeChat messages and dispatches replies.
 type Handler struct {
-	mu             sync.RWMutex
-	defaultName    string
-	agents         map[string]agent.Agent // name -> running agent
-	agentMetas     []AgentMeta            // all configured agents (for /status)
-	agentWorkDirs  map[string]string      // agent name -> configured/runtime cwd
-	customAliases  map[string]string      // custom alias -> agent name (from config)
-	factory        AgentFactory
-	saveDefault    SaveDefaultFunc
-	contextTokens  sync.Map        // map[userID]contextToken
-	saveDir        string          // directory to save images/files to
-	seenMsgs       sync.Map        // map[int64]time.Time — dedup by message_id
-	pendingFiles   sync.Map        // map[userID]pendingIncomingFile — last upload waiting for a question
-	cronStore      *CronStore      // cron job store (nil if not configured)
-	memoryStore    *MemoryStore    // long-term per-user notes (nil = disabled)
-	memoryLearn    *memoryLearner  // background chat-memory extractor (nil = disabled)
-	allowedUsers   []string        // when non-empty, only these WeChat user IDs are served
-	imageGen       *agent.ImageGen // text-to-image generator (nil = /图 disabled)
-	videoGen       *agent.VideoGen // text-to-video generator (nil = /视频 disabled)
-	webSearch      agent.Searcher  // search pool (nil = disabled)
-	autoSearchMu   sync.RWMutex
-	autoSearch     bool              // search the web before normal replies
-	saveAutoSearch func(bool) error  // persist /se on|off to config (nil = runtime only)
-	tts            *agent.TTS        // edge-tts client (nil = voice disabled)
-	workspace      *WorkspaceManager // per-user code workspace (nil = disabled)
+	mu              sync.RWMutex
+	accountID       int64
+	policy          AccountPolicy
+	policySet       bool
+	policyLoader    func() (AccountPolicy, bool)
+	defaultName     string
+	agents          map[string]agent.Agent // name -> running agent
+	agentMetas      []AgentMeta            // all configured agents (for /status)
+	agentWorkDirs   map[string]string      // agent name -> configured/runtime cwd
+	customAliases   map[string]string      // custom alias -> agent name (from config)
+	factory         AgentFactory
+	saveDefault     SaveDefaultFunc
+	getPersona      func() string
+	savePersona     func(string) error
+	contextTokens   sync.Map     // map[raw wechat user id]contextToken
+	saveDir         string       // directory to save images/files to
+	seenMsgs        sync.Map     // map[int64]time.Time — dedup by message_id
+	pendingFiles    sync.Map     // map[userID]pendingIncomingFile — last upload waiting for a question
+	incomingBarrier sync.Map     // map[userID]time.Time — ignore older uploads after image/video
+	cronStore       *CronStore   // cron job store (nil if not configured)
+	memoryStore     *MemoryStore // long-term per-user notes (nil = disabled)
+	knowledge       *KnowledgeManager
+	artifacts       *ArtifactManager
+	storage         *storage.Manager
+	memoryLearn     *memoryLearner  // background chat-memory extractor (nil = disabled)
+	allowedUsers    []string        // empty denies everyone; only explicitly bound WeChat IDs are served
+	imageGen        *agent.ImageGen // text-to-image generator (nil = /图 disabled)
+	videoGen        *agent.VideoGen // text-to-video generator (nil = /视频 disabled)
+	videoAnalyzer   agent.VideoAnalyzer
+	webSearch       agent.Searcher // search pool (nil = disabled)
+	autoSearchMu    sync.RWMutex
+	autoSearch      bool             // search the web before normal replies
+	saveAutoSearch  func(bool) error // persist /se on|off to config (nil = runtime only)
+	tts             *agent.TTS       // edge-tts client (nil = voice disabled)
+	vibe            *VibeManager
+	setup           *AccountSetup // /setup provider wizard (nil = disabled)
+	accountStore    *store.DB
+	setupDrafts     sync.Map // map[scoped user id]*setupDraft
+	setupMu         sync.Mutex
+	loginMu         sync.Mutex
+	accountLogin    *accountLoginState
+	loginCallbacks  *AccountLoginCallbacks
 
 	tasksMu sync.Mutex
 	tasks   map[string]map[uint64]runningTask
 	taskSeq uint64
+
+	taskCenter  *TaskCenter
+	checkpoints *CheckpointManager
+	usage       *store.DB
+}
+
+func (h *Handler) SetStorageManager(manager *storage.Manager) {
+	h.mu.Lock()
+	h.storage = manager
+	h.mu.Unlock()
+	if h.artifacts != nil {
+		h.artifacts.SetStorageManager(manager)
+	}
+	setDefaultOfficeStorageManager(manager)
+	agent.SetDefaultShellQuotaChecker(func(userID string) error {
+		if manager == nil {
+			return nil
+		}
+		accountID, _, err := store.ParseScopedUserID(userID)
+		if err != nil {
+			return err
+		}
+		return manager.CheckWrite(accountID, 0)
+	})
+}
+
+func (h *Handler) StorageManager() *storage.Manager {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.storage
+}
+
+func (h *Handler) CheckStorageWrite(accountID int64, bytes int64) error {
+	manager := h.StorageManager()
+	if manager == nil {
+		return nil
+	}
+	return manager.CheckWrite(accountID, bytes)
 }
 
 // ContextTokens exposes the per-user context-token cache (used by the
 // outbound API so proactive pushes carry the token iLink requires).
 func (h *Handler) ContextTokens() *sync.Map {
 	return &h.contextTokens
+}
+
+func (h *Handler) SetAccountID(accountID int64) {
+	h.mu.Lock()
+	h.accountID = accountID
+	h.mu.Unlock()
+}
+
+func (h *Handler) SetPersona(get func() string, save func(string) error) {
+	h.mu.Lock()
+	h.getPersona = get
+	h.savePersona = save
+	h.mu.Unlock()
+}
+
+func (h *Handler) AccountID() int64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.accountID
+}
+
+// dataUser namespaces all persistent and in-memory conversation state by the
+// bound bot account. Replies still address the original WeChat user ID.
+func (h *Handler) dataUser(rawUserID string) string {
+	h.mu.RLock()
+	accountID := h.accountID
+	h.mu.RUnlock()
+	if accountID <= 0 || rawUserID == "" {
+		return rawUserID
+	}
+	return store.ScopedUserID(accountID, rawUserID)
 }
 
 func (h *Handler) defaultAgentUsesNativeCommands() bool {
@@ -102,7 +197,7 @@ func (h *Handler) shouldBypassBridgeCommand(trimmed string) bool {
 	}
 
 	switch trimmed {
-	case "/info", "/help", "/new", "/clear":
+	case "/status", "/help", "/new":
 		return true
 	default:
 		return false
@@ -121,8 +216,8 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 	}
 }
 
-// SetAllowedUsers restricts which WeChat users are served. An empty list keeps
-// the upstream behaviour of serving anyone, so existing installs are unaffected.
+// SetAllowedUsers restricts service to explicitly bound WeChat users. An empty
+// list denies everyone; startup must bind the account owner before serving.
 func (h *Handler) SetAllowedUsers(users []string) { h.allowedUsers = users }
 
 // SetImageGen enables /图 and the drawing keywords. Nil leaves them off.
@@ -153,9 +248,6 @@ func (h *Handler) autoSearchEnabled() bool {
 // SetTTS enables /语音 and the voice keywords (nil = disabled).
 func (h *Handler) SetTTS(t *agent.TTS) { h.tts = t }
 
-// SetWorkspaceManager enables workspace commands (nil = disabled).
-func (h *Handler) SetWorkspaceManager(m *WorkspaceManager) { h.workspace = m }
-
 func (h *Handler) isAllowed(userID string) bool {
 	for _, u := range h.allowedUsers {
 		if u == userID {
@@ -178,6 +270,42 @@ func (h *Handler) SetCronStore(store *CronStore) {
 // SetMemoryStore enables /记住, /记忆 and /忘记.
 func (h *Handler) SetMemoryStore(store *MemoryStore) {
 	h.memoryStore = store
+}
+
+func (h *Handler) SetTaskCenter(center *TaskCenter) {
+	h.taskCenter = center
+}
+
+func (h *Handler) SetCheckpointManager(manager *CheckpointManager) {
+	h.checkpoints = manager
+}
+
+func (h *Handler) SetUsageStore(db *store.DB) {
+	h.usage = db
+}
+
+func (h *Handler) SetKnowledgeManager(manager *KnowledgeManager) {
+	h.knowledge = manager
+	h.mu.RLock()
+	agents := make([]agent.Agent, 0, len(h.agents))
+	for _, ag := range h.agents {
+		agents = append(agents, ag)
+	}
+	h.mu.RUnlock()
+	for _, ag := range agents {
+		h.attachKnowledgeTool(ag)
+	}
+}
+
+func (h *Handler) SetArtifactManager(manager *ArtifactManager) {
+	h.artifacts = manager
+	if manager != nil {
+		manager.SetStorageManager(h.StorageManager())
+	}
+}
+
+func (h *Handler) SetVideoAnalyzer(analyzer agent.VideoAnalyzer) {
+	h.videoAnalyzer = analyzer
 }
 
 // cleanSeenMsgs removes entries older than 5 minutes from the dedup cache.
@@ -220,10 +348,20 @@ func (h *Handler) SetAgentWorkDirs(workDirs map[string]string) {
 // the default when no default is set yet, or when the same agent name is still
 // the current default. This avoids background startup races from clobbering a
 // newer user-selected default.
+// SetDefaultName selects the agent to instantiate when it becomes ready.
+func (h *Handler) SetDefaultName(name string) {
+	h.mu.Lock()
+	if name = strings.TrimSpace(name); name != "" {
+		h.defaultName = name
+	}
+	h.mu.Unlock()
+}
+
 func (h *Handler) SetDefaultAgent(name string, ag agent.Agent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.agents[name] = ag
+	h.attachKnowledgeTool(ag)
 	if h.defaultName == "" || h.defaultName == name {
 		h.defaultName = name
 		log.Printf("[handler] default agent ready: %s (%s)", name, ag.Info())
@@ -240,12 +378,13 @@ func (h *Handler) getAgent(ctx context.Context, name string) (agent.Agent, error
 	ag, ok := h.agents[name]
 	h.mu.RUnlock()
 	if ok {
+		h.attachKnowledgeTool(ag)
 		return ag, nil
 	}
 
 	// Slow path: create on demand
 	if h.factory == nil {
-		return nil, fmt.Errorf("agent %q not found and no factory configured", name)
+		return nil, fmt.Errorf("找不到助手 %q，且未配置动态创建", name)
 	}
 
 	h.mu.Lock()
@@ -259,22 +398,39 @@ func (h *Handler) getAgent(ctx context.Context, name string) (agent.Agent, error
 	log.Printf("[handler] starting agent %q on demand...", name)
 	ag = h.factory(ctx, name)
 	if ag == nil {
-		return nil, fmt.Errorf("agent %q not available", name)
+		return nil, fmt.Errorf("助手 %q 不可用", name)
 	}
 
 	h.agents[name] = ag
+	h.attachKnowledgeTool(ag)
 	log.Printf("[handler] agent started on demand: %s (%s)", name, ag.Info())
 	return ag, nil
 }
 
-// getDefaultAgent returns the default agent (may be nil if not ready yet).
+// getDefaultAgent returns the default agent, creating it on demand when only a
+// name is configured. It returns nil if creation fails or the selection changed.
 func (h *Handler) getDefaultAgent() agent.Agent {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.defaultName == "" {
+	name := h.defaultName
+	ag := h.agents[name]
+	h.mu.RUnlock()
+	if ag != nil || name == "" || h.factory == nil {
+		return ag
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	created, err := h.getAgent(ctx, name)
+	if err != nil {
+		log.Printf("[handler] default agent %q unavailable: %v", name, err)
 		return nil
 	}
-	return h.agents[h.defaultName]
+	h.SetDefaultAgent(name, created)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.defaultName != name {
+		return nil
+	}
+	return h.agents[name]
 }
 
 // GetDefaultAgent returns the default agent (exported for cron/heartbeat).
@@ -409,7 +565,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 
 	// Serve only the owner list when configured; stay silent otherwise so an
 	// unlisted sender learns nothing about the bot.
-	if len(h.allowedUsers) > 0 && !h.isAllowed(msg.FromUserID) {
+	if !h.isAllowed(msg.FromUserID) {
 		log.Printf("[handler] ignored message from unlisted user %s", msg.FromUserID)
 		return
 	}
@@ -424,7 +580,11 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}
 
 	// Store context token for this user
+	userID := h.dataUser(msg.FromUserID)
 	if msg.ContextToken != "" {
+		// Keyed by the raw WeChat ID: the outbound API and cron sender look
+		// tokens up by recipient, which is a transport identity, not a
+		// conversation namespace.
 		h.contextTokens.Store(msg.FromUserID, msg.ContextToken)
 	}
 	if err := ilink.SaveContextToken(client.BotID(), msg.FromUserID, msg.ContextToken); err != nil {
@@ -441,7 +601,8 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 			log.Printf("[handler] voice transcription from %s: %q", msg.FromUserID, truncate(text, 80))
 		}
 	}
-	if strings.TrimSpace(text) != "" {
+	secretPending := h.setupSecretPending(userID)
+	if strings.TrimSpace(text) != "" && !secretPending {
 		rememberQuoteMessage(client.BotID(), msg.FromUserID, "inbound", text, quoteIDsForMessage(msg)...)
 	}
 	images := extractImages(msg)
@@ -470,12 +631,16 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}
 
-	log.Printf("[handler] received from %s: %q", msg.FromUserID, truncate(text, 80))
+	if secretPending {
+		log.Printf("[handler] received setup secret from %s (redacted)", msg.FromUserID)
+	} else {
+		log.Printf("[handler] received from %s: %q", msg.FromUserID, truncate(text, 80))
+	}
 
 	// Generate a clientID for this reply (used to correlate typing → finish)
 	clientID := NewClientID()
 
-	trimmed := strings.TrimSpace(text)
+	trimmed := normalizeBridgeCommand(strings.TrimSpace(text))
 
 	// The monitor normally delivers /stop out of band; this is the fallback for
 	// callers that invoke the handler directly.
@@ -489,32 +654,76 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.handleShellConfirmation(ctx, client, msg, trimmed, clientID) {
 		return
 	}
+	if h.handleFallbackCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleSetupCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleDiskCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleAccountsCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handlePersonaCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if feature := h.blockedFeature(trimmed); feature != "" {
+		h.replyDisabledFeature(ctx, client, msg, feature, clientID)
+		return
+	}
+	if h.vibe.HandleCommand(ctx, client, msg, trimmed, clientID, h.AccountID(), h.getDefaultAgent()) {
+		return
+	}
+	if h.handleArtifactSendRequest(ctx, client, msg, clientID) {
+		return
+	}
 
 	// Keep bridge-only commands like /cwd in WeClaw, but let Hermes own its
 	// native slash commands when Hermes is the active default agent.
 	if !h.shouldBypassBridgeCommand(trimmed) {
-		if trimmed == "/info" {
-			reply := h.buildStatus()
-			if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		if h.handleUsageCommand(ctx, client, msg, trimmed, clientID) {
+			return
+		}
+		if trimmed == "/status" {
+			reply := h.buildStatusWithContext(userID)
+			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 			return
-		} else if trimmed == "/help" {
-			reply := buildHelpText()
-			if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		} else if trimmed == "/help" || trimmed == "/help all" || trimmed == "/help cn" {
+			mode := "basic"
+			if trimmed == "/help all" {
+				mode = "all"
+			} else if trimmed == "/help cn" {
+				mode = "cn"
+			}
+			reply := h.buildAccountHelp(mode)
+			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 			return
-		} else if trimmed == "/new" || trimmed == "/clear" {
-			reply := h.resetDefaultSession(ctx, msg.FromUserID)
-			if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		} else if trimmed == "/new" {
+			reply := h.resetDefaultSession(ctx, userID)
+			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 			return
+		} else if trimmed == "/agent" || strings.HasPrefix(trimmed, "/agent ") {
+			if h.handleAgentCommand(ctx, client, msg, trimmed, clientID) {
+				return
+			}
 		}
 	}
 
+	if h.handleContextCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
 	if h.handleMemoryCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleKnowledgeCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
 	if h.handleReminderRequest(ctx, client, msg, trimmed, clientID) {
@@ -539,37 +748,43 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}
 	if _, ok := parseSearchEngineArgs(trimmed); ok {
 		reply := h.handleSearchEngineCommand(trimmed)
-		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send /se reply: %v", err)
 		}
 		return
 	}
 	if trimmed == "/mod" || strings.HasPrefix(trimmed, "/mod ") || strings.HasPrefix(trimmed, "/mod-") {
 		reply := h.handleModCommand(ctx, trimmed)
-		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send /mod reply: %v", err)
 		}
 		return
 	}
 	if strings.HasPrefix(trimmed, "/cwd") {
-		reply := h.handleCwd(ctx, msg.FromUserID, trimmed)
-		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		reply := h.handleCwd(ctx, userID, trimmed)
+		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
 		return
 	} else if strings.HasPrefix(trimmed, "/cron") {
 		if h.cronStore == nil {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "Cron is not configured.", msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, "定时任务功能尚未配置。", msg.ContextToken, clientID)
 			return
 		}
-		reply := HandleCronCommand(h.cronStore, trimmed, msg.FromUserID)
-		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		reply := HandleCronCommand(h.cronStore, trimmed, msg.FromUserID, client.BotID())
+		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send cron reply to %s: %v", msg.FromUserID, err)
 		}
 		return
 	}
 
-	if h.handleWorkspaceCommand(ctx, client, msg, trimmed, clientID) {
+	if h.handleUndoCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleJobsCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleArtifactsCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
 	if h.handleExportCommand(ctx, client, msg, trimmed, clientID) {
@@ -593,15 +808,15 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if message == "" {
 		if len(agentNames) == 1 && h.isKnownAgent(agentNames[0]) {
 			reply := h.switchDefault(ctx, agentNames[0])
-			if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 		} else if len(agentNames) == 1 && !h.isKnownAgent(agentNames[0]) {
 			// Unknown agent -> forward to default
 			h.sendToDefaultAgent(ctx, client, msg, text, clientID)
 		} else {
-			reply := "Usage: specify one agent to switch, or add a message to broadcast"
-			if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+			reply := "请一次只指定一个助手进行切换；如果要群发，请在后面加上消息内容"
+			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 		}
@@ -683,7 +898,23 @@ func (h *Handler) batchNeedsSequential(msgs []ilink.WeixinMessage) bool {
 		if findQuoteItem(msg) != nil || extractVideo(msg) != nil || extractFile(msg) != nil {
 			return true
 		}
-		if text := strings.TrimSpace(extractText(msg)); strings.HasPrefix(text, "/") || strings.HasPrefix(text, "@") {
+		text := strings.TrimSpace(extractText(msg))
+		if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "@") {
+			return true
+		}
+		if text == "" {
+			text = strings.TrimSpace(extractVoiceText(msg))
+		}
+		if _, ok := parseReminderRequest(text); ok {
+			return true
+		}
+		if _, ok := detectSearchRequest(text); ok {
+			return true
+		}
+		if _, ok := detectImageRequest(textWithoutSize(text)); ok {
+			return true
+		}
+		if _, ok := detectVideoRequest(textWithoutSize(text)); ok {
 			return true
 		}
 		for _, item := range msg.ItemList {
@@ -696,9 +927,15 @@ func (h *Handler) batchNeedsSequential(msgs []ilink.WeixinMessage) bool {
 }
 
 func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client, msgs []ilink.WeixinMessage) {
-	if len(h.allowedUsers) > 0 && !h.isAllowed(msgs[0].FromUserID) {
+	if !h.isAllowed(msgs[0].FromUserID) {
 		log.Printf("[handler] ignored merged messages from unlisted user %s", msgs[0].FromUserID)
 		return
+	}
+	for _, msg := range msgs {
+		if active, _ := h.setupDraftState(h.dataUser(msg.FromUserID)); active {
+			h.HandleMessage(ctx, client, msg)
+			return
+		}
 	}
 
 	clientID := NewClientID()
@@ -732,7 +969,7 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 			attachment, err := h.saveInboundImage(ctx, msg, img, h.mediaSaveDir())
 			if err != nil {
 				log.Printf("[handler] failed to save merged image from %s: %v", msg.FromUserID, err)
-				h.sendFailureNotice(ctx, client, anchor, fmt.Sprintf("Failed to save image: %v", err), clientID)
+				h.sendFailureNotice(ctx, client, anchor, fmt.Sprintf("图片保存失败：%v", err), clientID)
 				return
 			}
 			attachments = append(attachments, attachment)
@@ -743,9 +980,9 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 	mergedText := strings.Join(textParts, "\n\n")
 	if mergedText == "" {
 		if len(attachments) > 1 {
-			mergedText = "Please analyze the attached images."
+			mergedText = "请分析我发来的图片。"
 		} else {
-			mergedText = "Please analyze the attached image."
+			mergedText = "请分析我发来的图片。"
 		}
 	}
 	log.Printf("[handler] merged %d messages from %s: %q (%d image(s))", len(msgs), anchor.FromUserID, truncate(mergedText, 120), len(attachments))
@@ -761,23 +998,24 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 	h.mu.RUnlock()
 
 	var reply string
+	var taskID string
 	if ag := h.getDefaultAgent(); ag != nil {
 		var err error
-		reply, err = h.chatWithAgentAttachments(ctx, ag, client, anchor, mergedText, attachments)
+		reply, err, taskID = h.chatWithAgentAttachments(ctx, ag, client, anchor, mergedText, attachments)
 		if err != nil {
 			if canceledReply(err) {
 				log.Printf("[handler] merged turn canceled for %s", anchor.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("Error: %v", err)
+			reply = fmt.Sprintf("出错了：%v", err)
 		}
 	} else if len(attachments) > 0 {
-		reply = fmt.Sprintf("Saved image: %s", attachments[0].Path)
+		reply = fmt.Sprintf("图片已保存：%s", attachments[0].Path)
 	} else {
 		reply = "[echo] " + mergedText
 	}
 
-	h.sendReplyWithMedia(ctx, client, anchor, defaultName, reply, clientID)
+	h.deliverChatTaskResult(ctx, client, anchor, defaultName, reply, clientID, taskID)
 }
 
 // sendToDefaultAgent sends the message to the default agent and replies.
@@ -794,22 +1032,23 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 
 	ag := h.getDefaultAgent()
 	var reply string
+	var taskID string
 	if ag != nil {
 		var err error
-		reply, err = h.chatWithAgent(ctx, ag, client, msg, text)
+		reply, err, taskID = h.chatWithAgent(ctx, ag, client, msg, text)
 		if err != nil {
 			if canceledReply(err) {
 				log.Printf("[handler] turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("Error: %v", err)
+			reply = fmt.Sprintf("出错了：%v", err)
 		}
 	} else {
 		log.Printf("[handler] agent not ready, using echo mode for %s", msg.FromUserID)
 		reply = "[echo] " + text
 	}
 
-	h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
+	h.deliverChatTaskResult(ctx, client, msg, defaultName, reply, clientID, taskID)
 }
 
 // sendToNamedAgent sends the message to a specific agent and replies.
@@ -817,20 +1056,20 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 	ag, agErr := h.getAgent(ctx, name)
 	if agErr != nil {
 		log.Printf("[handler] agent %q not available: %v", name, agErr)
-		reply := fmt.Sprintf("Agent %q is not available: %v", name, agErr)
-		SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID)
+		reply := fmt.Sprintf("助手 %q 暂不可用：%v", name, agErr)
+		SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID)
 		return
 	}
 
-	reply, err := h.chatWithAgent(ctx, ag, client, msg, message)
+	reply, err, taskID := h.chatWithAgent(ctx, ag, client, msg, message)
 	if err != nil {
 		if canceledReply(err) {
 			log.Printf("[handler] turn canceled for %s (agent %s)", msg.FromUserID, name)
 			return
 		}
-		reply = fmt.Sprintf("Error: %v", err)
+		reply = fmt.Sprintf("出错了：%v", err)
 	}
-	h.sendReplyWithMedia(ctx, client, msg, name, reply, clientID)
+	h.deliverChatTaskResult(ctx, client, msg, name, reply, clientID, taskID)
 }
 
 // broadcastToAgents sends the message to multiple agents in parallel.
@@ -839,6 +1078,7 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 	type result struct {
 		name     string
 		reply    string
+		taskID   string
 		canceled bool
 	}
 
@@ -848,19 +1088,19 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		go func(n string) {
 			ag, err := h.getAgent(ctx, n)
 			if err != nil {
-				ch <- result{name: n, reply: fmt.Sprintf("Error: %v", err)}
+				ch <- result{name: n, reply: fmt.Sprintf("出错了：%v", err)}
 				return
 			}
-			reply, err := h.chatWithAgent(ctx, ag, client, msg, message)
+			reply, err, taskID := h.chatWithAgent(ctx, ag, client, msg, message)
 			if err != nil {
 				if canceledReply(err) {
 					ch <- result{name: n, canceled: true}
 					return
 				}
-				ch <- result{name: n, reply: fmt.Sprintf("Error: %v", err)}
+				ch <- result{name: n, reply: fmt.Sprintf("出错了：%v", err)}
 				return
 			}
-			ch <- result{name: n, reply: reply}
+			ch <- result{name: n, reply: reply, taskID: taskID}
 		}(name)
 	}
 
@@ -872,15 +1112,16 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		}
 		reply := fmt.Sprintf("[%s] %s", r.name, r.reply)
 		clientID := NewClientID()
-		h.sendReplyWithMedia(ctx, client, msg, r.name, reply, clientID)
+		h.deliverChatTaskResult(ctx, client, msg, r.name, reply, clientID, r.taskID)
 	}
 }
 
 // sendReplyWithMedia sends a text reply and any extracted image URLs.
-func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) {
+func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) error {
 	imageURLs := ExtractImageURLs(reply)
 	attachmentPaths := extractLocalAttachmentPaths(reply)
-	allowedRoots := h.allowedAttachmentRoots(agentName, msg.FromUserID)
+	allowedRoots := h.allowedAttachmentRoots(agentName, h.dataUser(msg.FromUserID))
+	var sendErr error
 
 	var sentPaths []string
 	var failedPaths []string
@@ -893,6 +1134,9 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 		if err := SendMediaFromPath(ctx, client, msg.FromUserID, attachmentPath, msg.ContextToken); err != nil {
 			log.Printf("[handler] failed to send attachment to %s: %v", msg.FromUserID, err)
 			failedPaths = append(failedPaths, attachmentPath)
+			if sendErr == nil {
+				sendErr = err
+			}
 			continue
 		}
 		sentPaths = append(sentPaths, attachmentPath)
@@ -904,20 +1148,30 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 	reply = rewriteReplyWithAttachmentResults(reply, sentPaths, failedPaths)
 
 	if strings.TrimSpace(reply) != "" {
-		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
+			if sendErr == nil {
+				sendErr = err
+			}
 		}
 	}
 
 	for _, imgURL := range imageURLs {
 		if err := SendMediaFromURL(ctx, client, msg.FromUserID, imgURL, msg.ContextToken); err != nil {
 			log.Printf("[handler] failed to send image to %s: %v", msg.FromUserID, err)
+			if sendErr == nil {
+				sendErr = err
+			}
 		}
 	}
+	return sendErr
 }
 
 func (h *Handler) allowedAttachmentRoots(agentName, userID string) []string {
-	roots := []string{defaultAttachmentWorkspace()}
+	roots := []string{DefaultAttachmentWorkspace()}
+	if h.saveDir != "" {
+		roots = append(roots, h.saveDir)
+	}
 
 	h.mu.RLock()
 	agentDir := h.agentWorkDirs[agentName]
@@ -926,32 +1180,100 @@ func (h *Handler) allowedAttachmentRoots(agentName, userID string) []string {
 	if agentDir != "" {
 		roots = append(roots, agentDir)
 	}
-	if h.workspace != nil {
-		if wsRoot := h.workspace.CurrentRoot(userID); wsRoot != "" {
-			roots = append(roots, wsRoot)
-		}
-	}
 
 	return roots
 }
 
+func (h *Handler) finalizeAgentReply(ag agent.Agent, userID, reply string, hadBefore bool, stagedBefore time.Time) (string, []string, agent.ToolExecutionReport) {
+	var toolReport agent.ToolExecutionReport
+	if reporter, ok := ag.(interface {
+		TakeToolReport(string) (agent.ToolExecutionReport, bool)
+	}); ok {
+		if report, found := reporter.TakeToolReport(userID); found {
+			toolReport = report
+			if checked, valid := agent.ValidateToolReply(reply, report); !valid {
+				log.Printf("[shell] rejected unverified command output for %s (requested=%d executed=%d staged=%d blocked=%d failed=%d)", userID, report.Requested, report.Executed, report.Staged, report.Blocked, report.Failed)
+				original := reply
+				reply = checked
+				if replacer, ok := ag.(interface {
+					ReplaceReply(string, string, string) bool
+				}); ok {
+					replacer.ReplaceReply(userID, original, reply)
+				} else if replacer, ok := ag.(interface{ ReplaceLastReply(string, string) }); ok {
+					replacer.ReplaceLastReply(userID, reply)
+				}
+			}
+			if checked, valid := agent.ValidateTestReply(reply, report); !valid {
+				log.Printf("[shell] rejected unverified test output for %s", userID)
+				original := reply
+				reply = checked
+				if replacer, ok := ag.(interface {
+					ReplaceReply(string, string, string) bool
+				}); ok {
+					replacer.ReplaceReply(userID, original, reply)
+				} else if replacer, ok := ag.(interface{ ReplaceLastReply(string, string) }); ok {
+					replacer.ReplaceLastReply(userID, reply)
+				}
+			}
+		}
+	}
+
+	var officePaths []string
+	if producer, ok := ag.(interface{ TakeOfficeArtifacts(string) []string }); ok {
+		officePaths = producer.TakeOfficeArtifacts(userID)
+	}
+	if commands, stagedAt, ok := agent.PeekShellPendingCommands(userID); ok && (!hadBefore || stagedAt.After(stagedBefore)) {
+		log.Printf("[shell] model reply replaced: %d command(s) await confirmation for %s", len(commands), userID)
+		original := reply
+		reply = buildShellConfirmationPrompt(commands)
+		if replacer, ok := ag.(interface {
+			ReplaceReply(string, string, string) bool
+		}); ok {
+			replacer.ReplaceReply(userID, original, reply)
+		} else if replacer, ok := ag.(interface{ ReplaceLastReply(string, string) }); ok {
+			replacer.ReplaceLastReply(userID, reply)
+		}
+	}
+	for _, path := range officePaths {
+		if strings.TrimSpace(path) != "" {
+			h.registerArtifact(userID, path, "office")
+			reply = strings.ReplaceAll(reply, "[[office-file:"+path+"]]", "")
+			reply += "\n" + path
+		}
+	}
+	return reply, officePaths, toolReport
+}
+
 // chatWithAgent sends a message to an agent and returns the reply, with logging.
-func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, client *ilink.Client, msg ilink.WeixinMessage, message string) (string, error) {
+func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, client *ilink.Client, msg ilink.WeixinMessage, message string) (string, error, string) {
 	return h.chatWithAgentAttachments(ctx, ag, client, msg, message, nil)
 }
 
-func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, client *ilink.Client, msg ilink.WeixinMessage, message string, attachments []agent.Attachment) (string, error) {
+func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, client *ilink.Client, msg ilink.WeixinMessage, message string, attachments []agent.Attachment) (reply string, err error, taskID string) {
 	info := ag.Info()
-	userID := msg.FromUserID
+	userID := h.dataUser(msg.FromUserID)
 	rawUserMessage := message
-	taskCtx, finish := h.beginTask(ctx, userID, "AI 回复", func(stopCtx context.Context) {
+	var toolReport agent.ToolExecutionReport
+	defer func() {
+		h.recordChatUsage(userID, info, rawUserMessage, reply, toolReport, err)
+	}()
+	taskCtx, finish, taskID := h.beginTaskWithKind(ctx, userID, "chat", "AI 回复", encodeTaskPayload(map[string]any{"message": rawUserMessage}), len(attachments) == 0, func(stopCtx context.Context) {
 		if canceller, ok := ag.(agent.TurnCanceler); ok {
 			if cancelErr := canceller.CancelTurn(stopCtx, userID); cancelErr != nil {
 				log.Printf("[stop] cancel agent turn for %s: %v", userID, cancelErr)
 			}
 		}
 	})
-	defer finish()
+	taskCtx = agent.WithQuotaUserID(taskCtx, userID)
+	defer func() {
+		status := taskStatusSucceeded
+		if errors.Is(err, context.Canceled) {
+			status = taskStatusCanceled
+		} else if err != nil {
+			status = taskStatusFailed
+		}
+		finish(status, err)
+	}()
 
 	if len(attachments) == 0 && !strings.HasPrefix(strings.TrimSpace(message), "/") {
 		message = h.attachPendingIncomingFile(userID, info.Type, message)
@@ -967,14 +1289,14 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		if reply, handled, err := h.handleHermesNativeCommand(taskCtx, ag, userID, message); handled {
 			elapsed := time.Since(start)
 			if taskCtx.Err() != nil {
-				return "", context.Canceled
+				return "", context.Canceled, taskID
 			}
 			if err != nil {
 				log.Printf("[handler] hermes native command error (%s, elapsed=%s): %v", info, elapsed, err)
-				return "", err
+				return "", err, taskID
 			}
 			log.Printf("[handler] hermes native command reply (%s, elapsed=%s): %q", info, elapsed, truncate(reply, 100))
-			return reply, nil
+			return reply, nil, taskID
 		}
 	}
 
@@ -994,8 +1316,6 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		}
 	}
 
-	var reply string
-	var err error
 	if attachmentProgressAgent, ok := ag.(agent.AttachmentProgressChatAgent); ok {
 		reply, err = attachmentProgressAgent.ChatWithAttachmentsAndProgress(taskCtx, userID, message, attachments, h.toolProgressForwarder(ctx, client, msg))
 	} else if attachmentAgent, ok := ag.(agent.AttachmentChatAgent); ok {
@@ -1011,25 +1331,31 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 
 	if taskCtx.Err() != nil {
 		log.Printf("[handler] agent turn canceled (%s, elapsed=%s)", info, elapsed)
-		return "", context.Canceled
+		return "", context.Canceled, taskID
 	}
 	if err != nil {
 		log.Printf("[handler] agent error (%s, elapsed=%s): %v", info, elapsed, err)
-		return "", err
+		var fallbackErr *agent.FallbackRequiredError
+		if errors.As(err, &fallbackErr) {
+			_ = SendTextReply(ctx, client, msg.FromUserID, buildFallbackPrompt(fallbackErr), msg.ContextToken, NewClientID())
+			return "", nil, taskID
+		}
+		return "", err, taskID
 	}
 
-	// A staged command must never be narrated as if it ran. If this turn staged
-	// one, show the fixed confirmation prompt instead of the model's reply.
-	if command, stagedAt, ok := agent.PeekShellPending(userID); ok && (!hadBefore || stagedAt.After(stagedBefore)) {
-		log.Printf("[shell] model reply replaced: command awaits confirmation for %s", userID)
-		reply = buildShellConfirmationPrompt(command)
-		if replacer, ok := ag.(interface{ ReplaceLastReply(string, string) }); ok {
-			replacer.ReplaceLastReply(userID, reply)
-		}
-	}
+	reply, _, toolReport = h.finalizeAgentReply(ag, userID, reply, hadBefore, stagedBefore)
 
 	log.Printf("[handler] agent replied (%s, elapsed=%s): %q", info, elapsed, truncate(reply, 100))
-	return reply, nil
+	return reply, nil, taskID
+}
+
+func (h *Handler) sendBridgeText(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if err := SendTextReply(ctx, client, msg.FromUserID, text, msg.ContextToken, clientID); err != nil {
+		log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
+	}
 }
 
 func (h *Handler) toolProgressForwarder(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) func(agent.ToolProgressEvent) {
@@ -1071,12 +1397,12 @@ func (h *Handler) handleHermesNativeCommand(ctx context.Context, ag agent.Agent,
 	case "/new", "/clear":
 		sessionID, err := ag.ResetSession(ctx, userID)
 		if err != nil {
-			return "", true, fmt.Errorf("failed to reset Hermes session: %w", err)
+			return "", true, fmt.Errorf("重置 Hermes 会话失败：%w", err)
 		}
 		if sessionID != "" {
-			return fmt.Sprintf("Started a new Hermes session\n%s", sessionID), true, nil
+			return fmt.Sprintf("已创建新的 Hermes 会话\n%s", sessionID), true, nil
 		}
-		return "Started a new Hermes session", true, nil
+		return "已创建新的 Hermes 会话", true, nil
 	case "/info":
 		reply, err := runHermesCLI(ctx, ag.Info().Command, "status")
 		return reply, true, err
@@ -1113,7 +1439,7 @@ func runHermesCLI(ctx context.Context, command string, args ...string) (string, 
 		return "", err
 	}
 	if text == "" {
-		return "No output.", nil
+		return "（没有输出）", nil
 	}
 	return text, nil
 }
@@ -1124,7 +1450,7 @@ func (h *Handler) switchDefault(ctx context.Context, name string) string {
 	ag, err := h.getAgent(ctx, name)
 	if err != nil {
 		log.Printf("[handler] failed to switch default to %q: %v", name, err)
-		return fmt.Sprintf("Failed to switch to %q: %v", name, err)
+		return fmt.Sprintf("切换失败（%q）：%v", name, err)
 	}
 
 	h.mu.Lock()
@@ -1144,21 +1470,21 @@ func (h *Handler) switchDefault(ctx context.Context, name string) string {
 
 	info := ag.Info()
 	log.Printf("[handler] switched default agent: %s -> %s (%s)", old, name, info)
-	return fmt.Sprintf("switch to %s", name)
+	return fmt.Sprintf("已切换到助手 %s", name)
 }
 
 // resetDefaultSession resets the session for the given userID on the default agent.
 func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string {
 	ag := h.getDefaultAgent()
 	if ag == nil {
-		return "No agent running."
+		return "当前没有正在运行的助手。"
 	}
 	h.pendingFiles.Delete(userID)
 	name := ag.Info().Name
 	sessionID, err := ag.ResetSession(ctx, userID)
 	if err != nil {
 		log.Printf("[handler] reset session failed for %s: %v", userID, err)
-		return fmt.Sprintf("Failed to reset session: %v", err)
+		return fmt.Sprintf("重置会话失败：%v", err)
 	}
 	if sessionID != "" {
 		return fmt.Sprintf("已创建新的%s会话\n%s", name, sessionID)
@@ -1173,10 +1499,10 @@ func (h *Handler) handleCwd(ctx context.Context, userID string, trimmed string) 
 		// No path provided — show current cwd of default agent
 		ag := h.getDefaultAgent()
 		if ag == nil {
-			return "No agent running."
+			return "当前没有正在运行的助手。"
 		}
 		info := ag.Info()
-		return fmt.Sprintf("cwd: (check agent config)\nagent: %s", info.Name)
+		return fmt.Sprintf("工作目录：请在助手配置中查看\n助手：%s", info.Name)
 	}
 
 	// Expand ~ to home directory
@@ -1195,16 +1521,16 @@ func (h *Handler) handleCwd(ctx context.Context, userID string, trimmed string) 
 	// Resolve to absolute path
 	absPath, err := filepath.Abs(arg)
 	if err != nil {
-		return fmt.Sprintf("Invalid path: %v", err)
+		return fmt.Sprintf("路径无效：%v", err)
 	}
 
 	// Verify directory exists
 	info, err := os.Stat(absPath)
 	if err != nil {
-		return fmt.Sprintf("Path not found: %s", absPath)
+		return fmt.Sprintf("路径不存在：%s", absPath)
 	}
 	if !info.IsDir() {
-		return fmt.Sprintf("Not a directory: %s", absPath)
+		return fmt.Sprintf("这不是一个目录：%s", absPath)
 	}
 
 	// Update cwd on all running agents
@@ -1237,7 +1563,7 @@ func (h *Handler) handleCwd(ctx context.Context, userID string, trimmed string) 
 	}
 	h.mu.Unlock()
 
-	return fmt.Sprintf("cwd: %s", absPath)
+	return fmt.Sprintf("工作目录已切换到：%s", absPath)
 }
 
 // buildStatus returns a short status string showing the current default agent.
@@ -1246,16 +1572,72 @@ func (h *Handler) buildStatus() string {
 	defer h.mu.RUnlock()
 
 	if h.defaultName == "" {
-		return "agent: none (echo mode)"
+		return "助手：未设置（回声模式）"
 	}
 
 	ag, ok := h.agents[h.defaultName]
 	if !ok {
-		return fmt.Sprintf("agent: %s (not started)", h.defaultName)
+		return fmt.Sprintf("助手：%s（尚未启动）", h.defaultName)
 	}
 
 	info := ag.Info()
-	return fmt.Sprintf("agent: %s\n\ntype: %s\n\nmodel: %s", h.defaultName, info.Type, info.Model)
+	return fmt.Sprintf("助手：%s\n\n类型：%s\n\n模型：%s", h.defaultName, info.Type, info.Model)
+}
+
+func (h *Handler) buildStatusWithContext(userID string) string {
+	reply := h.buildStatus()
+	ag := h.getDefaultAgent()
+	if ag == nil {
+		return reply
+	}
+	if status, ok := ag.(interface{ ContextStatus(string) string }); ok {
+		return reply + "\n\n" + status.ContextStatus(userID)
+	}
+	return reply
+}
+
+func (h *Handler) handleAgentCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
+	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/agent"))
+	if arg == "" {
+		h.mu.RLock()
+		defaultName := h.defaultName
+		names := make([]string, 0, len(h.agents)+len(h.agentMetas))
+		seen := make(map[string]bool, len(h.agents)+len(h.agentMetas))
+		for name := range h.agents {
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		for _, meta := range h.agentMetas {
+			if !seen[meta.Name] {
+				seen[meta.Name] = true
+				names = append(names, meta.Name)
+			}
+		}
+		h.mu.RUnlock()
+		sort.Strings(names)
+		if len(names) == 0 {
+			SendTextReply(ctx, client, msg.FromUserID, "还没有配置可用助手。", msg.ContextToken, clientID)
+			return true
+		}
+		lines := []string{"可用助手："}
+		for _, name := range names {
+			mark := ""
+			if name == defaultName {
+				mark = "（当前）"
+			}
+			lines = append(lines, name+mark)
+		}
+		lines = append(lines, "用法：/agent <名称> 切换；@名称 消息 定向发送")
+		SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+		return true
+	}
+	name := strings.Fields(arg)[0]
+	name = h.resolveAlias(name)
+	reply := h.switchDefault(ctx, name)
+	SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID)
+	return true
 }
 
 // WeChat folds single newlines into one paragraph; only blank lines render as
@@ -1273,69 +1655,215 @@ func wechatLines(text string) string {
 }
 
 func buildHelpText() string {
-	return wechatLines(`WeClaw · 定制版 命令帮助
+	return wechatLines(`WeClaw·Plus 常用命令
 
-【基本】
-@agent 或 /agent - 切换默认 AI 助手
-@agent 消息 或 /agent 消息 - 把消息发给指定 AI 助手
-@a @b 消息 - 同时发给多个 AI 助手
-/new 或 /clear - 开始新会话
-/stop - 中止正在运行的长任务
-/cwd /路径 - 切换工作目录
+/help - 常用命令；/help all - 完整命令；/help cn - 中文命令
 
-【代码工作区】
-/ws [list|new N|use N] - 列出、新建或切换代码工作区
-/ws import <公开 GitHub 链接> - 导入公开仓库；先发 zip 再发 /ws import 可导入压缩包
-/code <任务> - 在当前工作区写代码或改代码
-/files [目录] - 列出工作区文件
-/cat <路径> - 查看工作区文件内容
-/write <路径> <内容> - 写入工作区文件
-/run <命令> - 在工作区执行命令（需开启 allow_shell）
-/diff - 查看工作区改动
-/pack - 打包工作区并回传
-/send <路径> - 回传工作区文件
+【会话与助手】
+/new - 开始新会话
+/status - 查看助手、模型与上下文
+/stop - 停止当前任务
+/compact - 压缩早期对话
+/agent - 查看或切换助手
+/model - 查看、切换、测试模型
+/setup - 配置服务商、密钥与默认模型
+/persona - 查看、设置或清空账号性格
 
-【定时与提醒】
+【任务与数据】
+/jobs - 查看、停止、重试后台任务
+/undo - 查看或恢复检查点
+/usage - 查看请求与 Token 估算
+/disk - 查看账号磁盘用量与配额
+/kb - 添加、搜索、删除知识库资料
+/artifacts - 查看、重发、清理产出物
+/mem - 查看或删除长期记忆
+/cron - 管理定时任务
+
+【常用能力】
+/search - 联网搜索与自动搜索开关
+/read - 读取网页并总结
+/voice - 文字转语音；/voice voices 查看音色
+/export word|excel - 导出 Word 或 Excel
+
+【直接说】
+@助手名称 消息 - 定向发送给指定助手
+搜一下… / 读一下链接 - 搜索或阅读网页
+提醒我明天上午9点交报告 - 创建提醒
+记住… - 保存长期记忆
+发给我 / 把产出物发我 - 发送已生成文件`)
+}
+
+func buildAdvancedHelpText() string {
+	return wechatLines(`WeClaw·Plus 完整命令
+
+/help - 常用命令；/help all - 完整命令；/help cn - 中文命令
+
+【助手与会话】
+/agent [名称] - 查看或切换助手
+@名称 消息 - 定向发送；@a @b 消息 - 多助手广播
+/model [名称|编号] - 查看或切换模型
+/model test - 检测候选模型是否可用
+/setup - 配置本账号的服务商、密钥和默认模型
+/setup cancel - 退出配置流程
+/persona [内容] - 查看、设置或清空账号性格
+/status - 查看助手、模型和上下文
+/compact - 压缩早期对话
+/new - 开始新会话
+/stop - 停止当前任务
+/cd [路径] - 切换助手工作目录（旧命令，仅 ACP/CLI 助手有效）
+
+【任务与检查点】
+/jobs - 查看最近任务
+/jobs <编号> - 查看任务详情
+/jobs retry <编号> - 安全重试失败任务
+/jobs stop <编号> - 停止指定任务
+/usage - 查看今日/7天/30天请求与 Token 估算
+/disk - 查看账号磁盘用量与配额
+/disk quota <账号编号> <MB> - 管理员调整配额（0 恢复默认）
+/undo - 撤销最近一次文件改动
+/undo list - 列出检查点
+/undo <编号> - 恢复到指定检查点
+/undo create <名称> - 手动创建检查点
+
+【知识库与产出物】
+/kb add - 添加文件或文字
+/kb search <关键词> - 全文搜索
+/kb list - 查看资料
+/kb delete <编号> - 删除资料
+/artifacts - 查看最近产出物
+/artifacts <编号> - 重新发送
+/artifacts clean - 清理过期记录
+
+【Vibe】
+/vibe <需求> - 生成方案，确认后自动执行并回传 ZIP
+/vibe confirm - 确认方案或继续暂停任务
+/vibe reorder 2,1,3 - 调整步骤顺序
+/vibe status - 查看当前任务
+/vibe retry - 重试失败或暂停步骤
+/vibe log - 查看项目日志摘要
+/vibe pause - 暂停当前项目，保留进度
+/vibe stop - 终止当前项目，保留项目文件
+/vibe projects - 列出项目并标记当前项目
+/vibe switch <项目ID> - 切换到另一个已暂停、终止或完成的项目
+/vibe keep <项目ID> - 置顶项目
+/vibe clean - 清理过期项目
+
+【搜索与阅读】
+/search <关键词> - 联网搜索
+/search on|off - 开关自动联网
+/search list - 查看搜索源
+/search source <编号或名称> - 切换搜索源
+/search time day|week|month|year|off - 限制时间范围
+/read <链接> - 读取网页并总结
+
+【生成与导出】
+/image <描述> - 生成图片
+/video <描述> - 生成视频
+/voice <文字> - 文字转语音
+/voice voices - 查看音色
+/export word|excel [内容] - 导出 Word 或 Excel
+
+【定时与记忆】
 /cron list|add|delete|enable|disable - 管理定时任务
-提醒我明天上午9点交报告 - 一次性自然语言提醒
-每天下午5点提醒我写日报 - 重复自然语言提醒
+/mem add <内容> - 保存长期记忆
+/mem [页码] - 查看记忆
+/mem forget <编号或关键词> - 删除记忆`)
+}
 
-【长期记忆】
-我会边聊边记住你的称呼、偏好、说话习惯和正在忙的事；标 [自动] 的是自己记下的
-/记住 <内容> - 手动保存长期记忆（最多 200 条）
-/记忆 [页码] - 查看记忆（每页 10 条）
-/忘记 <编号|关键词> - 删除一条记忆
+func buildChineseHelpText() string {
+	return wechatLines(`WeClaw·Plus 中文命令
 
-【阅读与文件】
-/读 <链接> 或直接发链接 - 读取网页并总结
-直接发文件 - 分析文本/代码、Word、Excel，不支持 PDF
-/word [内容] - 导出 Word；不带内容时用刚上传的文件
-/excel [内容] - 导出 Excel；单元格用 | 分列
-/导出 word|excel <内容> - 中文写法，效果同上
+/帮助 - 常用命令；/帮助 all - 完整命令；/帮助 cn - 中文命令
 
-【图片与视频】
-/图 <描述> 或 画一只猫 - 生成图片（免费）
-/视频 <描述> - 生成视频（免费）
+【会话与助手】
+/新会话 - 开始新会话
+/状态 - 查看助手、模型与上下文
+/停止 - 停止当前任务
+/压缩 - 压缩早期对话
+/助手 [名称] - 查看或切换助手
+@名称 消息 - 定向发送；@a @b 消息 - 多助手广播
+/模型 [名称|编号] - 查看或切换模型
+/模型 test - 检测候选模型是否可用
+/配置 - 配置本账号的服务商、密钥和默认模型
+/配置 cancel - 退出配置流程
+/性格 [内容] - 查看、设置或清空账号性格（也可用 /人设）
+/目录 [路径] - 切换助手工作目录（旧命令，仅 ACP/CLI 助手有效）
 
-【搜索与模型】
-/s <关键词> 或 搜一下… - 联网搜索（默认 DuckDuckGo）
-普通聊天也会自动判断要不要联网，需要就先搜再答
-/se [list|N|name] - 查看或切换搜索引擎（DuckDuckGo / Tavily / Brave / SearXNG / 合并）
-/se on|off - 开启/关闭智能搜索（回复前自动联网）
-/se time day|week|month|year|off - 限制搜索结果时间（仅 SearXNG）
-/gm - 切到 Gemini，再发 /mod 选免费型号
-/mod [list|N|name] - 查看或切换模型（仅 HTTP 助手）
-/mod-t - 测试当前可用模型
+【任务与检查点】
+/任务 - 查看最近任务
+/任务 <编号> - 查看任务详情
+/任务 retry <编号> - 安全重试失败任务
+/任务 stop <编号> - 停止指定任务
+/用量 - 查看今日/7天/30天请求与 Token 估算
+/磁盘 - 查看账号磁盘用量与配额
+/磁盘 quota <账号编号> <MB> - 管理员调整配额（0 恢复默认）
+/撤销 - 撤销最近一次文件改动
+/撤销 list - 列出检查点
+/撤销 <编号> - 恢复到指定检查点
+/撤销 create <名称> - 手动创建检查点
 
-【语音】
-/语音 <文字> 或 用语音说… - 文字转语音，发送可播放的视频气泡（默认晓晓）
-/音色 - 查看音色；发 /语音 <音色> <文字> 可指定
+【知识库与产出物】
+/资料 add - 添加文件或文字
+/资料 search <关键词> - 全文搜索
+/资料 list - 查看资料
+/资料 delete <编号> - 删除资料
+/产物 - 查看最近产出物
+/产物 <编号> - 重新发送
+/产物 clean - 清理过期记录
 
-【信息】
-/info - 查看当前 AI 助手信息
-/help - 查看本帮助
+【项目】
+/项目 <需求> - 生成方案，确认后自动执行并回传 ZIP
+/项目 confirm - 确认方案或继续暂停任务
+/项目 reorder 2,1,3 - 调整步骤顺序
+/项目 status - 查看当前任务
+/项目 retry - 重试失败或暂停步骤
+/项目 log - 查看项目日志摘要
+/项目 pause - 暂停当前项目，保留进度
+/项目 stop - 终止当前项目，保留项目文件
+/项目 projects - 列出项目并标记当前项目
+/项目 switch <项目ID> - 切换到另一个已暂停、终止或完成的项目
+/项目 keep <项目ID> - 置顶项目
+/项目 clean - 清理过期项目
 
-助手别名：/cc(claude) /cx(codex) /hm(hermes) /cs(cursor) /km(kimi) /gm(gemini) /oc(openclaw) /ocd(opencode) /pi(pi) /cp(copilot) /dr(droid) /if(iflow) /kr(kiro) /qw(qwen)`)
+【搜索与阅读】
+/搜索 <关键词> - 联网搜索（也可用 /搜）
+/搜索 on|off - 开关自动联网
+/搜索 list - 查看搜索源
+/搜索 source <编号或名称> - 切换搜索源（也可用 /搜源）
+/搜索 time day|week|month|year|off - 限制时间范围
+/读 <链接> - 读取网页并总结
+
+【生成与导出】
+/图 <描述> - 生成图片（也可用 /画）
+/视频 <描述> - 生成视频
+/语音 <文字> - 文字转语音（也可用 /说）
+/音色 - 查看音色
+/导出 word|excel [内容] - 导出 Word 或 Excel
+
+【定时与记忆】
+/定时 list|add|delete|enable|disable - 管理定时任务
+/记住 <内容> - 保存长期记忆
+/记忆 [页码] - 查看记忆
+/忘记 <编号或关键词> - 删除记忆`)
+}
+
+func buildAccountsHelpText(chinese bool) string {
+	if chinese {
+		return wechatLines(`【账号管理（仅绑定管理员）】
+/账号 - 查看账号列表
+/账号 add - 扫码添加新账号
+/账号 cancel - 取消扫码
+/账号 list - 列出账号
+/账号 show <编号> - 查看账号功能详情
+/账号 feature <编号> <image|video|vibe|all> <on|off> - 修改普通账号功能权限`)
+	}
+	return wechatLines(`【账号管理（仅绑定管理员）】
+/accounts - 查看账号列表
+/accounts add - 扫码添加新账号
+/accounts cancel - 取消扫码
+/accounts list - 列出账号
+/accounts show <编号> - 查看账号功能详情
+/accounts feature <编号> <image|video|vibe|all> <on|off> - 修改普通账号功能权限`)
 }
 
 func buildHermesHelpText() string {
@@ -1411,6 +1939,8 @@ func extractVoiceText(msg ilink.WeixinMessage) string {
 }
 
 func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text string, images []*ilink.ImageItem) {
+	h.pendingFiles.Delete(h.dataUser(msg.FromUserID))
+	h.incomingBarrier.Store(h.dataUser(msg.FromUserID), time.Now())
 	clientID := NewClientID()
 	saveDir := h.mediaSaveDir()
 	log.Printf("[handler] received %d image(s) from %s, saving to %s", len(images), msg.FromUserID, saveDir)
@@ -1420,7 +1950,7 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 		attachment, err := h.saveInboundImage(ctx, msg, img, saveDir)
 		if err != nil {
 			log.Printf("[handler] failed to save inbound image from %s: %v", msg.FromUserID, err)
-			h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("Failed to save image: %v", err), clientID)
+			h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("图片保存失败：%v", err), clientID)
 			return
 		}
 		attachments = append(attachments, attachment)
@@ -1428,7 +1958,7 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 	}
 
 	if strings.TrimSpace(text) == "" {
-		text = "Please analyze the attached image."
+		text = "请分析我发来的图片。"
 	}
 
 	go func() {
@@ -1443,21 +1973,56 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 
 	ag := h.getDefaultAgent()
 	var reply string
+	var taskID string
 	if ag != nil {
 		var err error
-		reply, err = h.chatWithAgentAttachments(ctx, ag, client, msg, text, attachments)
+		reply, err, taskID = h.chatWithAgentAttachments(ctx, ag, client, msg, text, attachments)
 		if err != nil {
 			if canceledReply(err) {
 				log.Printf("[handler] media turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("Error: %v", err)
+			reply = fmt.Sprintf("出错了：%v", err)
 		}
 	} else {
-		reply = fmt.Sprintf("Saved image: %s", attachments[0].Path)
+		reply = fmt.Sprintf("图片已保存：%s", attachments[0].Path)
 	}
 
-	h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
+	h.deliverChatTaskResult(ctx, client, msg, defaultName, reply, clientID, taskID)
+}
+
+func chownGeneratedAccountFile(accountID int64, path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	username := account.AccountUsername(accountID)
+	if _, err := user.Lookup(username); err != nil {
+		if os.Geteuid() == 0 {
+			return fmt.Errorf("账号文件所属用户 %s 不存在：%w", username, err)
+		}
+		return nil
+	}
+	return chownWorkspacePath(path, username)
+}
+
+func (h *Handler) writeAccountMedia(accountID int64, path string, data []byte) error {
+	write := func() error {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			return err
+		}
+		return chownGeneratedAccountFile(accountID, path)
+	}
+	manager := h.StorageManager()
+	if manager == nil {
+		return write()
+	}
+	return manager.WriteWithQuota(accountID, int64(len(data))+8192, write)
 }
 
 func (h *Handler) saveInboundImage(ctx context.Context, msg ilink.WeixinMessage, img *ilink.ImageItem, saveDir string) (agent.Attachment, error) {
@@ -1478,10 +2043,7 @@ func (h *Handler) saveInboundImage(ctx context.Context, msg ilink.WeixinMessage,
 	fileName := fmt.Sprintf("%s-%s%s", ts, uuid.New().String()[:8], ext)
 	filePath := filepath.Join(saveDir, fileName)
 
-	if err := os.MkdirAll(saveDir, 0o755); err != nil {
-		return agent.Attachment{}, err
-	}
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
+	if err := h.writeAccountMedia(h.AccountID(), filePath, data); err != nil {
 		return agent.Attachment{}, err
 	}
 
@@ -1489,6 +2051,8 @@ func (h *Handler) saveInboundImage(ctx context.Context, msg ilink.WeixinMessage,
 	sidecarContent := fmt.Sprintf("---\nid: %s\nfrom_user_id: %s\nmessage_id: %d\n---\n", uuid.New().String(), msg.FromUserID, msg.MessageID)
 	if err := os.WriteFile(sidecarPath, []byte(sidecarContent), 0o644); err != nil {
 		log.Printf("[handler] failed to write sidecar: %v", err)
+	} else if err := chownGeneratedAccountFile(h.AccountID(), sidecarPath); err != nil {
+		log.Printf("[handler] failed to assign image sidecar owner: %v", err)
 	}
 
 	mimeType := mimeTypeFromImageExt(ext)
@@ -1510,6 +2074,8 @@ func extractVideo(msg ilink.WeixinMessage) *ilink.VideoItem {
 }
 
 func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text string, video *ilink.VideoItem) {
+	h.pendingFiles.Delete(h.dataUser(msg.FromUserID))
+	h.incomingBarrier.Store(h.dataUser(msg.FromUserID), time.Now())
 	clientID := NewClientID()
 	saveDir := h.mediaSaveDir()
 	log.Printf("[handler] received video from %s, saving to %s", msg.FromUserID, saveDir)
@@ -1522,19 +2088,15 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 	data, err := DownloadMediaInfo(ctx, video.Media, "")
 	if err != nil {
 		log.Printf("[handler] failed to download video from %s: %v", msg.FromUserID, err)
-		h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("Failed to save video: %v", err), clientID)
+		h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("视频保存失败：%v", err), clientID)
 		return
 	}
 
 	fileName := fmt.Sprintf("%s-%s.mp4", time.Now().Format("20060102-150405"), uuid.New().String()[:8])
 	filePath := filepath.Join(saveDir, fileName)
-	if err := os.MkdirAll(saveDir, 0o755); err != nil {
-		log.Printf("[handler] failed to create save dir: %v", err)
-		return
-	}
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
+	if err := h.writeAccountMedia(h.AccountID(), filePath, data); err != nil {
 		log.Printf("[handler] failed to write video: %v", err)
-		h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("Failed to save video: %v", err), clientID)
+		h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("视频保存失败：%v", err), clientID)
 		return
 	}
 	log.Printf("[handler] saved inbound video to %s (%d bytes)", filePath, len(data))
@@ -1554,9 +2116,37 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 	defaultName := h.defaultName
 	h.mu.RUnlock()
 
-	// HTTP models cannot read an mp4. Extract evenly spaced keyframes and send
-	// them as images; when that fails, answer honestly instead of letting the
-	// model guess from the file name.
+	if h.videoAnalyzer != nil {
+		analysisCtx, finishAnalysis, _ := h.beginTaskWithKind(ctx, h.dataUser(msg.FromUserID), "video_analysis", "视频理解", encodeTaskPayload(map[string]any{"question": text}), false, nil)
+		analysis, analyzeErr := h.videoAnalyzer.Analyze(analysisCtx, filePath, text)
+		if analysisCtx.Err() != nil {
+			finishAnalysis(taskStatusCanceled, analysisCtx.Err())
+			return
+		}
+		if analyzeErr == nil {
+			finishAnalysis(taskStatusSucceeded, nil)
+			prompt := "以下是 Gemini 对视频的原生理解结果，已结合画面、口播、字幕和屏幕文字。请基于这些事实回答用户，不要编造未出现的内容。\n\n" + analysis + "\n\n用户问题：" + text
+			var reply string
+			if ag := h.getDefaultAgent(); ag != nil {
+				reply, err, _ = h.chatWithAgent(ctx, ag, client, msg, prompt)
+				if err != nil {
+					if canceledReply(err) {
+						return
+					}
+					reply = fmt.Sprintf("出错了：%v", err)
+				}
+			} else {
+				reply = analysis
+			}
+			h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
+			return
+		}
+		finishAnalysis(taskStatusFailed, analyzeErr)
+		log.Printf("[handler] native video understanding failed for %s: %v", filePath, analyzeErr)
+		text += "\n\n（Gemini 原生视频理解失败，已降级为关键帧分析，可能遗漏口播和快速剪辑内容。不要声称完整看过视频。）"
+	}
+
+	// Fallback for providers without native video input: extract keyframes.
 	frameCtx, frameCancel := context.WithTimeout(ctx, videoFrameTimeout)
 	frames, duration, frameTimes, frameErr := extractVideoFrames(frameCtx, filePath, videoFrameMax)
 	frameCancel()
@@ -1571,33 +2161,38 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 			duration.Seconds(), len(frames), formatFrameTimes(frameTimes))
 	}
 	var reply string
+	var taskID string
 	if ag := h.getDefaultAgent(); ag != nil {
-		reply, err = h.chatWithAgentAttachments(ctx, ag, client, msg, text, attachments)
+		reply, err, taskID = h.chatWithAgentAttachments(ctx, ag, client, msg, text, attachments)
 		if err != nil {
 			if canceledReply(err) {
 				log.Printf("[handler] media turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = fmt.Sprintf("Error: %v", err)
+			reply = fmt.Sprintf("出错了：%v", err)
 		}
 	} else {
-		reply = fmt.Sprintf("Saved video: %s", filePath)
+		reply = fmt.Sprintf("视频已保存：%s", filePath)
 	}
 
-	h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
+	h.deliverChatTaskResult(ctx, client, msg, defaultName, reply, clientID, taskID)
 }
 
 func (h *Handler) mediaSaveDir() string {
 	if h.saveDir != "" {
 		return h.saveDir
 	}
-	return defaultAttachmentWorkspace()
+	return DefaultAttachmentWorkspace()
+}
+
+func (h *Handler) mediaSaveDirForUser(userID string) string {
+	return filepath.Join(h.mediaSaveDir(), "incoming", artifactUserDirName(userID))
 }
 
 // sanitizeIncomingFileName strips directory components and characters that are
 // unsafe in file names, so a sender-controlled name cannot escape the save dir.
 func sanitizeIncomingFileName(name string) string {
-	name = filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
 	name = strings.Map(func(r rune) rune {
 		switch r {
 		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':

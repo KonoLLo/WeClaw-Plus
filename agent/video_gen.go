@@ -101,6 +101,15 @@ type videoAPIError struct {
 	Message string `json:"message"`
 }
 
+type videoHTTPStatusError struct {
+	Status int
+	Detail string
+}
+
+func (e *videoHTTPStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d：%s", e.Status, e.Detail)
+}
+
 type videoResponse struct {
 	ID          string `json:"id"`
 	TaskStatus  string `json:"task_status"`
@@ -199,9 +208,13 @@ func (g *VideoGen) GenerateVideo(ctx context.Context, prompt, size string) (stri
 				return "", fmt.Errorf("上游生成失败：%s", videoFailureDetail(out, outRaw))
 			}
 			if err != nil {
-				// A structured API error is final; a network hiccup is not.
+				// A structured API error or non-2xx response is final; only
+				// transport failures are worth retrying until the deadline.
 				if out.Error != nil {
 					return "", fmt.Errorf("上游生成失败：%s", videoFailureDetail(out, outRaw))
+				}
+				if _, ok := err.(*videoHTTPStatusError); ok {
+					return "", fmt.Errorf("上游生成失败：%v", err)
 				}
 				lastErr = err
 				continue
@@ -238,7 +251,7 @@ func videoHTTPError(status int, raw []byte, apiErr *videoAPIError) error {
 		return fmt.Errorf("上游说 %s：%s", apiErr.Code, trimSnippet(apiErr.Message))
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("HTTP %d：%s", status, trimSnippet(string(raw)))
+		return &videoHTTPStatusError{Status: status, Detail: trimSnippet(string(raw))}
 	}
 	return nil
 }

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/fastclaw-ai/weclaw/internal/atomicfile"
 )
 
 var contextStoreMu sync.Mutex
@@ -53,7 +55,7 @@ func SaveContextToken(botID, userID, token string) error {
 	if err != nil {
 		return fmt.Errorf("marshal context tokens: %w", err)
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := atomicfile.WriteFile(path, raw, 0o600); err != nil {
 		return fmt.Errorf("write context tokens: %w", err)
 	}
 	return nil

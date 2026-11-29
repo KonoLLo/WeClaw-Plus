@@ -77,17 +77,17 @@ func (h *Handler) handleExportCommand(ctx context.Context, client *ilink.Client,
 		label = "Excel"
 	}
 	if strings.TrimSpace(content) == "" {
-		p, found := h.currentPendingIncomingFile(msg.FromUserID)
+		p, found := h.currentPendingIncomingFile(h.dataUser(msg.FromUserID))
 		if !found {
-			h.sendWorkspaceText(ctx, client, msg, fmt.Sprintf("用法：/%s <内容>\n也可以先发一个 txt/Markdown/Word/Excel 文件，再发 /%s。", strings.ToLower(label), strings.ToLower(label)), clientID)
+			h.sendBridgeText(ctx, client, msg, fmt.Sprintf("用法：/%s <内容>\n也可以先发一个 txt/Markdown/Word/Excel 文件，再发 /%s。", strings.ToLower(label), strings.ToLower(label)), clientID)
 			return true
 		}
 		if p.ReadErr != "" {
-			h.sendWorkspaceText(ctx, client, msg, "这个文件没读到正文："+p.ReadErr, clientID)
+			h.sendBridgeText(ctx, client, msg, "这个文件没读到正文："+p.ReadErr, clientID)
 			return true
 		}
 		if strings.TrimSpace(p.Content) == "" {
-			h.sendWorkspaceText(ctx, client, msg, fmt.Sprintf("这个文件没有可导出的文字。可以直接发 /%s <内容>。", strings.ToLower(label)), clientID)
+			h.sendBridgeText(ctx, client, msg, fmt.Sprintf("这个文件没有可导出的文字。可以直接发 /%s <内容>。", strings.ToLower(label)), clientID)
 			return true
 		}
 		content = p.Content
@@ -99,16 +99,17 @@ func (h *Handler) handleExportCommand(ctx context.Context, client *ilink.Client,
 
 	path, cleanup, err := writeExportFile(kind, content)
 	if err != nil {
-		h.sendWorkspaceText(ctx, client, msg, "导出失败："+err.Error(), clientID)
+		h.sendBridgeText(ctx, client, msg, "导出失败："+err.Error(), clientID)
 		return true
 	}
 	defer cleanup()
+	h.importArtifact(h.dataUser(msg.FromUserID), path, "export")
 	if err := SendMediaFromPath(ctx, client, msg.FromUserID, path, msg.ContextToken); err != nil {
-		h.sendWorkspaceText(ctx, client, msg, "文件生成好了，但发送失败："+err.Error(), clientID)
+		h.sendBridgeText(ctx, client, msg, "文件生成好了，但发送失败："+err.Error(), clientID)
 		return true
 	}
 	log.Printf("[export] sent %s export to %s (%s)", label, msg.FromUserID, filepath.Base(path))
-	h.sendWorkspaceText(ctx, client, msg, fmt.Sprintf("已导出 %s：%s", label, filepath.Base(path)), clientID)
+	h.sendBridgeText(ctx, client, msg, fmt.Sprintf("已导出 %s：%s", label, filepath.Base(path)), clientID)
 	return true
 }
 

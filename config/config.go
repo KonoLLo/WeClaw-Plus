@@ -6,37 +6,78 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+
+	"github.com/fastclaw-ai/weclaw/internal/atomicfile"
 )
 
 // Config holds the application configuration.
 type Config struct {
-	DefaultAgent string                 `json:"default_agent"`
-	APIAddr      string                 `json:"api_addr,omitempty"`
-	SaveDir      string                 `json:"save_dir,omitempty"`
-	AllowedUsers []string               `json:"allowed_users,omitempty"`
-	Agents       map[string]AgentConfig `json:"agents"`
-	Heartbeat    HeartbeatConfig        `json:"heartbeat,omitempty"`
-	Image        ImageConfig            `json:"image,omitempty"`
-	Video        VideoConfig            `json:"video,omitempty"`
-	Search       SearchConfig           `json:"search,omitempty"`
-	Inbound      InboundConfig          `json:"inbound,omitempty"`
-	Channel      ChannelConfig          `json:"channel,omitempty"`
-	Workspace    WorkspaceConfig        `json:"workspace,omitempty"`
-	ServerShell  ServerShellConfig      `json:"server_shell,omitempty"`
+	DefaultAgent       string                   `json:"default_agent"`
+	APIAddr            string                   `json:"api_addr,omitempty"`
+	SaveDir            string                   `json:"save_dir,omitempty"`
+	AllowedUsers       []string                 `json:"allowed_users,omitempty"`
+	Agents             map[string]AgentConfig   `json:"agents"`
+	Heartbeat          HeartbeatConfig          `json:"heartbeat,omitempty"`
+	Image              ImageConfig              `json:"image,omitempty"`
+	Video              VideoConfig              `json:"video,omitempty"`
+	Search             SearchConfig             `json:"search,omitempty"`
+	Inbound            InboundConfig            `json:"inbound,omitempty"`
+	Channel            ChannelConfig            `json:"channel,omitempty"`
+	ServerShell        ServerShellConfig        `json:"server_shell,omitempty"`
+	Vibe               VibeConfig               `json:"vibe,omitempty"`
+	Office             OfficeConfig             `json:"office,omitempty"`
+	VideoUnderstanding VideoUnderstandingConfig `json:"video_understanding,omitempty"`
 }
 
 // ServerShellConfig enables the server_shell tool: the HTTP agent may run
 // shell commands on the host through function calling. Off unless enabled.
 type ServerShellConfig struct {
-	Enabled        bool `json:"enabled,omitempty"`
-	TimeoutSeconds int  `json:"timeout_seconds,omitempty"` // 0 = 30s
-	MaxOutputKB    int  `json:"max_output_kb,omitempty"`   // 0 = 32
+	Enabled          bool        `json:"enabled,omitempty"`
+	User             string      `json:"user,omitempty"`            // Unix: unprivileged identity for ordinary shell commands
+	WorkDir          string      `json:"work_dir,omitempty"`        // directory used for relative paths and artifact tracking
+	TimeoutSeconds   int         `json:"timeout_seconds,omitempty"` // 0 = 30s
+	MaxOutputKB      int         `json:"max_output_kb,omitempty"`   // 0 = 32
+	AllowPrivileged  bool        `json:"-"`                         // runtime: admin accounts only
+	PrivilegeChecker func() bool `json:"-"`                         // runtime: re-check role before elevated commands
+}
+
+type VibeConfig struct {
+	Enabled              bool   `json:"enabled,omitempty"`
+	Root                 string `json:"root,omitempty"`
+	MaxSteps             int    `json:"max_steps,omitempty"`
+	TimeoutMinutes       int    `json:"timeout_minutes,omitempty"`
+	MaxFixRounds         int    `json:"max_fix_rounds,omitempty"`
+	ArchiveMaxMB         int    `json:"archive_max_mb,omitempty"`
+	AllowElevation       bool   `json:"allow_elevation,omitempty"`
+	WebSearch            string `json:"web_search,omitempty"`
+	MaxSearchCalls       int    `json:"max_search_calls,omitempty"`
+	RetentionDays        int    `json:"retention_days,omitempty"`
+	CleanupIntervalHours int    `json:"cleanup_interval_hours,omitempty"`
+}
+
+type OfficeConfig struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	MaxFileMB      int    `json:"max_file_mb,omitempty"`
+	AllowXlsmWrite bool   `json:"allow_xlsm_write,omitempty"`
+	AllowDocmWrite bool   `json:"allow_docm_write,omitempty"`
+	VenvDir        string `json:"venv_dir,omitempty"`
+	Python         string `json:"python,omitempty"`
+}
+
+type VideoUnderstandingConfig struct {
+	Enabled        bool    `json:"enabled,omitempty"`
+	APIKey         string  `json:"api_key,omitempty"`
+	Model          string  `json:"model,omitempty"`
+	Endpoint       string  `json:"endpoint,omitempty"`
+	FPS            float64 `json:"fps,omitempty"`
+	TimeoutSeconds int     `json:"timeout_seconds,omitempty"`
 }
 
 // InboundConfig controls per-sender debounce and batch limits.
 type InboundConfig struct {
-	DebounceMS int `json:"debounce_ms,omitempty"` // 0 = 800ms
-	MaxBatch   int `json:"max_batch,omitempty"`   // 0 = 8
+	DebounceMS           int `json:"debounce_ms,omitempty"`            // 0 = 800ms
+	AttachmentDebounceMS int `json:"attachment_debounce_ms,omitempty"` // 0 = 5000ms for image waiting for follow-up text
+	MaxBatch             int `json:"max_batch,omitempty"`              // 0 = 8
 }
 
 // ChannelConfig holds optional iLink channel metadata and operational limits.
@@ -51,18 +92,6 @@ type ChannelConfig struct {
 type MediaDownloadConfig struct {
 	TimeoutMS     int `json:"timeout_ms,omitempty"`      // 0 = 120000
 	IdleTimeoutMS int `json:"idle_timeout_ms,omitempty"` // 0 = 30000
-}
-
-// WorkspaceConfig controls the per-user code workspace used by /code and /run.
-// The feature is on by default; set disabled to turn all workspace commands off.
-type WorkspaceConfig struct {
-	Disabled       bool   `json:"disabled,omitempty"`
-	Root           string `json:"root,omitempty"`  // default: ~/.weclaw/workspaces
-	Agent          string `json:"agent,omitempty"` // default: qwen, then default agent
-	AllowShell     bool   `json:"allow_shell,omitempty"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // default: 600
-	MaxOutputKB    int    `json:"max_output_kb,omitempty"`   // default: 64
-	MaxArchiveMB   int    `json:"max_archive_mb,omitempty"`  // default: 50
 }
 
 // SearchConfig configures the switchable web-search clients. Provider is the
@@ -111,22 +140,45 @@ type HeartbeatConfig struct {
 	TargetUser  string `json:"target_user,omitempty"`  // user ID to send heartbeat results to
 }
 
+type ModelLimit struct {
+	MaxInputTokens      int `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens     int `json:"max_output_tokens,omitempty"`
+	HistoryBudgetTokens int `json:"history_budget_tokens,omitempty"`
+	ReserveOutputTokens int `json:"reserve_output_tokens,omitempty"`
+	RPM                 int `json:"rpm,omitempty"`
+	TPM                 int `json:"tpm,omitempty"`
+	RPD                 int `json:"rpd,omitempty"`
+	MaxConcurrency      int `json:"max_concurrency,omitempty"`
+}
+
 // AgentConfig holds configuration for a single agent.
 type AgentConfig struct {
-	Type           string            `json:"type"`                      // "acp", "cli", or "http"
-	Command        string            `json:"command,omitempty"`         // binary path (cli/acp type)
-	Args           []string          `json:"args,omitempty"`            // extra args for command (e.g. ["acp"] for cursor)
-	Aliases        []string          `json:"aliases,omitempty"`         // custom trigger commands (e.g. ["gpt", "4o"])
-	Cwd            string            `json:"cwd,omitempty"`             // working directory (workspace)
-	Env            map[string]string `json:"env,omitempty"`             // extra environment variables (cli/acp type)
-	Model          string            `json:"model,omitempty"`           // model name
-	SystemPrompt   string            `json:"system_prompt,omitempty"`   // system prompt
-	Endpoint       string            `json:"endpoint,omitempty"`        // API endpoint (http type)
-	APIKey         string            `json:"api_key,omitempty"`         // API key (http type)
-	Headers        map[string]string `json:"headers,omitempty"`         // extra HTTP headers (http type)
-	MaxHistory     int               `json:"max_history,omitempty"`     // max history (http type)
-	Models         []string          `json:"models,omitempty"`          // candidate pool for /mod (http type)
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty"` // http agent request timeout (0 = default 300s)
+	Type                string                `json:"type"`                      // "acp", "cli", or "http"
+	Command             string                `json:"command,omitempty"`         // binary path (cli/acp type)
+	Args                []string              `json:"args,omitempty"`            // extra args for command (e.g. ["acp"] for cursor)
+	Aliases             []string              `json:"aliases,omitempty"`         // custom trigger commands (e.g. ["gpt", "4o"])
+	Cwd                 string                `json:"cwd,omitempty"`             // working directory (workspace)
+	Env                 map[string]string     `json:"env,omitempty"`             // extra environment variables (cli/acp type)
+	Model               string                `json:"model,omitempty"`           // model name
+	SystemPrompt        string                `json:"system_prompt,omitempty"`   // system prompt
+	Endpoint            string                `json:"endpoint,omitempty"`        // API endpoint (http type)
+	Protocol            string                `json:"protocol,omitempty"`        // openai (default) or anthropic
+	APIKey              string                `json:"api_key,omitempty"`         // API key (http type)
+	Headers             map[string]string     `json:"headers,omitempty"`         // extra HTTP headers (http type)
+	MaxHistory          int                   `json:"max_history,omitempty"`     // max history (http type)
+	Models              []string              `json:"models,omitempty"`          // candidate pool for /mod (http type)
+	StateKey            string                `json:"-"`                         // runtime-owned conversation state namespace
+	TimeoutSeconds      int                   `json:"timeout_seconds,omitempty"` // http agent request timeout (0 = default 300s)
+	MaxInputTokens      int                   `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens     int                   `json:"max_output_tokens,omitempty"`
+	HistoryBudgetTokens int                   `json:"history_budget_tokens,omitempty"`
+	ReserveOutputTokens int                   `json:"reserve_output_tokens,omitempty"`
+	RequestsPerMinute   int                   `json:"requests_per_minute,omitempty"`
+	TokensPerMinute     int                   `json:"tokens_per_minute,omitempty"`
+	RequestsPerDay      int                   `json:"requests_per_day,omitempty"`
+	MaxConcurrency      int                   `json:"max_concurrency,omitempty"`
+	FallbackAgents      []string              `json:"fallback_agents,omitempty"`
+	ModelLimits         map[string]ModelLimit `json:"model_limits,omitempty"`
 }
 
 // BuildAliasMap builds a map from custom alias to agent name from all agent configs.
@@ -164,7 +216,10 @@ func BuildAliasMap(agents map[string]AgentConfig) map[string]string {
 // DefaultConfig returns an empty configuration.
 func DefaultConfig() *Config {
 	return &Config{
-		Agents: make(map[string]AgentConfig),
+		Agents:             make(map[string]AgentConfig),
+		VideoUnderstanding: VideoUnderstandingConfig{Enabled: true},
+		Vibe:               VibeConfig{Enabled: true},
+		Office:             OfficeConfig{Enabled: true},
 	}
 }
 
@@ -234,5 +289,5 @@ func Save(cfg *Config) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	return os.WriteFile(path, data, 0o600)
+	return atomicfile.WriteFile(path, data, 0o600)
 }

@@ -190,7 +190,7 @@ func memoryLearnTextUsable(text string) bool {
 	if text == "" || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "@") {
 		return false
 	}
-	if strings.HasPrefix(text, "Please analyze the attached image") {
+	if strings.HasPrefix(text, "请分析这张图片") {
 		return false
 	}
 	if utf8.RuneCountInString(text) > memoryLearnMaxMessageRunes {
@@ -367,10 +367,10 @@ func memoryCategoryLabel(entry MemoryEntry) string {
 func parseMemoryLearnOutput(raw string) ([]MemoryLearnedFact, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, fmt.Errorf("empty model output")
+		return nil, fmt.Errorf("模型没有返回内容")
 	}
 	if len(raw) > 64<<10 {
-		return nil, fmt.Errorf("model output too large")
+		return nil, fmt.Errorf("模型返回内容过大")
 	}
 
 	wire, err := decodeMemoryLearnWire(raw)
@@ -435,7 +435,7 @@ func decodeMemoryLearnWire(raw string) ([]memoryLearnWireFact, error) {
 			}
 		}
 	}
-	return nil, fmt.Errorf("no JSON memory array found")
+	return nil, fmt.Errorf("没有找到 JSON 记忆数组")
 }
 
 func parseMemoryID(value any) int64 {

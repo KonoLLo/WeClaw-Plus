@@ -32,6 +32,15 @@ func ExtractImageURLs(text string) []string {
 	return urls
 }
 
+// ValidateRemoteMediaURL rejects local paths and URLs that could reach private
+// services through a direct connection, DNS answer or redirect.
+func ValidateRemoteMediaURL(raw string) error {
+	if _, err := validateWebURL(raw); err != nil {
+		return fmt.Errorf("媒体地址被安全策略拦截")
+	}
+	return nil
+}
+
 // SendMediaFromURL sends a local file or downloads from a URL and sends it as a media message.
 func SendMediaFromURL(ctx context.Context, client *ilink.Client, toUserID, mediaURL, contextToken string) error {
 	// Check if it's a local file
@@ -40,11 +49,11 @@ func SendMediaFromURL(ctx context.Context, client *ilink.Client, toUserID, media
 	}
 	// Must be a valid HTTP URL to download
 	if !strings.HasPrefix(mediaURL, "http://") && !strings.HasPrefix(mediaURL, "https://") {
-		return fmt.Errorf("unsupported media path (not a local file and not an HTTP URL): %s", mediaURL)
+		return fmt.Errorf("不支持的媒体地址（既不是本地文件也不是 HTTP 地址）：%s", mediaURL)
 	}
 	data, contentType, err := downloadFile(ctx, mediaURL)
 	if err != nil {
-		return fmt.Errorf("download %s: %w", mediaURL, err)
+		return fmt.Errorf("下载 %s 失败：%w", mediaURL, err)
 	}
 
 	return sendMediaData(ctx, client, toUserID, filenameFromURL(mediaURL), mediaURL, data, contentType, contextToken)
@@ -52,9 +61,27 @@ func SendMediaFromURL(ctx context.Context, client *ilink.Client, toUserID, media
 
 // SendMediaFromPath reads a local file and sends it as a media message.
 func SendMediaFromPath(ctx context.Context, client *ilink.Client, toUserID, path, contextToken string) error {
-	data, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return fmt.Errorf("读取 %s 失败：%w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("媒体路径不是普通文件：%s", path)
+	}
+	if info.Size() > mediaDownloadMaxBytes {
+		return fmt.Errorf("媒体文件超过 %d 字节", mediaDownloadMaxBytes)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败：%w", path, err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, mediaDownloadMaxBytes+1))
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败：%w", path, err)
+	}
+	if len(data) > mediaDownloadMaxBytes {
+		return fmt.Errorf("媒体文件超过 %d 字节", mediaDownloadMaxBytes)
 	}
 
 	return sendMediaData(ctx, client, toUserID, filepath.Base(path), path, data, inferContentType(path), contextToken)
@@ -67,7 +94,7 @@ func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName
 	if contextToken == "" {
 		token, err := ilink.LoadContextToken(client.BotID(), toUserID)
 		if err != nil {
-			return fmt.Errorf("load context token: %w", err)
+			return fmt.Errorf("加载会话令牌失败：%w", err)
 		}
 		contextToken = token
 	}
@@ -78,7 +105,7 @@ func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName
 
 	uploaded, err := UploadFileToCDN(ctx, client, data, toUserID, cdnMediaType)
 	if err != nil {
-		return fmt.Errorf("upload to CDN: %w", err)
+		return fmt.Errorf("上传到 CDN 失败：%w", err)
 	}
 
 	media := &ilink.MediaInfo{
@@ -131,10 +158,10 @@ func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName
 
 	resp, err := client.SendMessage(ctx, req)
 	if err != nil {
-		return fmt.Errorf("send media message: %w", err)
+		return fmt.Errorf("发送媒体消息失败：%w", err)
 	}
 	if resp.Ret != 0 {
-		return fmt.Errorf("send media failed: ret=%d errmsg=%s", resp.Ret, resp.ErrMsg)
+		return fmt.Errorf("发送媒体消息失败：ret=%d，errmsg=%s", resp.Ret, resp.ErrMsg)
 	}
 	if resp.MessageID != "" {
 		mediaPath := ""
@@ -150,16 +177,20 @@ func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName
 	return nil
 }
 
-func downloadFile(ctx context.Context, url string) ([]byte, string, error) {
+func downloadFile(ctx context.Context, rawURL string) ([]byte, string, error) {
+	u, err := validateWebURL(rawURL)
+	if err != nil {
+		return nil, "", fmt.Errorf("媒体地址被安全策略拦截")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, "", err
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newWebFetchClient(60 * time.Second).Do(req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -169,14 +200,17 @@ func downloadFile(ctx context.Context, url string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, mediaDownloadMaxBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) > mediaDownloadMaxBytes {
+		return nil, "", fmt.Errorf("媒体文件超过 %d 字节", mediaDownloadMaxBytes)
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
-		contentType = inferContentType(url)
+		contentType = inferContentType(rawURL)
 	}
 
 	return data, contentType, nil

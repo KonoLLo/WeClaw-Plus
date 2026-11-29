@@ -535,24 +535,6 @@ func reminderCleanBoundary(s string) bool {
 	return r == ' ' || r == '\t' || strings.ContainsRune("，,。.：:；;！!？?、", r)
 }
 
-func formatChattyReminder(text string) string {
-	text = strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
-	text = strings.TrimRight(text, " \t\r\n。.!！?？;；")
-	if text == "" {
-		return "到点啦，别忘了。"
-	}
-	if strings.HasPrefix(text, "记得") || strings.HasPrefix(text, "别忘") ||
-		strings.HasPrefix(text, "该") || strings.HasSuffix(text, "吧") ||
-		strings.HasSuffix(text, "啦") || strings.HasSuffix(text, "呀") ||
-		strings.HasSuffix(text, "啊") || strings.HasSuffix(text, "哦") {
-		return "到点啦，" + text + "。"
-	}
-	if strings.HasSuffix(text, "了") {
-		return "到点啦，该" + text + "。"
-	}
-	return "到点啦，记得" + text + "。"
-}
-
 func reminderChatPrompt(content string) string {
 	return fmt.Sprintf("现在就是定时提醒时间。请像朋友聊天一样，直接对用户说一句自然、口语化的提醒，提醒内容：%s。只输出这一句话，不要用“提醒：”标题、列表或 Markdown，不要解释，也不要反问。", content)
 }
@@ -616,6 +598,7 @@ func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Clien
 		Schedule: req.Schedule,
 		Message:  req.Content,
 		UserID:   msg.FromUserID,
+		BotID:    client.BotID(),
 		Direct:   true,
 		State: JobState{
 			NextRunAt:   req.Next,

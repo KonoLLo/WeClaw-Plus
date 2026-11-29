@@ -31,6 +31,24 @@ func TestExtractImageURLs_RelativeURL(t *testing.T) {
 	}
 }
 
+func TestValidateRemoteMediaURL(t *testing.T) {
+	for _, raw := range []string{
+		"/etc/passwd",
+		"file:///etc/passwd",
+		"http://127.0.0.1:8080/a.png",
+		"http://localhost/a.png",
+		"http://169.254.169.254/latest/meta-data",
+		"http://10.0.0.1/a.png",
+	} {
+		if err := ValidateRemoteMediaURL(raw); err == nil {
+			t.Fatalf("ValidateRemoteMediaURL(%q) should reject local/private media", raw)
+		}
+	}
+	if err := ValidateRemoteMediaURL("https://example.com/a.png"); err != nil {
+		t.Fatalf("public HTTPS media rejected: %v", err)
+	}
+}
+
 func TestFilenameFromURL(t *testing.T) {
 	tests := []struct {
 		url  string

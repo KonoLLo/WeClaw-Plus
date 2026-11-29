@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	quoteRetention     = 30 * 24 * time.Hour
+	quoteRetention     = 14 * 24 * time.Hour
 	quoteMaxRecords    = 10_000
 	quoteMaxBodyRunes  = 16_000
 	quoteFlushDebounce = 500 * time.Millisecond

@@ -3,12 +3,21 @@ package ilink
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
+func setContextStoreTestHome(t *testing.T, home string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	}
+}
+
 func TestContextTokenStoreRoundTrip(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setContextStoreTestHome(t, home)
 
 	botID := "bot@example"
 	userID := "user@im.wechat"
@@ -34,7 +43,7 @@ func TestContextTokenStoreRoundTrip(t *testing.T) {
 
 func TestClearContextTokens(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setContextStoreTestHome(t, home)
 
 	botID := "bot@example"
 	userID := "user@im.wechat"

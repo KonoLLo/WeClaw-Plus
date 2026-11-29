@@ -1,11 +1,8 @@
 package messaging
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -14,6 +11,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
 const (
@@ -34,10 +33,10 @@ const (
 )
 
 var (
-	ErrMemorySecret  = errors.New("memory looks like a secret")
-	ErrMemoryFull    = errors.New("memory is full")
-	ErrMemoryTooLong = errors.New("memory text is too long")
-	ErrMemoryEmpty   = errors.New("memory text is empty")
+	ErrMemorySecret  = errors.New("记忆内容疑似密钥或敏感信息")
+	ErrMemoryFull    = errors.New("记忆已满")
+	ErrMemoryTooLong = errors.New("记忆内容太长")
+	ErrMemoryEmpty   = errors.New("记忆内容为空")
 
 	memorySecretPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)(我的|my)\s*(密码|口令|password|passwd|api[_ -]?key|access[_ -]?token|secret|token|密钥|令牌|身份证号?|银行卡号?|信用卡号?|验证码)`),
@@ -46,40 +45,41 @@ var (
 	}
 )
 
-type MemoryEntry struct {
-	ID        int64      `json:"id"`
-	Text      string     `json:"text"`
-	Source    string     `json:"source,omitempty"`   // "" = saved by /记住, "auto" = learned from chat
-	Category  string     `json:"category,omitempty"` // profile, work, note
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt *time.Time `json:"updated_at,omitempty"`
-}
+type MemoryEntry = store.MemoryEntry
 
 type memoryFile struct {
 	Version int                      `json:"version"`
 	Users   map[string][]MemoryEntry `json:"users"`
 }
 
-// MemoryStore persists short user notes in one JSON file. It is safe for
-// concurrent use by multiple handler goroutines.
+// MemoryStore persists short user notes in the unified SQLite database. It is
+// safe for concurrent use by multiple handler goroutines.
 type MemoryStore struct {
 	mu     sync.Mutex
-	path   string
+	db     *store.DB
 	data   memoryFile
 	nextID int64
 }
 
 func DefaultMemoryStorePath() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".weclaw", "memory.json"), nil
+	return store.DefaultDBPath()
+}
+
+func DefaultLegacyMemoryStorePath() (string, error) {
+	return store.DefaultLegacyMemoryPath()
 }
 
 func NewMemoryStore(path string) (*MemoryStore, error) {
+	db, err := store.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return NewMemoryStoreWithDB(db)
+}
+
+func NewMemoryStoreWithDB(db *store.DB) (*MemoryStore, error) {
 	s := &MemoryStore{
-		path: path,
+		db:   db,
 		data: memoryFile{Version: 1, Users: make(map[string][]MemoryEntry)},
 	}
 	if err := s.load(); err != nil {
@@ -88,28 +88,19 @@ func NewMemoryStore(path string) (*MemoryStore, error) {
 	return s, nil
 }
 
+func (s *MemoryStore) Close() error {
+	return s.db.Close()
+}
+
 func (s *MemoryStore) load() error {
-	data, err := os.ReadFile(s.path)
+	records, err := s.db.ListMemoryEntries()
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("read memory: %w", err)
+		return err
 	}
-	if len(data) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(data, &s.data); err != nil {
-		return fmt.Errorf("parse memory: %w", err)
-	}
-	if s.data.Users == nil {
-		s.data.Users = make(map[string][]MemoryEntry)
-	}
-	for _, entries := range s.data.Users {
-		for _, e := range entries {
-			if e.ID > s.nextID {
-				s.nextID = e.ID
-			}
+	for _, record := range records {
+		s.data.Users[record.UserID] = append(s.data.Users[record.UserID], record.Entry)
+		if record.Entry.ID > s.nextID {
+			s.nextID = record.Entry.ID
 		}
 	}
 	return nil
@@ -146,7 +137,7 @@ func (s *MemoryStore) Add(userID, text string) (MemoryEntry, error) {
 	}
 	s.nextID = entry.ID
 	s.data.Users[userID] = append(entries, entry)
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveLocked(userID); err != nil {
 		s.nextID = entry.ID - 1
 		if len(entries) == 0 {
 			delete(s.data.Users, userID)
@@ -204,7 +195,7 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 			updated.UpdatedAt = &now
 			entries[i] = updated
 			s.data.Users[userID] = entries
-			if err := s.saveLocked(); err != nil {
+			if err := s.saveLocked(userID); err != nil {
 				s.data.Users[userID] = original
 				return MemoryEntry{}, false, err
 			}
@@ -227,7 +218,7 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 		updated.UpdatedAt = &now
 		entries[i] = updated
 		s.data.Users[userID] = entries
-		if err := s.saveLocked(); err != nil {
+		if err := s.saveLocked(userID); err != nil {
 			s.data.Users[userID] = original
 			return MemoryEntry{}, false, err
 		}
@@ -266,7 +257,7 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 	s.nextID = entry.ID
 	entries = append(entries, entry)
 	s.data.Users[userID] = entries
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveLocked(userID); err != nil {
 		s.nextID = entry.ID - 1
 		s.data.Users[userID] = original
 		return MemoryEntry{}, false, err
@@ -325,46 +316,15 @@ func (s *MemoryStore) Forget(userID string, id int64) (MemoryEntry, bool, error)
 	} else {
 		s.data.Users[userID] = next
 	}
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveLocked(userID); err != nil {
 		s.data.Users[userID] = entries
 		return MemoryEntry{}, false, err
 	}
 	return removed, true, nil
 }
 
-func (s *MemoryStore) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return fmt.Errorf("create memory dir: %w", err)
-	}
-	data, err := json.MarshalIndent(s.data, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal memory: %w", err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".memory-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create memory temp: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod memory temp: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write memory temp: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync memory temp: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close memory temp: %w", err)
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		return fmt.Errorf("replace memory: %w", err)
-	}
-	return nil
+func (s *MemoryStore) saveLocked(userID string) error {
+	return s.db.ReplaceMemoryEntries(userID, s.data.Users[userID])
 }
 
 func normalizeMemoryText(text string) string {

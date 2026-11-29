@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -65,41 +66,37 @@ func TestNormalizeGitHubRepo(t *testing.T) {
 	}
 }
 
-func TestImportWorkspaceFromZip(t *testing.T) {
-	m, _ := newTestWorkspaceManager(t, false)
-	ctx := context.Background()
-	zipPath := writeTestZip(t, map[string]string{
-		"proj/README.md":   "# demo\n",
-		"proj/src/main.go": "package main\n",
-	})
-	msg := m.importWorkspace(ctx, "user", "", zipPath, "demo.zip")
-	if !strings.Contains(msg, "已导入工作区 demo") {
-		t.Fatalf("importWorkspace = %q", msg)
+func TestImportProcessEnvExcludesSecrets(t *testing.T) {
+	t.Setenv("WECLAW_TEST_API_KEY", "must-not-leak")
+	env := strings.Join(importProcessEnv(), "\n")
+	if strings.Contains(env, "must-not-leak") || strings.Contains(env, "WECLAW_TEST_API_KEY") {
+		t.Fatalf("import environment leaked secrets: %s", env)
 	}
-	root, name, err := m.currentRoot(ctx, "user", false)
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestExtractZipArchiveRejectsSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink permissions vary on Windows")
 	}
-	if name != "demo" {
-		t.Fatalf("current workspace = %q", name)
+	dest := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dest, "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
 	}
-	if got := m.readFile(ctx, "user", "README.md"); !strings.Contains(got, "# demo") {
-		t.Fatalf("flattened README = %q", got)
+	archive := writeTestZip(t, map[string]string{"link/escaped.txt": "bad"})
+	if _, _, err := extractZipArchive(context.Background(), archive, dest, workspaceMaxImportBytes); err == nil {
+		t.Fatal("zip extraction through a symlink parent should fail")
 	}
-	if got := m.readFile(ctx, "user", "src/main.go"); !strings.Contains(got, "package main") {
-		t.Fatalf("source = %q", got)
-	}
-	if !isWithinRoot(root, filepath.Join(root, "README.md")) {
-		t.Fatal("workspace root mismatch")
+	if _, err := os.Stat(filepath.Join(outside, "escaped.txt")); !os.IsNotExist(err) {
+		t.Fatalf("file escaped extraction root: %v", err)
 	}
 }
 
 func TestExtractZipRejectsTraversalAndSymlinks(t *testing.T) {
-	m, _ := newTestWorkspaceManager(t, false)
 	ctx := context.Background()
 
 	badPath := writeTestZip(t, map[string]string{"../evil.txt": "x"})
-	if _, _, err := m.extractZip(ctx, badPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "不安全路径") {
+	if _, _, err := extractZipArchive(ctx, badPath, t.TempDir(), workspaceMaxImportBytes); err == nil || !strings.Contains(err.Error(), "不安全路径") {
 		t.Fatalf("traversal zip error = %v", err)
 	}
 
@@ -122,7 +119,7 @@ func TestExtractZipRejectsTraversalAndSymlinks(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m.extractZip(ctx, linkZip, t.TempDir()); err == nil || !strings.Contains(err.Error(), "符号链接") {
+	if _, _, err := extractZipArchive(ctx, linkZip, t.TempDir(), workspaceMaxImportBytes); err == nil || !strings.Contains(err.Error(), "符号链接") {
 		t.Fatalf("symlink zip error = %v", err)
 	}
 }

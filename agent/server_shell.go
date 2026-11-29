@@ -2,11 +2,14 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +38,7 @@ var serverShellTools = []map[string]any{{
 			"凡是被问到这台服务器的真实情况（跑了什么服务/容器、状态如何、有没有装某软件），都必须先调用本工具实际执行命令，再根据输出回答。" +
 			"绝不编造命令输出：没有调用工具就不要声称执行过命令、不要贴出“结果”；命令失败或没有输出就照实说明。" +
 			"不要执行会清盘、重装系统或关机的破坏性命令。" +
+			"写文件时优先使用相对路径，文件会落在 server_shell.work_dir；用户明确要求“发给我”时，程序会发送本次命令登记到的产出物，不要只回复“已保存”。" +
 			"删除、终止进程、停/重启服务、清理日志或缓存、改防火墙或定时任务这类命令不会立即执行，工具会返回“需要用户确认”。" +
 			"这时请把命令原文完整告诉用户，请他回复「确认」再执行；不要重试该命令，也不要换别的命令绕过。用户确认后系统会自己执行并把结果告诉你。",
 		"parameters": map[string]any{
@@ -54,11 +58,71 @@ var serverShellTools = []map[string]any{{
 // through config: the model calls it via function calling, so every guard here
 // is the last line between a chat message and the host.
 type ServerShell struct {
-	Timeout        time.Duration
-	MaxOutputBytes int
+	Timeout          time.Duration
+	MaxOutputBytes   int
+	User             string
+	WorkDir          string
+	AllowPrivileged  bool
+	PrivilegeChecker func() bool
+	QuotaChecker     func(userID string) error
 }
 
-func NewServerShell(timeoutSeconds, maxOutputKB int) *ServerShell {
+// quotaUserContextKey carries the account-scoped user through agent tool calls
+// without changing the public Office or shell tool interfaces.
+type quotaUserContextKey struct{}
+
+// WithQuotaUserID identifies the account whose storage a tool call may consume.
+func WithQuotaUserID(ctx context.Context, userID string) context.Context {
+	return context.WithValue(ctx, quotaUserContextKey{}, userID)
+}
+
+// QuotaUserIDFromContext returns the account-scoped user for quota checks.
+func QuotaUserIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	userID, _ := ctx.Value(quotaUserContextKey{}).(string)
+	return userID
+}
+
+var defaultShellQuotaChecker = struct {
+	sync.RWMutex
+	fn func(string) error
+}{}
+
+// SetDefaultShellQuotaChecker installs the process-wide storage gate. A shell's
+// explicit QuotaChecker takes precedence, which keeps isolated tests and
+// per-project checks independent.
+func SetDefaultShellQuotaChecker(fn func(string) error) {
+	defaultShellQuotaChecker.Lock()
+	defaultShellQuotaChecker.fn = fn
+	defaultShellQuotaChecker.Unlock()
+}
+
+func (s *ServerShell) checkQuota(ctx context.Context, conversationID string) error {
+	if s == nil {
+		return nil
+	}
+	checker := s.QuotaChecker
+	if checker == nil {
+		defaultShellQuotaChecker.RLock()
+		checker = defaultShellQuotaChecker.fn
+		defaultShellQuotaChecker.RUnlock()
+	}
+	if checker == nil {
+		return nil
+	}
+	userID := QuotaUserIDFromContext(ctx)
+	if userID == "" {
+		userID = conversationID
+	}
+	if err := checker(userID); err != nil {
+		return fmt.Errorf("磁盘配额不足/数据盘预留不足：%w", err)
+	}
+	return nil
+}
+
+func NewServerShell(timeoutSeconds, maxOutputKB int, shellUser ...string) *ServerShell {
 	s := &ServerShell{Timeout: defaultShellTimeout, MaxOutputBytes: defaultShellOutput}
 	if timeoutSeconds > 0 {
 		s.Timeout = time.Duration(timeoutSeconds) * time.Second
@@ -66,13 +130,27 @@ func NewServerShell(timeoutSeconds, maxOutputKB int) *ServerShell {
 	if maxOutputKB > 0 {
 		s.MaxOutputBytes = maxOutputKB << 10
 	}
+	if len(shellUser) > 0 {
+		s.User = strings.TrimSpace(shellUser[0])
+	}
 	return s
+}
+
+func (s *ServerShell) canRunPrivileged() bool {
+	if s == nil {
+		return false
+	}
+	if s.PrivilegeChecker != nil {
+		return s.PrivilegeChecker()
+	}
+	return s.AllowPrivileged
 }
 
 // blockedShellPatterns stop whole-host damage (disk wipe, reboot, fork bomb).
 // Service restarts and log reads stay allowed: that is the point of the tool.
 var blockedShellPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\brm\s+(-[a-z-]+\s+)*/(\*)?(\s|$)`),
+	regexp.MustCompile(`(?i)\bfind\s+/(?:\s|$)[^|;]*-delete\b`),
 	regexp.MustCompile(`(?i)\bmkfs\b`),
 	regexp.MustCompile(`(?i)\bdd\b[^|]*\bof=/dev/`),
 	regexp.MustCompile(`(?i)\b(shutdown|reboot|halt|poweroff)\b`),
@@ -88,15 +166,16 @@ var blockedShellPatterns = []*regexp.Regexp{
 var confirmShellPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(^|[;&|]\s*|\bsudo\s+|\bxargs\s+)\s*(rm|rmdir|unlink)\s`),
 	regexp.MustCompile(`(?i)\b-exec\s+(rm|shred)\b`),
-	regexp.MustCompile(`(?i)(^|[;&|]\s*|\bsudo\s+)\s*(mv|truncate|shred)\s`),
+	regexp.MustCompile(`(?i)(^|[;&|]\s*|\bsudo\s+)\s*(mv|truncate|shred|cp|install|tee|rsync)\s`),
 	regexp.MustCompile(`(?i)\b(kill|pkill|killall)\s`),
-	regexp.MustCompile(`(?i)\bsystemctl\s+(stop|restart|try-restart|reload|disable|mask|kill|daemon-reload)\b`),
-	regexp.MustCompile(`(?i)\bservice\s+\S+\s+(stop|restart|reload)\b`),
+	regexp.MustCompile(`(?i)\bsystemctl\s+(start|stop|restart|try-restart|reload|disable|mask|unmask|enable|kill|daemon-reload|edit|link|revert|set-property)\b`),
+	regexp.MustCompile(`(?i)\bservice\s+\S+\s+(start|stop|restart|reload)\b`),
 	regexp.MustCompile(`(?i)\bjournalctl\b[^|;]*--vacuum`),
 	regexp.MustCompile(`(?i)\bfind\b[^|;]*\s-delete\b`),
 	regexp.MustCompile(`(?i)\bsed\s+-i\b`),
-	regexp.MustCompile(`(?i)\b(chmod|chown)\s+-R\b`),
-	regexp.MustCompile(`(?i)\bdocker\b[^|;]*\b(rm|rmi|prune|volume\s+rm|network\s+rm)\b`),
+	regexp.MustCompile(`(?i)\bperl\s+-[a-z]*p[a-z]*\b`),
+	regexp.MustCompile(`(?i)\b(chmod|chown|chattr|setfacl)\b`),
+	regexp.MustCompile(`(?i)\bdocker\b[^|;]*\b(start|stop|restart|update|rename|pause|unpause|kill|rm|rmi|prune|volume\s+rm|network\s+rm)\b`),
 	regexp.MustCompile(`(?i)\b(apt|apt-get|dpkg|yum|dnf|zypper)\b[^|;]*\b(remove|purge|autoremove|erase|clean)\b`),
 	regexp.MustCompile(`(?i)\b(iptables|ip6tables|nft|ufw|firewall-cmd)\b`),
 	regexp.MustCompile(`(?i)\bcrontab\b`),
@@ -123,11 +202,15 @@ var protectedShellPaths = []string{
 var protectedShellServices = regexp.MustCompile(`(?i)(^|[\s/])(weclaw|qzsz-server|qzsz-tlsfront|tls-front|mariadb|mysqld|mysql|pm-gateway|pm-gm-back|sing-box)(\.service)?(\s|$)`)
 
 var destructiveShellPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(rm|rmdir|unlink|mv|truncate|shred|chmod|chown|chattr)\b`),
-	regexp.MustCompile(`(?i)\bsystemctl\s+(stop|restart|try-restart|reload|disable|mask|kill)\b`),
-	regexp.MustCompile(`(?i)\bservice\s+\S+\s+(stop|restart|reload)\b`),
+	regexp.MustCompile(`(?i)\b(rm|rmdir|unlink|mv|truncate|shred|chmod|chown|chattr|setfacl|cp|install|tee|rsync)\b`),
+	regexp.MustCompile(`(?i)\bsed\s+-i\b`),
+	regexp.MustCompile(`(?i)\bperl\s+-[a-z]*p[a-z]*\b`),
+	regexp.MustCompile(`(?i)\bfind\b[^|;]*\s-delete\b`),
+	regexp.MustCompile(`(?i)\bsystemctl\s+(start|stop|restart|try-restart|reload|disable|mask|unmask|enable|kill|edit|link|revert|set-property)\b`),
+	regexp.MustCompile(`(?i)\bservice\s+\S+\s+(start|stop|restart|reload)\b`),
 	regexp.MustCompile(`(?i)\b(kill|pkill|killall)\s`),
 	regexp.MustCompile(`(?i)\b(dd|fdisk|parted|mkfs\S*)\b`),
+	regexp.MustCompile(`(?i)\bdocker\b[^|;]*\b(start|stop|restart|update|rename|pause|unpause|kill|rm|rmi|prune)\b`),
 	regexp.MustCompile(`(?i)>\s*/(etc|boot|root|opt|home|var/lib)`),
 }
 
@@ -139,41 +222,72 @@ type pendingShellCommand struct {
 
 var shellPendingStore = struct {
 	sync.Mutex
-	items map[string]pendingShellCommand
-}{items: make(map[string]pendingShellCommand)}
+	items map[string][]pendingShellCommand
+}{items: make(map[string][]pendingShellCommand)}
 
 func stageShellPending(conversationID, command string) {
 	log.Printf("[shell] staged for confirmation (conversation=%s): %s", conversationID, truncateForLog(command, 300))
 	shellPendingStore.Lock()
 	defer shellPendingStore.Unlock()
-	shellPendingStore.items[conversationID] = pendingShellCommand{Command: command, CreatedAt: time.Now()}
+	shellPendingStore.items[conversationID] = append(shellPendingStore.items[conversationID], pendingShellCommand{Command: command, CreatedAt: time.Now()})
 }
 
-// PeekShellPending returns the staged command and when it was staged, without
-// consuming it. The handler compares the timestamp around a chat turn so an
-// older pending command cannot hijack an unrelated reply.
+func pruneExpiredShellPendingLocked(conversationID string) {
+	items := shellPendingStore.items[conversationID]
+	firstValid := 0
+	for firstValid < len(items) && time.Since(items[firstValid].CreatedAt) > pendingShellTTL {
+		firstValid++
+	}
+	if firstValid == 0 {
+		return
+	}
+	if firstValid >= len(items) {
+		delete(shellPendingStore.items, conversationID)
+		return
+	}
+	shellPendingStore.items[conversationID] = items[firstValid:]
+}
+
+// PeekShellPending returns the oldest staged command without consuming it.
 func PeekShellPending(conversationID string) (string, time.Time, bool) {
-	shellPendingStore.Lock()
-	defer shellPendingStore.Unlock()
-	item, ok := shellPendingStore.items[conversationID]
-	if !ok || time.Since(item.CreatedAt) > pendingShellTTL {
+	commands, stagedAt, ok := PeekShellPendingCommands(conversationID)
+	if !ok {
 		return "", time.Time{}, false
 	}
-	return item.Command, item.CreatedAt, true
+	return commands[0], stagedAt, true
 }
 
-// TakeShellPending returns (and consumes) the command staged for this
-// conversation. Expired entries are dropped.
+// PeekShellPendingCommands returns every staged command and the newest stage
+// timestamp, allowing one model turn to request several confirmations safely.
+func PeekShellPendingCommands(conversationID string) ([]string, time.Time, bool) {
+	shellPendingStore.Lock()
+	defer shellPendingStore.Unlock()
+	pruneExpiredShellPendingLocked(conversationID)
+	items := shellPendingStore.items[conversationID]
+	if len(items) == 0 {
+		return nil, time.Time{}, false
+	}
+	commands := make([]string, 0, len(items))
+	for _, item := range items {
+		commands = append(commands, item.Command)
+	}
+	return commands, items[len(items)-1].CreatedAt, true
+}
+
+// TakeShellPending consumes the oldest staged command. Expired entries are dropped.
 func TakeShellPending(conversationID string) (string, bool) {
 	shellPendingStore.Lock()
 	defer shellPendingStore.Unlock()
-	item, ok := shellPendingStore.items[conversationID]
-	if !ok {
+	pruneExpiredShellPendingLocked(conversationID)
+	items := shellPendingStore.items[conversationID]
+	if len(items) == 0 {
 		return "", false
 	}
-	delete(shellPendingStore.items, conversationID)
-	if time.Since(item.CreatedAt) > pendingShellTTL {
-		return "", false
+	item := items[0]
+	if len(items) == 1 {
+		delete(shellPendingStore.items, conversationID)
+	} else {
+		shellPendingStore.items[conversationID] = items[1:]
 	}
 	return item.Command, true
 }
@@ -194,8 +308,22 @@ func needsShellConfirmation(command string) bool {
 	return false
 }
 
+var shellPathPattern = regexp.MustCompile(`(?i)(^|[\s"'=:(])/([^\s"';&|<>)]+)`)
+
+func normalizeShellCommandPaths(command string) string {
+	return shellPathPattern.ReplaceAllStringFunc(command, func(match string) string {
+		parts := shellPathPattern.FindStringSubmatch(match)
+		return parts[1] + path.Clean("/"+parts[2])
+	})
+}
+
+func sensitiveShellCommand(command string) bool {
+	lower := strings.ToLower(normalizeShellCommandPaths(command))
+	return strings.Contains(lower, ".weclaw") || strings.Contains(lower, "/proc/") && strings.Contains(lower, "environ")
+}
+
 func protectedShellCommand(command string) bool {
-	lower := strings.ToLower(command)
+	lower := strings.ToLower(normalizeShellCommandPaths(command))
 	destructive := false
 	for _, re := range destructiveShellPatterns {
 		if re.MatchString(command) {
@@ -214,6 +342,27 @@ func protectedShellCommand(command string) bool {
 	return protectedShellServices.MatchString(command)
 }
 
+func (s *ServerShell) Validate() error {
+	if err := configureShellIdentity(&exec.Cmd{}, s.User); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s.WorkDir) != "" {
+		abs, err := filepath.Abs(strings.TrimSpace(s.WorkDir))
+		if err != nil {
+			return fmt.Errorf("server_shell.work_dir 无效：%w", err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("server_shell.work_dir 不存在或不是目录：%s", abs)
+		}
+		if abs == string(filepath.Separator) {
+			return fmt.Errorf("server_shell.work_dir 不能是根目录")
+		}
+		s.WorkDir = abs
+	}
+	return nil
+}
+
 // Run executes one command without an owner-confirmation path. Dangerous
 // commands are refused outright; use RunFor when a conversation is available.
 func (s *ServerShell) Run(ctx context.Context, command string) (string, error) {
@@ -228,13 +377,23 @@ func (s *ServerShell) RunFor(ctx context.Context, conversationID, command string
 	if command == "" {
 		return "", fmt.Errorf("命令为空")
 	}
+	if _, _, err := parsePrivilegedShellCommand(command); err != nil {
+		return "", err
+	}
+	policyCommand := normalizeShellCommandPaths(command)
 	for _, re := range blockedShellPatterns {
-		if re.MatchString(command) {
+		if re.MatchString(policyCommand) {
 			return "", fmt.Errorf("命令被安全策略拦截（可能损坏系统）：%s", command)
 		}
 	}
 	if protectedShellCommand(command) {
 		return "", fmt.Errorf("命令被安全策略拦截（受保护的游戏/数据库路径或服务，机器人不允许操作）：%s", command)
+	}
+	if sensitiveShellCommand(command) {
+		return "", fmt.Errorf("命令被安全策略拦截（机器人凭据目录禁止访问）：%s", command)
+	}
+	if err := s.checkQuota(ctx, conversationID); err != nil {
+		return "", err
 	}
 	if needsShellConfirmation(command) {
 		if conversationID == "" {
@@ -243,50 +402,104 @@ func (s *ServerShell) RunFor(ctx context.Context, conversationID, command string
 		stageShellPending(conversationID, command)
 		return fmt.Sprintf("（未执行：这条命令需要用户本人确认）\n命令：%s\n请把命令原文完整发给用户，请他回复「确认」才会执行；回复「取消」作废（5 分钟内有效）。不要重试，也不要改用别的命令绕过。", command), nil
 	}
-	return s.execute(ctx, command)
+	out, runErr := s.execute(ctx, conversationID, command)
+	if quotaErr := s.checkQuota(ctx, conversationID); quotaErr != nil {
+		if runErr != nil {
+			return out, errors.Join(runErr, quotaErr)
+		}
+		return out, quotaErr
+	}
+	return out, runErr
 }
 
 // RunConfirmed runs a command the owner has just confirmed. The blacklist and
 // protected targets still apply.
-func (s *ServerShell) RunConfirmed(ctx context.Context, command string) (string, error) {
+func (s *ServerShell) RunConfirmed(ctx context.Context, command string, conversationID ...string) (string, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return "", fmt.Errorf("命令为空")
 	}
+	if _, _, err := parsePrivilegedShellCommand(command); err != nil {
+		return "", err
+	}
+	policyCommand := normalizeShellCommandPaths(command)
 	for _, re := range blockedShellPatterns {
-		if re.MatchString(command) {
+		if re.MatchString(policyCommand) {
 			return "", fmt.Errorf("命令被安全策略拦截（可能损坏系统）：%s", command)
 		}
 	}
 	if protectedShellCommand(command) {
 		return "", fmt.Errorf("命令被安全策略拦截（受保护的游戏/数据库路径或服务，机器人不允许操作）：%s", command)
 	}
-	return s.execute(ctx, command)
+	if sensitiveShellCommand(command) {
+		return "", fmt.Errorf("命令被安全策略拦截（机器人凭据目录禁止访问）：%s", command)
+	}
+	conversation := ""
+	if len(conversationID) > 0 {
+		conversation = conversationID[0]
+	}
+	if err := s.checkQuota(ctx, conversation); err != nil {
+		return "", err
+	}
+	out, runErr := s.execute(ctx, conversation, command)
+	if quotaErr := s.checkQuota(ctx, conversation); quotaErr != nil {
+		if runErr != nil {
+			return out, errors.Join(runErr, quotaErr)
+		}
+		return out, quotaErr
+	}
+	return out, runErr
 }
 
-func (s *ServerShell) execute(ctx context.Context, command string) (string, error) {
+func (s *ServerShell) execute(ctx context.Context, conversationID, command string) (string, error) {
+	log.Printf("[shell] executing (identity=%q): %s", s.User, truncateForLog(command, 300))
 	runCtx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(runCtx, "cmd", "/C", command)
-	} else {
-		cmd = exec.CommandContext(runCtx, "sh", "-c", command)
+	if privileged, ok, err := parsePrivilegedShellCommand(command); err != nil {
+		return "", err
+	} else if ok {
+		if !s.canRunPrivileged() {
+			return "", fmt.Errorf("当前账号无权执行特权运维命令")
+		}
+		cmd := exec.CommandContext(runCtx, privileged.Name, privileged.Args...)
+		cmd.Env = privilegedShellEnv()
+		configureShellProcessGroup(cmd)
+		cmd.WaitDelay = 3 * time.Second
+		if s.WorkDir != "" {
+			cmd.Dir = s.WorkDir
+		}
+		return s.runTracked(runCtx, cmd, conversationID, s.WorkDir)
 	}
-	output, err := cmd.CombinedOutput()
-	text := truncateShellOutput(string(output), s.MaxOutputBytes)
-	if runCtx.Err() == context.DeadlineExceeded {
+
+	cmd := newShellCommand(runCtx, command)
+	configureShellProcessGroup(cmd)
+	if err := configureShellIdentity(cmd, s.User); err != nil {
+		return "", err
+	}
+	if s.WorkDir != "" {
+		cmd.Dir = s.WorkDir
+	}
+	cmd.WaitDelay = 3 * time.Second
+	return s.runTracked(runCtx, cmd, conversationID, cmd.Dir)
+}
+
+func (s *ServerShell) finishExecution(ctx context.Context, out *shellOutputBuffer, runErr error) (string, error) {
+	text, truncated, total := out.result()
+	if truncated {
+		text += fmt.Sprintf("\n…（输出已截断，共 %d 字节）…\n", total)
+	}
+	if ctx.Err() == context.DeadlineExceeded {
 		if text != "" {
 			return text, fmt.Errorf("命令超时（%s），已返回部分输出", s.Timeout)
 		}
 		return "", fmt.Errorf("命令超时（%s）", s.Timeout)
 	}
-	if err != nil {
+	if runErr != nil {
 		if text != "" {
-			return text, fmt.Errorf("命令执行失败：%v", err)
+			return text, fmt.Errorf("命令执行失败：%v", runErr)
 		}
-		return "", fmt.Errorf("命令执行失败：%v", err)
+		return "", fmt.Errorf("命令执行失败：%v", runErr)
 	}
 	if text == "" {
 		return "（命令执行成功，没有输出）", nil

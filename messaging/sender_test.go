@@ -7,6 +7,14 @@ import (
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
+func TestFormatOutgoingTextAddsWeChatParagraphBreaks(t *testing.T) {
+	got := formatOutgoingText("最近产出物：\n条目一\n条目二\n\n重发：/artifacts 1")
+	want := "最近产出物：\n\n条目一\n\n条目二\n\n重发：/artifacts 1"
+	if got != want {
+		t.Fatalf("formatOutgoingText() = %q, want %q", got, want)
+	}
+}
+
 func TestBuildSendMessageRequestUsesOpenClaw244BaseInfo(t *testing.T) {
 	client := ilink.NewClient(&ilink.Credentials{
 		BotToken:   "token",

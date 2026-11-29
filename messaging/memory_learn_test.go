@@ -18,29 +18,26 @@ import (
 )
 
 func TestMemoryStoreUpsertAutoDeduplicatesAndReplaces(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 
-	manual, err := store.Add("u1", "喜欢喝美式")
+	manual, err := store.Add(scopedU1, "喜欢喝美式")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A learned fact close to a hand-saved note must not overwrite it.
-	got, isNew, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "喜欢喝美式咖啡", Category: "profile"})
+	got, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "喜欢喝美式咖啡", Category: "profile"})
 	if err != nil || isNew || got.ID != manual.ID {
 		t.Fatalf("manual note was changed: got=%#v isNew=%v err=%v", got, isNew, err)
 	}
-	if entries := store.List("u1"); len(entries) != 1 || entries[0].Text != "喜欢喝美式" {
+	if entries := store.List(scopedU1); len(entries) != 1 || entries[0].Text != "喜欢喝美式" {
 		t.Fatalf("manual note list changed: %#v", entries)
 	}
 
-	first, isNew, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "在做微信机器人", Category: "work"})
+	first, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "在做微信机器人", Category: "work"})
 	if err != nil || !isNew {
 		t.Fatalf("first auto fact: %#v isNew=%v err=%v", first, isNew, err)
 	}
-	second, isNew, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "用户正在做微信机器人项目", Category: "work"})
+	second, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "用户正在做微信机器人项目", Category: "work"})
 	if err != nil || isNew || second.ID != first.ID {
 		t.Fatalf("near duplicate should update in place: %#v isNew=%v err=%v", second, isNew, err)
 	}
@@ -48,7 +45,7 @@ func TestMemoryStoreUpsertAutoDeduplicatesAndReplaces(t *testing.T) {
 		t.Fatalf("auto text not refreshed: %q", second.Text)
 	}
 
-	third, isNew, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "在开发微信机器人", Category: "work"})
+	third, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "在开发微信机器人", Category: "work"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +53,7 @@ func TestMemoryStoreUpsertAutoDeduplicatesAndReplaces(t *testing.T) {
 		t.Fatalf("distinct fact unexpectedly deduplicated: %#v", third)
 	}
 
-	replaced, isNew, err := store.UpsertAuto("u1", MemoryLearnedFact{
+	replaced, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{
 		Text:       "用户正在开发微信机器人项目",
 		Category:   "work",
 		ReplacesID: third.ID,
@@ -65,27 +62,24 @@ func TestMemoryStoreUpsertAutoDeduplicatesAndReplaces(t *testing.T) {
 		t.Fatalf("replace by id failed: %#v isNew=%v err=%v", replaced, isNew, err)
 	}
 
-	if _, _, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "我的密码是 abc12345"}); !errors.Is(err, ErrMemorySecret) {
+	if _, _, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "我的密码是 abc12345"}); !errors.Is(err, ErrMemorySecret) {
 		t.Fatalf("secret err=%v, want ErrMemorySecret", err)
 	}
-	if _, _, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: strings.Repeat("长", memoryAutoMaxTextRunes+1)}); !errors.Is(err, ErrMemoryTooLong) {
+	if _, _, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: strings.Repeat("长", memoryAutoMaxTextRunes+1)}); !errors.Is(err, ErrMemoryTooLong) {
 		t.Fatalf("oversize err=%v, want ErrMemoryTooLong", err)
 	}
 }
 
 func TestMemoryStoreUpsertAutoEvictsOldestAutoNotManual(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	manual, err := store.Add("u1", "手动保存的偏好")
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
+	manual, err := store.Add(scopedU1, "手动保存的偏好")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	store.mu.Lock()
 	for i := 0; i < memoryAutoMaxPerUser; i++ {
-		store.data.Users["u1"] = append(store.data.Users["u1"], MemoryEntry{
+		store.data.Users[scopedU1] = append(store.data.Users[scopedU1], MemoryEntry{
 			ID:        int64(i + 2),
 			Text:      fmt.Sprintf("自动记忆 %d", i),
 			Source:    memorySourceAuto,
@@ -96,11 +90,11 @@ func TestMemoryStoreUpsertAutoEvictsOldestAutoNotManual(t *testing.T) {
 	store.nextID = int64(memoryAutoMaxPerUser + 1)
 	store.mu.Unlock()
 
-	added, isNew, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "用户刚学会的新事实", Category: "note"})
+	added, isNew, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "用户刚学会的新事实", Category: "note"})
 	if err != nil || !isNew {
 		t.Fatalf("upsert after full auto quota: %#v isNew=%v err=%v", added, isNew, err)
 	}
-	entries := store.List("u1")
+	entries := store.List(scopedU1)
 	if len(entries) != memoryAutoMaxPerUser+1 {
 		t.Fatalf("entry count = %d, want %d", len(entries), memoryAutoMaxPerUser+1)
 	}
@@ -153,22 +147,22 @@ func TestParseMemoryLearnOutput(t *testing.T) {
 
 func TestMemoryLearnerTriggersOnCueAndRateLimits(t *testing.T) {
 	learner := newMemoryLearner()
-	snapshot, ok := learner.observe("u1", "我在做一个微信机器人项目")
+	snapshot, ok := learner.observe(scopedU1, "我在做一个微信机器人项目")
 	if !ok || len(snapshot) != 1 {
 		t.Fatalf("cue should trigger: snapshot=%#v ok=%v", snapshot, ok)
 	}
-	if _, ok := learner.observe("u1", "今天天气不错"); ok {
+	if _, ok := learner.observe(scopedU1, "今天天气不错"); ok {
 		t.Fatal("extraction already in flight, should not trigger again")
 	}
-	learner.done("u1")
-	if _, ok := learner.observe("u1", "我在用 Gemini 模型"); ok {
+	learner.done(scopedU1)
+	if _, ok := learner.observe(scopedU1, "我在用 Gemini 模型"); ok {
 		t.Fatal("rate limit should suppress immediate second extraction")
 	}
 
 	learner.mu.Lock()
-	learner.users["u1"].lastRun = time.Now().Add(-memoryLearnMinInterval)
+	learner.users[scopedU1].lastRun = time.Now().Add(-memoryLearnMinInterval)
 	learner.mu.Unlock()
-	snapshot, ok = learner.observe("u1", "我平时用 VS Code 写代码")
+	snapshot, ok = learner.observe(scopedU1, "我平时用 VS Code 写代码")
 	if !ok || len(snapshot) != 3 {
 		t.Fatalf("buffered messages lost: snapshot=%#v ok=%v", snapshot, ok)
 	}
@@ -176,16 +170,16 @@ func TestMemoryLearnerTriggersOnCueAndRateLimits(t *testing.T) {
 
 func TestMemoryLearnerWaitsForEnoughChat(t *testing.T) {
 	learner := newMemoryLearner()
-	if _, ok := learner.observe("u1", "你好"); ok {
+	if _, ok := learner.observe(scopedU1, "你好"); ok {
 		t.Fatal("one short message should not trigger")
 	}
-	if _, ok := learner.observe("u1", "在吗"); ok {
+	if _, ok := learner.observe(scopedU1, "在吗"); ok {
 		t.Fatal("two short messages should not trigger")
 	}
-	if _, ok := learner.observe("u1", "帮我看看这个函数写得对不对"); ok {
+	if _, ok := learner.observe(scopedU1, "帮我看看这个函数写得对不对"); ok {
 		t.Fatal("total length still below threshold")
 	}
-	snapshot, ok := learner.observe("u1", "顺便说一下这个模块后面还要接数据库和缓存")
+	snapshot, ok := learner.observe(scopedU1, "顺便说一下这个模块后面还要接数据库和缓存")
 	if !ok || len(snapshot) != 4 {
 		t.Fatalf("third substantive message should trigger: snapshot=%#v ok=%v", snapshot, ok)
 	}
@@ -228,14 +222,11 @@ func TestFormatMemoryPromptKeepsPreferencesAndRelevantWork(t *testing.T) {
 }
 
 func TestFormatMemoryListMarksAutoEntries(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
+	if _, _, err := store.UpsertAuto(scopedU1, MemoryLearnedFact{Text: "用户喜欢简短回答", Category: "profile"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.UpsertAuto("u1", MemoryLearnedFact{Text: "用户喜欢简短回答", Category: "profile"}); err != nil {
-		t.Fatal(err)
-	}
-	list := formatMemoryList(store.List("u1"), 1)
+	list := formatMemoryList(store.List(scopedU1), 1)
 	if !strings.Contains(list, "[自动]") || !strings.Contains(list, "/忘记") {
 		t.Fatalf("auto marker missing: %q", list)
 	}
@@ -253,11 +244,8 @@ func (f *fakeMemoryChatter) ChatClean(_ context.Context, message string) (string
 }
 
 func TestRunMemoryLearningStoresFacts(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Add("u1", "对花生过敏"); err != nil {
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
+	if _, err := store.Add(scopedU1, "对花生过敏"); err != nil {
 		t.Fatal(err)
 	}
 	handler := &Handler{memoryStore: store, memoryLearn: newMemoryLearner()}
@@ -266,9 +254,9 @@ func TestRunMemoryLearningStoresFacts(t *testing.T) {
 		{"text":"用户喜欢简短回答","category":"profile"}
 	]}`}
 
-	handler.runMemoryLearning("u1", []string{"我在做微信机器人", "回答短一点"}, chatter)
+	handler.runMemoryLearning(scopedU1, []string{"我在做微信机器人", "回答短一点"}, chatter)
 
-	entries := store.List("u1")
+	entries := store.List(scopedU1)
 	if len(entries) != 3 {
 		t.Fatalf("entries = %d, want 3: %#v", len(entries), entries)
 	}
@@ -281,17 +269,14 @@ func TestRunMemoryLearningStoresFacts(t *testing.T) {
 }
 
 func TestRunMemoryLearningRequeuesAfterModelFailure(t *testing.T) {
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 	handler := &Handler{memoryStore: store, memoryLearn: newMemoryLearner()}
 	chatter := &fakeMemoryChatter{err: errors.New("503 unavailable")}
 
-	handler.runMemoryLearning("u1", []string{"我喜欢简洁的回答"}, chatter)
+	handler.runMemoryLearning(scopedU1, []string{"我喜欢简洁的回答"}, chatter)
 
 	handler.memoryLearn.mu.Lock()
-	state := handler.memoryLearn.users["u1"]
+	state := handler.memoryLearn.users[scopedU1]
 	pending := append([]string(nil), state.pending...)
 	inFlight := state.inFlight
 	handler.memoryLearn.mu.Unlock()
@@ -301,7 +286,7 @@ func TestRunMemoryLearningRequeuesAfterModelFailure(t *testing.T) {
 	if inFlight {
 		t.Fatal("inFlight flag not cleared after failure")
 	}
-	if len(store.List("u1")) != 0 {
+	if len(store.List(scopedU1)) != 0 {
 		t.Fatal("failed extraction should not store anything")
 	}
 }
@@ -339,10 +324,7 @@ func TestMaybeLearnFromMessageEndToEnd(t *testing.T) {
 	}))
 	defer server.Close()
 
-	store, err := NewMemoryStore(filepath.Join(t.TempDir(), "memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openTestMemoryStore(t, filepath.Join(t.TempDir(), "memory.db"))
 	handler := &Handler{memoryStore: store, memoryLearn: newMemoryLearner()}
 	ag := agent.NewHTTPAgent(agent.HTTPAgentConfig{
 		Name:     "memory-learn-test",
@@ -351,16 +333,16 @@ func TestMaybeLearnFromMessageEndToEnd(t *testing.T) {
 		Timeout:  5 * time.Second,
 	})
 
-	handler.maybeLearnFromMessage("u1", "我在做一个微信机器人项目", ag)
+	handler.maybeLearnFromMessage(scopedU1, "我在做一个微信机器人项目", ag)
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(store.List("u1")) == 1 {
+		if len(store.List(scopedU1)) == 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	entries := store.List("u1")
+	entries := store.List(scopedU1)
 	if len(entries) != 1 || entries[0].Text != "用户在做微信机器人" || entries[0].Source != memorySourceAuto {
 		t.Fatalf("end-to-end learning failed: %#v", entries)
 	}

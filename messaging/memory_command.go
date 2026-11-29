@@ -20,7 +20,7 @@ func (h *Handler) handleMemoryCommand(ctx context.Context, client *ilink.Client,
 		return true
 	}
 
-	reply := h.executeMemoryCommand(msg.FromUserID, cmd)
+	reply := h.executeMemoryCommand(h.dataUser(msg.FromUserID), cmd)
 	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 		log.Printf("[memory] failed to send reply to %s: %v", msg.FromUserID, err)
 	}

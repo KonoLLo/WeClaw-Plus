@@ -48,12 +48,12 @@ func (h *Handler) handleModCommand(ctx context.Context, text string) string {
 	sub, arg := parseModArgs(text)
 	ag := h.getDefaultAgent()
 	if ag == nil {
-		return "没有可用的 agent，/mod 用不了。"
+		return "没有可用的助手，/mod 用不了。"
 	}
 	sw, ok := ag.(modelSwitcher)
 	if !ok {
 		info := ag.Info()
-		return fmt.Sprintf("/mod 只对 http 档生效。\n\n当前 agent：%s（type=%s，model=%s）",
+		return fmt.Sprintf("/mod 只对 http 档生效。\n\n当前助手：%s（type=%s，model=%s）",
 			info.Name, info.Type, info.Model)
 	}
 	pool := sw.Models()
@@ -70,9 +70,6 @@ func (h *Handler) handleModCommand(ctx context.Context, text string) string {
 		lines := []string{fmt.Sprintf("模型可用性（%s 那一刻的快照，免费档会分钟级波动）：", started.Format("15:04:05"))}
 		for i, r := range res {
 			line := fmt.Sprintf("%d) %s → %s（%.1fs）", i+1, r.Model, r.Status, r.Elapsed.Seconds())
-			if r.Detail != "" {
-				line += " " + r.Detail
-			}
 			lines = append(lines, line)
 		}
 		lines = append(lines, "用 /mod <编号> 切换")

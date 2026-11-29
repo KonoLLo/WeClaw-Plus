@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
 
@@ -23,8 +24,12 @@ func shellConfirmationVerdict(text string) string {
 
 // buildShellConfirmationPrompt is generated here, not by the model, so a
 // "已执行" narration can never slip through when the command was only staged.
-func buildShellConfirmationPrompt(command string) string {
-	return "【需要确认】这条命令还没有执行：\n\n" + command + "\n\n回复「确认」执行；回复「取消」作废（5 分钟内有效）。"
+func buildShellConfirmationPrompt(commands []string) string {
+	label := "这条命令"
+	if len(commands) > 1 {
+		label = fmt.Sprintf("以下 %d 条命令", len(commands))
+	}
+	return "【需要确认】" + label + "还没有执行：\n\n" + strings.Join(commands, "\n\n") + "\n\n回复「确认」执行；回复「取消」作废（5 分钟内有效）。"
 }
 
 // handleShellConfirmation runs (or drops) a destructive command the model
@@ -34,7 +39,8 @@ func (h *Handler) handleShellConfirmation(ctx context.Context, client *ilink.Cli
 	if verdict == "" {
 		return false
 	}
-	command, ok := agent.TakeShellPending(msg.FromUserID)
+	userID := h.dataUser(msg.FromUserID)
+	command, ok := agent.TakeShellPending(userID)
 	if !ok {
 		return false
 	}
@@ -58,7 +64,7 @@ func (h *Handler) handleShellConfirmation(ctx context.Context, client *ilink.Cli
 	}
 
 	log.Printf("[shell] owner confirmed: %s", truncate(command, 200))
-	out, err := shell.RunConfirmed(ctx, command)
+	out, err := shell.RunConfirmed(ctx, command, userID)
 	reply := "已执行：\n" + command
 	if strings.TrimSpace(out) != "" {
 		reply += "\n\n" + out
@@ -66,13 +72,16 @@ func (h *Handler) handleShellConfirmation(ctx context.Context, client *ilink.Cli
 	if err != nil {
 		reply += "\n\n[" + err.Error() + "]"
 	}
+	if remaining, _, ok := agent.PeekShellPendingCommands(userID); ok {
+		reply += fmt.Sprintf("\n\n还有 %d 条命令待确认，请再次回复「确认」。", len(remaining))
+	}
 	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 		log.Printf("[shell] failed to send confirmed result to %s: %v", msg.FromUserID, err)
 	}
 	if appender, ok := ag.(interface {
 		AppendHistory(string, string, string)
 	}); ok {
-		appender.AppendHistory(msg.FromUserID, "确认", reply)
+		appender.AppendHistory(userID, "确认", reply)
 	}
 	return true
 }

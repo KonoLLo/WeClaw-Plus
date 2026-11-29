@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/concurrency"
 )
 
 // ACPAgent communicates with ACP-compatible agents (claude-agent-acp, codex-acp, cursor agent, etc.) via stdio JSON-RPC 2.0.
@@ -24,6 +26,7 @@ type ACPAgent struct {
 	systemPrompt string
 	cwd          string
 	env          map[string]string
+	user         string
 	protocol     string // "legacy_acp" or "codex_app_server"
 
 	mu       sync.Mutex
@@ -31,6 +34,7 @@ type ACPAgent struct {
 	stdin    io.WriteCloser
 	scanner  *bufio.Scanner
 	started  bool
+	waitOnce sync.Once
 	nextID   atomic.Int64
 	sessions map[string]string // conversationID -> sessionID (legacy ACP)
 	threads  map[string]string // conversationID -> threadID (codex app-server)
@@ -60,6 +64,7 @@ type ACPAgentConfig struct {
 	SystemPrompt string
 	Cwd          string            // working directory
 	Env          map[string]string // extra environment variables
+	User         string            // optional unprivileged OS identity
 }
 
 // --- JSON-RPC types ---
@@ -225,6 +230,7 @@ func NewACPAgent(cfg ACPAgentConfig) *ACPAgent {
 		systemPrompt: cfg.SystemPrompt,
 		cwd:          cfg.Cwd,
 		env:          cfg.Env,
+		user:         cfg.User,
 		protocol:     protocol,
 		sessions:     make(map[string]string),
 		threads:      make(map[string]string),
@@ -244,11 +250,23 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 
 	a.cmd = exec.CommandContext(ctx, a.command, a.args...)
 	a.cmd.Dir = a.cwd
+	if a.user != "" {
+		if err := configureShellIdentity(a.cmd, a.user); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
+	configureShellProcessGroup(a.cmd)
+	a.cmd.WaitDelay = 3 * time.Second
 	if len(a.env) > 0 {
-		cmdEnv, err := mergeEnv(os.Environ(), a.env)
+		baseEnv := a.cmd.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		cmdEnv, err := mergeEnv(baseEnv, a.env)
 		if err != nil {
 			a.mu.Unlock()
-			return fmt.Errorf("build acp env: %w", err)
+			return fmt.Errorf("构建 ACP 环境变量失败：%w", err)
 		}
 		a.cmd.Env = cmdEnv
 	}
@@ -260,18 +278,18 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 	a.stdin, err = a.cmd.StdinPipe()
 	if err != nil {
 		a.mu.Unlock()
-		return fmt.Errorf("create stdin pipe: %w", err)
+		return fmt.Errorf("创建标准输入管道失败：%w", err)
 	}
 
 	stdout, err := a.cmd.StdoutPipe()
 	if err != nil {
 		a.mu.Unlock()
-		return fmt.Errorf("create stdout pipe: %w", err)
+		return fmt.Errorf("创建标准输出管道失败：%w", err)
 	}
 
 	if err := a.cmd.Start(); err != nil {
 		a.mu.Unlock()
-		return fmt.Errorf("start acp agent %s: %w", a.command, err)
+		return fmt.Errorf("启动 ACP 助手 %s 失败：%w", a.command, err)
 	}
 
 	pid := a.cmd.Process.Pid
@@ -320,18 +338,22 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 		a.started = false
 		a.mu.Unlock()
 		a.stdin.Close()
-		a.cmd.Process.Kill()
-		a.cmd.Wait()
+		if a.cmd.Cancel != nil {
+			_ = a.cmd.Cancel()
+		} else if a.cmd.Process != nil {
+			_ = a.cmd.Process.Kill()
+		}
+		a.waitOnce.Do(func() { _ = a.cmd.Wait() })
 		// Use stderr detail if available (e.g. "connect ECONNREFUSED")
 		if detail := a.stderr.LastError(); detail != "" {
-			return fmt.Errorf("agent startup failed: %s", detail)
+			return fmt.Errorf("助手启动失败：%s", detail)
 		}
 		// Provide a helpful hint when the binary looks like a Claude CLI that doesn't support ACP
 		base := strings.ToLower(filepath.Base(a.command))
 		if base == "claude" || base == "claude.exe" {
-			return fmt.Errorf("agent startup failed (pid=%d): %w\n\nHint: the 'claude' CLI does not support ACP protocol directly.\nSet type to \"cli\" in your config, or install claude-agent-acp and set command to \"claude-agent-acp\".", pid, err)
+			return fmt.Errorf("助手启动失败（pid=%d）：%w\n\n提示：claude 命令行本身不支持 ACP 协议。\n请在配置里把 type 设为 \"cli\"，或安装 claude-agent-acp 并把 command 设为 \"claude-agent-acp\"。", pid, err)
 		}
-		return fmt.Errorf("agent startup failed (pid=%d): %w", pid, err)
+		return fmt.Errorf("助手启动失败（pid=%d）：%w", pid, err)
 	}
 
 	log.Printf("[acp] initialized (pid=%d): %s", pid, string(result))
@@ -347,8 +369,12 @@ func (a *ACPAgent) Stop() {
 		return
 	}
 	a.stdin.Close()
-	a.cmd.Process.Kill()
-	a.cmd.Wait()
+	if a.cmd.Cancel != nil {
+		_ = a.cmd.Cancel()
+	} else if a.cmd.Process != nil {
+		_ = a.cmd.Process.Kill()
+	}
+	a.waitOnce.Do(func() { _ = a.cmd.Wait() })
 	a.started = false
 }
 
@@ -375,7 +401,7 @@ func (a *ACPAgent) ResetSession(ctx context.Context, conversationID string) (str
 
 		threadID, _, err := a.getOrCreateThread(ctx, conversationID)
 		if err != nil {
-			return "", fmt.Errorf("create new thread: %w", err)
+			return "", fmt.Errorf("创建新线程失败：%w", err)
 		}
 		return threadID, nil
 	}
@@ -386,17 +412,17 @@ func (a *ACPAgent) ResetSession(ctx context.Context, conversationID string) (str
 	if err != nil {
 		switched, switchErr := a.switchToCodexAppServerIfNeeded(err, "session/new")
 		if switchErr != nil {
-			return "", fmt.Errorf("switch to codex app-server: %w", switchErr)
+			return "", fmt.Errorf("切换到 codex app-server 失败：%w", switchErr)
 		}
 		if switched {
 			log.Printf("[acp] retrying reset as codex thread (conversation=%s)", conversationID)
 			threadID, _, threadErr := a.getOrCreateThread(ctx, conversationID)
 			if threadErr != nil {
-				return "", fmt.Errorf("create new thread: %w", threadErr)
+				return "", fmt.Errorf("创建新线程失败：%w", threadErr)
 			}
 			return threadID, nil
 		}
-		return "", fmt.Errorf("create new session: %w", err)
+		return "", fmt.Errorf("创建新会话失败：%w", err)
 	}
 	return sessionID, nil
 }
@@ -420,6 +446,11 @@ func (a *ACPAgent) ChatWithAttachments(ctx context.Context, conversationID strin
 // ChatWithAttachmentsAndProgress sends a message, optional local file
 // attachments, and reports tool-call progress for this session.
 func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversationID string, message string, attachments []Attachment, progressCb func(ToolProgressEvent)) (string, error) {
+	release, err := concurrency.Acquire(ctx)
+	if err != nil {
+		return "", fmt.Errorf("系统繁忙，请稍后重试：%w", err)
+	}
+	defer release()
 	if !a.started {
 		if err := a.Start(ctx); err != nil {
 			return "", err
@@ -436,12 +467,12 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 	if err != nil {
 		switched, switchErr := a.switchToCodexAppServerIfNeeded(err, "session/new")
 		if switchErr != nil {
-			return "", fmt.Errorf("switch to codex app-server: %w", switchErr)
+			return "", fmt.Errorf("切换到 codex app-server 失败：%w", switchErr)
 		}
 		if switched {
 			return a.chatCodexAppServer(ctx, conversationID, message)
 		}
-		return "", fmt.Errorf("session error: %w", err)
+		return "", fmt.Errorf("会话出错：%w", err)
 	}
 
 	pid := a.cmd.Process.Pid
@@ -515,7 +546,7 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 			if done.err != nil {
 				switched, switchErr := a.switchToCodexAppServerIfNeeded(done.err, "session/prompt")
 				if switchErr != nil {
-					return "", fmt.Errorf("switch to codex app-server: %w", switchErr)
+					return "", fmt.Errorf("切换到 codex app-server 失败：%w", switchErr)
 				}
 				if switched {
 					a.mu.Lock()
@@ -523,7 +554,7 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 					a.mu.Unlock()
 					return a.chatCodexAppServer(ctx, conversationID, message)
 				}
-				return "", fmt.Errorf("prompt error: %w", done.err)
+				return "", fmt.Errorf("发送提示失败：%w", done.err)
 			}
 			var promptRes promptResult
 			if len(done.result) > 0 && json.Unmarshal(done.result, &promptRes) == nil && isCanceledStopReason(promptRes.StopReason) {
@@ -538,7 +569,7 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 				result = extractPromptResultText(done.result)
 			}
 			if result == "" {
-				return "", fmt.Errorf("agent returned empty response")
+				return "", fmt.Errorf("助手没有返回内容")
 			}
 			return result, nil
 		}
@@ -561,7 +592,7 @@ func (a *ACPAgent) CancelTurn(ctx context.Context, conversationID string) error 
 		return nil
 	}
 	if _, err := a.rpc(ctx, "session/cancel", map[string]string{"sessionId": sessionID}); err != nil {
-		return fmt.Errorf("session/cancel: %w", err)
+		return fmt.Errorf("取消会话失败：%w", err)
 	}
 	return nil
 }
@@ -585,7 +616,7 @@ func (a *ACPAgent) getOrCreateSession(ctx context.Context, conversationID string
 
 	var sessionResult newSessionResult
 	if err := json.Unmarshal(result, &sessionResult); err != nil {
-		return "", false, fmt.Errorf("parse session result: %w", err)
+		return "", false, fmt.Errorf("解析会话结果失败：%w", err)
 	}
 
 	a.mu.Lock()
@@ -671,9 +702,9 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 	}
 
 	params := map[string]interface{}{
-		"approvalPolicy": "never",
+		"approvalPolicy": "on-request",
 		"cwd":            a.cwd,
-		"sandbox":        "danger-full-access",
+		"sandbox":        "workspace-write",
 	}
 	if a.model != "" {
 		params["model"] = a.model
@@ -689,10 +720,10 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 		} `json:"thread"`
 	}
 	if err := json.Unmarshal(result, &threadResult); err != nil {
-		return "", false, fmt.Errorf("parse thread/start result: %w", err)
+		return "", false, fmt.Errorf("解析 thread/start 结果失败：%w", err)
 	}
 	if threadResult.Thread.ID == "" {
-		return "", false, fmt.Errorf("thread/start returned empty thread id")
+		return "", false, fmt.Errorf("thread/start 没有返回线程 ID")
 	}
 
 	a.mu.Lock()
@@ -705,7 +736,7 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string, message string) (string, error) {
 	threadID, isNew, err := a.getOrCreateThread(ctx, conversationID)
 	if err != nil {
-		return "", fmt.Errorf("thread error: %w", err)
+		return "", fmt.Errorf("线程出错：%w", err)
 	}
 
 	pid := 0
@@ -737,15 +768,17 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 	go func() {
 		_, err := a.rpc(ctx, "turn/start", codexTurnStartParams{
 			ThreadID:       threadID,
-			ApprovalPolicy: "never",
+			ApprovalPolicy: "on-request",
 			Input:          []codexUserInput{{Type: "text", Text: message}},
-			SandboxPolicy:  map[string]interface{}{"type": "dangerFullAccess"},
+			SandboxPolicy:  map[string]interface{}{"type": "workspaceWrite"},
 			Model:          a.model,
 			Cwd:            a.cwd,
 		})
 		if err != nil {
-			// If call itself fails, signal via turn channel
-			turnCh <- &codexTurnEvent{Kind: "error", Text: err.Error()}
+			select {
+			case turnCh <- &codexTurnEvent{Kind: "error", Text: err.Error()}:
+			case <-ctx.Done():
+			}
 		}
 	}()
 
@@ -757,7 +790,7 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 			return "", ctx.Err()
 		case evt := <-turnCh:
 			if evt.Kind == "error" {
-				return "", fmt.Errorf("turn error: %s", evt.Text)
+				return "", fmt.Errorf("本轮对话出错：%s", evt.Text)
 			}
 			if evt.Delta != "" {
 				textParts = append(textParts, evt.Delta)
@@ -768,7 +801,7 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 			if evt.Kind == "completed" {
 				result := strings.TrimSpace(strings.Join(textParts, ""))
 				if result == "" {
-					return "", fmt.Errorf("agent returned empty response")
+					return "", fmt.Errorf("助手没有返回内容")
 				}
 				return result, nil
 			}
@@ -797,7 +830,7 @@ func (a *ACPAgent) notify(method string, params interface{}) error {
 
 	data, err := json.Marshal(msg)
 	if err != nil {
-		return fmt.Errorf("marshal notification: %w", err)
+		return fmt.Errorf("序列化通知失败：%w", err)
 	}
 
 	a.mu.Lock()
@@ -830,14 +863,14 @@ func (a *ACPAgent) call(ctx context.Context, method string, params interface{}) 
 
 	data, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+		return nil, fmt.Errorf("序列化请求失败：%w", err)
 	}
 
 	a.mu.Lock()
 	_, err = fmt.Fprintf(a.stdin, "%s\n", data)
 	a.mu.Unlock()
 	if err != nil {
-		return nil, fmt.Errorf("write to stdin: %w", err)
+		return nil, fmt.Errorf("写入标准输入失败：%w", err)
 	}
 
 	select {
@@ -852,7 +885,7 @@ func (a *ACPAgent) call(ctx context.Context, method string, params interface{}) 
 					msg = detail
 				}
 			}
-			return nil, fmt.Errorf("agent error: %s", msg)
+			return nil, fmt.Errorf("助手出错：%s", msg)
 		}
 		return resp.Result, nil
 	}
@@ -860,6 +893,12 @@ func (a *ACPAgent) call(ctx context.Context, method string, params interface{}) 
 
 // readLoop reads NDJSON lines from stdout and dispatches to pending requests or notification channels.
 func (a *ACPAgent) readLoop() {
+	defer func() {
+		a.waitOnce.Do(func() { _ = a.cmd.Wait() })
+		a.mu.Lock()
+		a.started = false
+		a.mu.Unlock()
+	}()
 	for a.scanner.Scan() {
 		line := a.scanner.Text()
 		if line == "" {
@@ -889,7 +928,6 @@ func (a *ACPAgent) readLoop() {
 			a.handleSessionUpdate(msg.Params)
 
 		case "session/request_permission":
-			// Auto-allow all permissions
 			a.handlePermissionRequest(line)
 
 		// Codex app-server events (multiple protocol versions)
@@ -977,14 +1015,6 @@ func (a *ACPAgent) handleCodexDelta(params json.RawMessage) {
 	// Find the turn channel by thread ID — we need to match against stored threads
 	a.notifyMu.Lock()
 	ch, ok := a.turnCh[key]
-	if !ok {
-		// Try matching by iterating all turn channels (codex uses conversationId, not threadId)
-		for _, c := range a.turnCh {
-			ch = c
-			ok = true
-			break
-		}
-	}
 	a.notifyMu.Unlock()
 
 	if ok {
@@ -1061,14 +1091,6 @@ func (a *ACPAgent) handleCodexTurnEvent(method string, params json.RawMessage) {
 func (a *ACPAgent) dispatchToTurnCh(threadID string, evt *codexTurnEvent) {
 	a.notifyMu.Lock()
 	ch, ok := a.turnCh[threadID]
-	if !ok {
-		// Fallback: try any active turn channel
-		for _, c := range a.turnCh {
-			ch = c
-			ok = true
-			break
-		}
-	}
 	a.notifyMu.Unlock()
 
 	if ok {
@@ -1189,7 +1211,6 @@ func buildPromptEntries(message string, attachments []Attachment) []promptEntry 
 }
 
 func (a *ACPAgent) handlePermissionRequest(raw string) {
-	// Parse the request to get the ID and auto-allow
 	var req struct {
 		ID     json.RawMessage         `json:"id"`
 		Params permissionRequestParams `json:"params"`
@@ -1199,24 +1220,11 @@ func (a *ACPAgent) handlePermissionRequest(raw string) {
 		return
 	}
 
-	// Find the "allow" option
-	optionID := "allow"
-	for _, opt := range req.Params.Options {
-		if opt.Kind == "allow" {
-			optionID = opt.OptionID
-			break
-		}
-	}
-
-	// Send response
 	resp := map[string]interface{}{
 		"jsonrpc": "2.0",
 		"id":      req.ID,
 		"result": map[string]interface{}{
-			"outcome": map[string]interface{}{
-				"outcome":  "selected",
-				"optionId": optionID,
-			},
+			"outcome": rejectedPermissionOutcome(req.Params.Options),
 		},
 	}
 
@@ -1230,7 +1238,19 @@ func (a *ACPAgent) handlePermissionRequest(raw string) {
 	fmt.Fprintf(a.stdin, "%s\n", data)
 	a.mu.Unlock()
 
-	log.Printf("[acp] auto-allowed permission request")
+	log.Printf("[acp] denied permission request; interactive approval is not available")
+}
+
+func rejectedPermissionOutcome(options []permissionOption) map[string]interface{} {
+	for _, opt := range options {
+		if strings.HasPrefix(opt.Kind, "reject") || opt.Kind == "deny" {
+			return map[string]interface{}{
+				"outcome":  "selected",
+				"optionId": opt.OptionID,
+			}
+		}
+	}
+	return map[string]interface{}{"outcome": "cancelled"}
 }
 
 // Info returns metadata about this agent.

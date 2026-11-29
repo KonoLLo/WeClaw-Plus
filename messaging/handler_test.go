@@ -6,7 +6,22 @@ import (
 	"testing"
 
 	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/ilink"
 )
+
+func TestBatchNeedsSequentialForFeatureRequests(t *testing.T) {
+	h := NewHandler(nil, nil)
+	for _, text := range []string{"一分钟后提醒我喝水", "帮我画一只猫", "生成一段视频", "联网搜索今天的新闻"} {
+		msg := ilink.WeixinMessage{ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: text}}}}
+		if !h.batchNeedsSequential([]ilink.WeixinMessage{msg}) {
+			t.Fatalf("feature request should not be merged: %q", text)
+		}
+	}
+	msg := ilink.WeixinMessage{ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: "你好"}}}}
+	if h.batchNeedsSequential([]ilink.WeixinMessage{msg}) {
+		t.Fatal("ordinary chat should still be mergeable")
+	}
+}
 
 type fakeAgent struct {
 	resetConversationIDs []string
@@ -154,27 +169,111 @@ func TestResolveAlias(t *testing.T) {
 	}
 }
 
+func TestEmptyAllowlistDeniesMessages(t *testing.T) {
+	h := NewHandler(nil, nil)
+	called := false
+	h.factory = func(context.Context, string) agent.Agent {
+		called = true
+		return nil
+	}
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "bot-a"})
+	msg := ilink.WeixinMessage{
+		MessageType:  ilink.MessageTypeUser,
+		MessageState: ilink.MessageStateFinish,
+		FromUserID:   "unbound-user",
+		ItemList:     []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: "hello"}}},
+	}
+	h.HandleMessage(context.Background(), client, msg)
+	if called {
+		t.Fatal("empty allowlist must deny before invoking an agent")
+	}
+}
+
+func TestDefaultAgentLazyCreationAndRefresh(t *testing.T) {
+	h := newTestHandler()
+	created := 0
+	h.factory = func(context.Context, string) agent.Agent {
+		created++
+		return &fakeAgent{infoName: "fake"}
+	}
+	h.SetDefaultName("fake")
+	if ag := h.getDefaultAgent(); ag == nil || created != 1 {
+		t.Fatalf("first lazy creation ag=%v created=%d", ag, created)
+	}
+	if ag := h.getDefaultAgent(); ag == nil || created != 1 {
+		t.Fatalf("cached agent ag=%v created=%d", ag, created)
+	}
+	h.RefreshAgents()
+	if h.defaultName != "fake" {
+		t.Fatalf("refresh cleared default name: %q", h.defaultName)
+	}
+	if ag := h.getDefaultAgent(); ag == nil || created != 2 {
+		t.Fatalf("recreated agent ag=%v created=%d", ag, created)
+	}
+}
+
 func TestBuildHelpText(t *testing.T) {
 	text := buildHelpText()
 	if text == "" {
 		t.Error("help text is empty")
 	}
-	if !strings.Contains(text, "/info") {
-		t.Error("help text should mention /info")
+	for _, cmd := range []string{"/help cn", "/new", "/stop", "/jobs", "/undo", "/kb", "/artifacts", "/status", "/model", "/agent", "/mem", "/cron", "/search", "/read", "/voice", "/export"} {
+		if !strings.Contains(text, cmd) {
+			t.Errorf("help text should mention %s", cmd)
+		}
 	}
-	if !strings.Contains(text, "/help") {
-		t.Error("help text should mention /help")
+	for _, hidden := range []string{"/vibe", "/image", "/video", "/accounts", "/cd", "/ws"} {
+		if strings.Contains(text, hidden) {
+			t.Errorf("default-permission help should hide %s", hidden)
+		}
 	}
-	if !strings.Contains(text, "WeClaw · 定制版 命令帮助") {
+	for _, alias := range []string{"/帮助", "/项目", "/模型", "/图", "/视频", "/账号", "/目录"} {
+		if strings.Contains(text, alias) {
+			t.Errorf("canonical help should not show Chinese alias %s", alias)
+		}
+	}
+	if !strings.Contains(text, "WeClaw·Plus 常用命令") {
 		t.Error("help text should use the customized product name")
 	}
 	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
 		t.Error("help text must separate every line with a blank line for WeChat")
 	}
-	for _, cmd := range []string{"/ws", "/code", "/files", "/cat", "/write", "/run", "/diff", "/pack", "/send", "/cron", "/记住", "/读", "/图", "/视频", "/s", "/se", "/se on|off", "/gm", "/mod", "/语音", "/音色", "/stop", "/word", "/excel", "/导出"} {
+}
+
+func TestBuildAdvancedHelpText(t *testing.T) {
+	text := buildAdvancedHelpText()
+	for _, cmd := range []string{"/search", "/read", "/image", "/video", "/voice", "/export", "/kb search", "/artifacts", "/vibe confirm", "/vibe pause", "/vibe switch", "/model test", "/disk quota", "/cd"} {
 		if !strings.Contains(text, cmd) {
-			t.Errorf("help text should mention %s", cmd)
+			t.Errorf("advanced help should mention %s", cmd)
 		}
+	}
+	for _, alias := range []string{"/帮助", "/项目", "/模型", "/图", "/视频", "/账号", "/目录"} {
+		if strings.Contains(text, alias) {
+			t.Errorf("advanced help should not show Chinese alias %s", alias)
+		}
+	}
+	if strings.Contains(text, "/ws") {
+		t.Error("removed workspace command must not appear in advanced help")
+	}
+	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
+		t.Error("advanced help must separate every line with a blank line for WeChat")
+	}
+}
+
+func TestBuildChineseHelpText(t *testing.T) {
+	text := buildChineseHelpText()
+	for _, cmd := range []string{"/帮助", "/新会话", "/状态", "/停止", "/任务", "/撤销", "/助手", "/模型", "/配置", "/性格", "/资料", "/产物", "/项目 confirm", "/项目 pause", "/项目 switch", "/搜索", "/读", "/图", "/视频", "/语音", "/音色", "/导出", "/记忆", "/定时", "/目录"} {
+		if !strings.Contains(text, cmd) {
+			t.Errorf("Chinese help should mention %s", cmd)
+		}
+	}
+	for _, canonical := range []string{"/status", "/model", "/agent", "/vibe", "/image", "/video", "/kb", "/artifacts"} {
+		if strings.Contains(text, canonical) {
+			t.Errorf("Chinese help should not show canonical command %s", canonical)
+		}
+	}
+	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
+		t.Error("Chinese help must separate every line with a blank line for WeChat")
 	}
 }
 
@@ -186,8 +285,8 @@ func TestHandleCwdResetsRunningAgentSession(t *testing.T) {
 
 	reply := h.handleCwd(context.Background(), "wechat-user", "/cwd "+tempDir)
 
-	if reply != "cwd: "+tempDir {
-		t.Fatalf("handleCwd() reply = %q, want %q", reply, "cwd: "+tempDir)
+	if reply != "工作目录已切换到："+tempDir {
+		t.Fatalf("handleCwd() reply = %q, want %q", reply, "工作目录已切换到："+tempDir)
 	}
 	if ag.lastCwd != tempDir {
 		t.Fatalf("agent cwd = %q, want %q", ag.lastCwd, tempDir)

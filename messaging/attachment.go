@@ -8,13 +8,13 @@ import (
 )
 
 var supportedAttachmentExts = []string{
-	".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+	".pdf", ".doc", ".docx", ".docm", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx",
 	".zip", ".txt", ".csv",
 	".png", ".jpg", ".jpeg", ".gif", ".webp",
 	".mp4", ".mov",
 }
 
-func defaultAttachmentWorkspace() string {
+func DefaultAttachmentWorkspace() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return filepath.Clean(os.TempDir())

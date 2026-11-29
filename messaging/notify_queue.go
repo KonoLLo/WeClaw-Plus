@@ -2,9 +2,11 @@ package messaging
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -13,16 +15,43 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/atomicfile"
+	"github.com/google/uuid"
 )
 
-// notifyQueueMu serializes access to the queue file so concurrent flushes
-// (one per inbound message) cannot double-send or clobber each other.
-var notifyQueueMu sync.Mutex
+const (
+	notificationRetention           = 7 * 24 * time.Hour
+	maxNotificationsPerBotRecipient = 1000
+	maxNotificationQueueLineBytes   = 1 << 20
+)
+
+var (
+	// notifyQueueMu serializes reading and replacing the queue file. It must not
+	// be held while sending notifications over the network.
+	notifyQueueMu sync.Mutex
+
+	// notifyFlushMu prevents concurrent flushes from sending the same snapshot.
+	// Enqueue does not take this lock and can proceed while a flush is sending.
+	notifyFlushMu sync.Mutex
+)
 
 type pendingNotification struct {
+	ID   string `json:"id"`
 	Time string `json:"time"`
+	Bot  string `json:"bot,omitempty"`
 	To   string `json:"to"`
 	Text string `json:"text"`
+}
+
+type notificationRecipient struct {
+	bot string
+	to  string
+}
+
+type notificationDeduplicationKey struct {
+	bot  string
+	to   string
+	text string
 }
 
 func notificationQueuePath() string {
@@ -34,100 +63,251 @@ func notificationQueuePath() string {
 }
 
 // EnqueuePendingNotification stores a notification that could not be sent proactively.
-func EnqueuePendingNotification(toUserID, text string) error {
+func EnqueuePendingNotification(botID, toUserID, text string) error {
+	botID = strings.TrimSpace(botID)
 	toUserID = strings.TrimSpace(toUserID)
 	text = strings.TrimSpace(text)
-	if toUserID == "" || text == "" {
+	if botID == "" || toUserID == "" || text == "" {
 		return nil
 	}
+
 	notifyQueueMu.Lock()
 	defer notifyQueueMu.Unlock()
 
 	path := notificationQueuePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	item := pendingNotification{Time: time.Now().Format(time.RFC3339), To: toUserID, Text: text}
-	b, err := json.Marshal(item)
+	items, _, err := loadPendingNotifications(path)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
+
+	now := time.Now()
+	cutoff := now.Add(-notificationRetention)
+	seen := make(map[notificationDeduplicationKey]struct{}, len(items)+1)
+	counts := make(map[notificationRecipient]int)
+	kept := make([]pendingNotification, 0, len(items)+1)
+	for _, item := range items {
+		createdAt, parseErr := time.Parse(time.RFC3339, item.Time)
+		if parseErr == nil && createdAt.Before(cutoff) {
+			continue
+		}
+		key := notificationDeduplicationKey{bot: item.Bot, to: item.To, text: item.Text}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		recipient := notificationRecipient{bot: item.Bot, to: item.To}
+		counts[recipient]++
+		kept = append(kept, item)
 	}
-	defer f.Close()
-	_, err = f.Write(append(b, '\n'))
-	return err
+	items = kept
+
+	key := notificationDeduplicationKey{bot: botID, to: toUserID, text: text}
+	if _, exists := seen[key]; exists {
+		// Persist any expiry, deduplication, or legacy-ID migration performed
+		// above, even though the duplicate itself needs no new record.
+		return writePendingNotifications(path, items)
+	}
+
+	recipient := notificationRecipient{bot: botID, to: toUserID}
+	if counts[recipient] >= maxNotificationsPerBotRecipient {
+		// Cleanup still applies when the new notification is rejected.
+		if err := writePendingNotifications(path, items); err != nil {
+			return err
+		}
+		return fmt.Errorf("notification queue limit exceeded for bot %q recipient %q: maximum %d pending notifications", botID, toUserID, maxNotificationsPerBotRecipient)
+	}
+
+	items = append(items, pendingNotification{
+		ID:   uuid.NewString(),
+		Time: now.Format(time.RFC3339),
+		Bot:  botID,
+		To:   toUserID,
+		Text: text,
+	})
+	return writePendingNotifications(path, items)
 }
 
 // FlushPendingNotifications sends queued notifications for a user using a fresh context token.
 func FlushPendingNotifications(ctx context.Context, client *ilink.Client, toUserID, contextToken string) {
-	if toUserID == "" || contextToken == "" {
+	if client == nil || toUserID == "" || contextToken == "" {
 		return
 	}
-	notifyQueueMu.Lock()
-	defer notifyQueueMu.Unlock()
+
+	notifyFlushMu.Lock()
+	defer notifyFlushMu.Unlock()
 
 	path := notificationQueuePath()
-	f, err := os.Open(path)
+	notifyQueueMu.Lock()
+	items, migrated, err := loadPendingNotifications(path)
 	if err != nil {
+		notifyQueueMu.Unlock()
+		log.Printf("[notify_queue] read failed: %v", err)
 		return
 	}
+	if migrated {
+		if err := writePendingNotifications(path, items); err != nil {
+			notifyQueueMu.Unlock()
+			log.Printf("[notify_queue] rewrite failed: %v", err)
+			return
+		}
+	}
 
-	var keep []pendingNotification
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	botID := client.BotID()
+	cutoff := time.Now().Add(-notificationRetention)
+	kept := make([]pendingNotification, 0, len(items))
+	for _, item := range items {
+		createdAt, parseErr := time.Parse(time.RFC3339, item.Time)
+		if parseErr == nil && createdAt.Before(cutoff) {
 			continue
 		}
-		var item pendingNotification
-		if err := json.Unmarshal([]byte(line), &item); err != nil {
-			continue
+		kept = append(kept, item)
+	}
+	if len(kept) != len(items) {
+		if err := writePendingNotifications(path, kept); err != nil {
+			notifyQueueMu.Unlock()
+			log.Printf("[notify_queue] expiry rewrite failed: %v", err)
+			return
 		}
-		if item.To != toUserID {
-			keep = append(keep, item)
-			continue
+		items = kept
+	}
+	snapshot := make([]pendingNotification, 0, len(items))
+	for _, item := range items {
+		if item.Bot == botID && item.To == toUserID {
+			snapshot = append(snapshot, item)
 		}
+	}
+	notifyQueueMu.Unlock()
+
+	for _, item := range snapshot {
 		text := item.Text
 		if !strings.Contains(text, "补发通知") {
 			text = fmt.Sprintf("补发通知 %s\n%s", time.Now().Format("01-02 15:04:05"), text)
 		}
 		if err := SendTextReply(ctx, client, toUserID, text, contextToken, ""); err != nil {
 			log.Printf("[notify_queue] flush failed for %s: %v", toUserID, err)
-			keep = append(keep, item)
-		} else {
-			log.Printf("[notify_queue] flushed pending notification to %s", toUserID)
+			continue
+		}
+		if err := removePendingNotification(path, item.ID); err != nil {
+			log.Printf("[notify_queue] remove sent notification %s failed: %v", item.ID, err)
+			continue
+		}
+		log.Printf("[notify_queue] flushed pending notification to %s", toUserID)
+	}
+}
+
+// loadPendingNotifications reads complete records and assigns IDs to legacy
+// records. The caller must hold notifyQueueMu.
+func loadPendingNotifications(path string) ([]pendingNotification, bool, error) {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+
+	var items []pendingNotification
+	ids := make(map[string]struct{})
+	migrated := false
+	reader := bufio.NewReader(f)
+	for lineNumber := 1; ; lineNumber++ {
+		line, tooLong, readErr := readNotificationLine(reader)
+		if readErr != nil && readErr != io.EOF {
+			return nil, false, readErr
+		}
+		if tooLong {
+			log.Printf("[notify_queue] skip line %d: notification line exceeds %d bytes", lineNumber, maxNotificationQueueLineBytes)
+		} else if line = bytes.TrimSpace(line); len(line) != 0 {
+			var item pendingNotification
+			if err := json.Unmarshal(line, &item); err != nil {
+				log.Printf("[notify_queue] skip malformed line %d: %v", lineNumber, err)
+			} else {
+				if item.ID == "" {
+					item.ID = uuid.NewString()
+					migrated = true
+				} else if _, exists := ids[item.ID]; exists {
+					item.ID = uuid.NewString()
+					migrated = true
+					log.Printf("[notify_queue] replaced duplicate notification ID on line %d", lineNumber)
+				}
+				ids[item.ID] = struct{}{}
+				items = append(items, item)
+			}
+		}
+		if readErr == io.EOF {
+			break
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		_ = f.Close()
-		log.Printf("[notify_queue] scan failed: %v", err)
-		return
+	return items, migrated, nil
+}
+
+// readNotificationLine bounds memory use while consuming an entire oversized
+// line, so the next valid JSONL record can still be read.
+func readNotificationLine(reader *bufio.Reader) ([]byte, bool, error) {
+	var line []byte
+	tooLong := false
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(fragment) > maxNotificationQueueLineBytes {
+				line = nil
+				tooLong = true
+			} else {
+				line = append(line, fragment...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, tooLong, err
 	}
-	if err := f.Close(); err != nil {
-		log.Printf("[notify_queue] close before update failed: %v", err)
-		return
+}
+
+// removePendingNotification deletes only the record with id. Records enqueued
+// while the send was in flight are loaded again and preserved. The caller must
+// not hold notifyQueueMu.
+func removePendingNotification(path, id string) error {
+	notifyQueueMu.Lock()
+	defer notifyQueueMu.Unlock()
+
+	items, migrated, err := loadPendingNotifications(path)
+	if err != nil {
+		return err
+	}
+	kept := make([]pendingNotification, 0, len(items))
+	removed := false
+	for _, item := range items {
+		if item.ID == id {
+			removed = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if !removed && !migrated {
+		return nil
+	}
+	return writePendingNotifications(path, kept)
+}
+
+// writePendingNotifications replaces the whole queue through atomicfile. The
+// caller must hold notifyQueueMu.
+func writePendingNotifications(path string, items []pendingNotification) error {
+	if len(items) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
 	}
 
-	if len(keep) == 0 {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			log.Printf("[notify_queue] remove empty queue failed: %v", err)
+	var data bytes.Buffer
+	for _, item := range items {
+		line, err := json.Marshal(item)
+		if err != nil {
+			return err
 		}
-		return
+		data.Write(line)
+		data.WriteByte('\n')
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		log.Printf("[notify_queue] rewrite failed: %v", err)
-		return
-	}
-	defer out.Close()
-	for _, item := range keep {
-		b, _ := json.Marshal(item)
-		_, _ = out.Write(append(b, '\n'))
-	}
+	return atomicfile.WriteFile(path, data.Bytes(), 0o600)
 }

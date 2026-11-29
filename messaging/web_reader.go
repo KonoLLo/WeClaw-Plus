@@ -32,7 +32,7 @@ const (
 
 var (
 	webURLPattern = regexp.MustCompile(`https?://[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+`)
-	errWebBlocked = errors.New("web address is not allowed")
+	errWebBlocked = errors.New("不允许访问该网页地址")
 
 	blockedWebCIDRs = mustParseCIDRs(
 		"0.0.0.0/8",
@@ -397,7 +397,7 @@ func safeWebDialContext(dialer *net.Dialer) func(context.Context, string, string
 		if blocked {
 			return nil, errWebBlocked
 		}
-		return nil, fmt.Errorf("no address for %s", host)
+		return nil, fmt.Errorf("找不到 %s 对应的地址", host)
 	}
 }
 
@@ -424,24 +424,24 @@ func fetchWebPage(parent context.Context, rawURL string) (*webPage, error) {
 			return nil, errWebBlocked
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("fetch page: %w", context.DeadlineExceeded)
+			return nil, fmt.Errorf("读取页面超时：%w", context.DeadlineExceeded)
 		}
-		return nil, fmt.Errorf("fetch page: %w", err)
+		return nil, fmt.Errorf("读取页面失败：%w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("page returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("页面返回 HTTP %d", resp.StatusCode)
 	}
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if contentType != "" && !strings.Contains(contentType, "html") &&
 		!strings.Contains(contentType, "xml") && !strings.HasPrefix(contentType, "text/") {
-		return nil, fmt.Errorf("unsupported content type %q", contentType)
+		return nil, fmt.Errorf("不支持的内容类型 %q", contentType)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, webPageMaxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read page: %w", err)
+		return nil, fmt.Errorf("读取页面内容失败：%w", err)
 	}
 	truncated := false
 	if len(raw) > webPageMaxBytes {
@@ -455,7 +455,7 @@ func fetchWebPage(parent context.Context, rawURL string) (*webPage, error) {
 	}
 	doc, err := html.Parse(reader)
 	if err != nil {
-		return nil, fmt.Errorf("parse page: %w", err)
+		return nil, fmt.Errorf("解析页面失败：%w", err)
 	}
 
 	page := extractWebPage(doc, resp.Request.URL.String())

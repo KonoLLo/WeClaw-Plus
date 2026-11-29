@@ -75,25 +75,6 @@ func TestParseReminderOneShot(t *testing.T) {
 	}
 }
 
-func TestFormatChattyReminder(t *testing.T) {
-	cases := map[string]string{
-		"喝水":     "到点啦，记得喝水。",
-		"记得喝水":   "到点啦，记得喝水。",
-		"别忘了带伞":  "到点啦，别忘了带伞。",
-		"该交报告了":  "到点啦，该交报告了。",
-		"交报告了":   "到点啦，该交报告了。",
-		"交报告吧":   "到点啦，交报告吧。",
-		"下午三点开会": "到点啦，记得下午三点开会。",
-		"喝水。":    "到点啦，记得喝水。",
-		"":       "到点啦，别忘了。",
-	}
-	for input, want := range cases {
-		if got := formatChattyReminder(input); got != want {
-			t.Errorf("formatChattyReminder(%q) = %q, want %q", input, got, want)
-		}
-	}
-}
-
 type stubReminderAgent struct {
 	reply          string
 	err            error
@@ -119,9 +100,9 @@ func TestReminderMessageUsesChatAgent(t *testing.T) {
 	ag := &stubReminderAgent{reply: "该喝水啦，忙完记得补口水。"}
 	s := NewCronScheduler(nil, nil, "", func(string) agent.Agent { return ag })
 
-	got := s.reminderMessage(context.Background(), CronJob{ID: "r1", Message: "喝水"}, "u1", "喝水")
-	if got != ag.reply {
-		t.Fatalf("reminderMessage() = %q, want agent reply %q", got, ag.reply)
+	got, err := s.reminderMessage(context.Background(), CronJob{ID: "r1", Message: "喝水"}, "u1", "喝水", s.getAgent)
+	if err != nil || got != ag.reply {
+		t.Fatalf("reminderMessage() = %q, %v, want agent reply %q", got, err, ag.reply)
 	}
 	if ag.conversationID != "u1" {
 		t.Errorf("agent conversation = %q, want u1", ag.conversationID)
@@ -131,13 +112,12 @@ func TestReminderMessageUsesChatAgent(t *testing.T) {
 	}
 }
 
-func TestReminderMessageFallsBackWhenAgentFails(t *testing.T) {
+func TestReminderMessageFailsWithoutModelInsteadOfFixedCopy(t *testing.T) {
 	ag := &stubReminderAgent{err: errors.New("offline")}
 	s := NewCronScheduler(nil, nil, "", func(string) agent.Agent { return ag })
 
-	got := s.reminderMessage(context.Background(), CronJob{ID: "r1", Message: "喝水"}, "u1", "喝水")
-	if want := formatChattyReminder("喝水"); got != want {
-		t.Fatalf("reminderMessage() = %q, want fallback %q", got, want)
+	if got, err := s.reminderMessage(context.Background(), CronJob{ID: "r1", Message: "喝水"}, "u1", "喝水", s.getAgent); err == nil || got != "" {
+		t.Fatalf("reminderMessage() = %q, %v, want model failure", got, err)
 	}
 }
 

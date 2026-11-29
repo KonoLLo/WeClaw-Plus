@@ -42,10 +42,10 @@ func NewHeartbeatRunner(cfg config.HeartbeatConfig, client *ilink.Client, target
 	if cfg.Interval != "" {
 		d, err := time.ParseDuration(cfg.Interval)
 		if err != nil {
-			return nil, fmt.Errorf("invalid heartbeat interval %q: %w", cfg.Interval, err)
+			return nil, fmt.Errorf("心跳间隔 %q 无效：%w", cfg.Interval, err)
 		}
 		if d <= 0 {
-			return nil, fmt.Errorf("heartbeat interval must be positive, got %v", d)
+			return nil, fmt.Errorf("心跳间隔必须大于 0，当前为 %v", d)
 		}
 		interval = d
 	}
@@ -54,7 +54,7 @@ func NewHeartbeatRunner(cfg config.HeartbeatConfig, client *ilink.Client, target
 	if cfg.Timezone != "" {
 		l, err := time.LoadLocation(cfg.Timezone)
 		if err != nil {
-			return nil, fmt.Errorf("invalid timezone %q: %w", cfg.Timezone, err)
+			return nil, fmt.Errorf("时区 %q 无效：%w", cfg.Timezone, err)
 		}
 		loc = l
 	}
@@ -116,7 +116,7 @@ func (r *HeartbeatRunner) tick(ctx context.Context) {
 		return
 	}
 
-	prompt := fmt.Sprintf("This is a scheduled heartbeat check. Follow the instructions below and report anything that needs attention. If everything is fine, reply with exactly: %s\n\n%s", heartbeatOKToken, content)
+	prompt := fmt.Sprintf("这是一次定时检查。请按照下面的说明执行，并报告任何需要关注的情况。如果一切正常，请只回复：%s\n\n%s", heartbeatOKToken, content)
 	log.Println("[heartbeat] running check")
 
 	reply, err := ag.Chat(ctx, "heartbeat", prompt)
@@ -137,7 +137,7 @@ func (r *HeartbeatRunner) tick(ctx context.Context) {
 	}
 
 	if r.client != nil && r.targetUser != "" {
-		if err := SendTextReply(ctx, r.client, r.targetUser, "[Heartbeat] "+reply, "", ""); err != nil {
+		if err := SendTextReply(ctx, r.client, r.targetUser, "[定时检查] "+reply, "", ""); err != nil {
 			log.Printf("[heartbeat] failed to send reply: %v", err)
 		}
 	}
@@ -203,15 +203,15 @@ func isEffectivelyEmpty(content string) bool {
 func parseActiveHours(s string) (start, end int, err error) {
 	parts := strings.SplitN(s, "-", 2)
 	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("invalid active_hours format %q, expected HH:MM-HH:MM", s)
+		return 0, 0, fmt.Errorf("生效时段格式 %q 无效，应为 HH:MM-HH:MM", s)
 	}
 	start, err = parseTimeOfDay(strings.TrimSpace(parts[0]))
 	if err != nil {
-		return 0, 0, fmt.Errorf("invalid active_hours start: %w", err)
+		return 0, 0, fmt.Errorf("生效时段开始时间无效：%w", err)
 	}
 	end, err = parseTimeOfDay(strings.TrimSpace(parts[1]))
 	if err != nil {
-		return 0, 0, fmt.Errorf("invalid active_hours end: %w", err)
+		return 0, 0, fmt.Errorf("生效时段结束时间无效：%w", err)
 	}
 	return start, end, nil
 }
@@ -219,10 +219,10 @@ func parseActiveHours(s string) (start, end int, err error) {
 func parseTimeOfDay(s string) (int, error) {
 	var h, m int
 	if _, err := fmt.Sscanf(s, "%d:%d", &h, &m); err != nil {
-		return 0, fmt.Errorf("invalid time %q, expected HH:MM", s)
+		return 0, fmt.Errorf("时间 %q 无效，应为 HH:MM", s)
 	}
 	if h < 0 || h > 23 || m < 0 || m > 59 {
-		return 0, fmt.Errorf("time %q out of range", s)
+		return 0, fmt.Errorf("时间 %q 超出范围", s)
 	}
 	return h*60 + m, nil
 }

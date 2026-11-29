@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -16,6 +17,22 @@ func (f *fakeSearcher) Name() string { return f.name }
 func (f *fakeSearcher) Search(ctx context.Context, query string) (string, []SearchResult, error) {
 	f.got = query
 	return "answer", []SearchResult{{Title: "t", URL: "u", Content: "c"}}, nil
+}
+
+func TestSearchPoolReportsPersistenceFailure(t *testing.T) {
+	root := t.TempDir()
+	blocker := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	providers := []SearchProvider{
+		{Name: "DuckDuckGo", Searcher: &fakeSearcher{name: "DuckDuckGo"}},
+		{Name: "Tavily", Searcher: &fakeSearcher{name: "Tavily"}},
+	}
+	p := newSearchPoolAt(providers, "", filepath.Join(blocker, "search.json"))
+	if err := p.SetSearchEngine("tavily"); err == nil {
+		t.Fatal("persistence failure was not reported")
+	}
 }
 
 func TestSearchKeyAliases(t *testing.T) {

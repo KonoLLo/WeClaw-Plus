@@ -13,9 +13,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/fastclaw-ai/weclaw/internal/concurrency"
 )
 
 // ChatMessage represents a single message in a conversation.
@@ -53,18 +57,39 @@ type chatMediaURL struct {
 
 // HTTPAgent is an OpenAI-compatible chat completions API client.
 type HTTPAgent struct {
-	endpoint     string
-	apiKey       string
-	headers      map[string]string
-	model        string
-	systemPrompt string
-	httpClient   *http.Client
-	mu           sync.Mutex
-	history      map[string][]ChatMessage // conversationID -> messages
-	maxHistory   int
-	models       []string
-	stateKey     string
-	shell        *ServerShell
+	endpoint              string
+	protocol              string
+	apiKey                string
+	headers               map[string]string
+	model                 string
+	systemPrompt          string
+	systemPromptProvider  func() string
+	httpClient            *http.Client
+	mu                    sync.Mutex
+	history               map[string][]ChatMessage // conversationID -> messages
+	summaries             map[string]string
+	toolReports           map[string]ToolExecutionReport
+	turnMu                sync.Mutex
+	turns                 map[string]*conversationTurn
+	maxHistory            int
+	models                []string
+	stateKey              string
+	shell                 *ServerShell
+	agentLimit            config.ModelLimit
+	modelLimits           map[string]config.ModelLimit
+	office                OfficeToolHandler
+	knowledge             KnowledgeToolHandler
+	repo                  RepoToolHandler
+	toolResultBudget      int
+	failClosedOnToolError bool
+	toolOutputObserver    func(string, string, string)
+	officeArtifacts       map[string][]string
+	tools                 []map[string]any
+	elevationHandler      func(context.Context, string, string) (string, error)
+	searchHandler         func(context.Context, string) (string, error)
+	limiterMu             sync.Mutex
+	limiter               *RateLimiter
+	limiterModel          string
 }
 
 // DefaultHTTPTimeout is the request timeout for HTTP agents when the config
@@ -76,16 +101,31 @@ const DefaultHTTPTimeout = 300 * time.Second
 
 // HTTPAgentConfig holds configuration for the HTTP agent.
 type HTTPAgentConfig struct {
-	Endpoint     string
-	APIKey       string
-	Headers      map[string]string
-	Model        string
-	SystemPrompt string
-	MaxHistory   int
-	Timeout      time.Duration
-	Models       []string
-	Name         string
-	Shell        *ServerShell
+	Endpoint              string
+	Protocol              string
+	APIKey                string
+	Headers               map[string]string
+	Model                 string
+	SystemPrompt          string
+	MaxHistory            int
+	Timeout               time.Duration
+	Models                []string
+	Name                  string
+	Shell                 *ServerShell
+	MaxInputTokens        int
+	MaxOutputTokens       int
+	HistoryBudgetTokens   int
+	ReserveOutputTokens   int
+	RPM                   int
+	TPM                   int
+	RPD                   int
+	MaxConcurrency        int
+	ModelLimits           map[string]config.ModelLimit
+	Office                OfficeToolHandler
+	Knowledge             KnowledgeToolHandler
+	Repo                  RepoToolHandler
+	ToolResultBudget      int
+	FailClosedOnToolError bool
 }
 
 // NewHTTPAgent creates a new OpenAI-compatible HTTP agent.
@@ -99,18 +139,40 @@ func NewHTTPAgent(cfg HTTPAgentConfig) *HTTPAgent {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = DefaultHTTPTimeout
 	}
+	baseLimit := NormalizeModelLimit(DefaultModelLimit(), config.ModelLimit{
+		MaxInputTokens:      cfg.MaxInputTokens,
+		MaxOutputTokens:     cfg.MaxOutputTokens,
+		HistoryBudgetTokens: cfg.HistoryBudgetTokens,
+		ReserveOutputTokens: cfg.ReserveOutputTokens,
+		RPM:                 cfg.RPM,
+		TPM:                 cfg.TPM,
+		RPD:                 cfg.RPD,
+		MaxConcurrency:      cfg.MaxConcurrency,
+	})
 	ag := &HTTPAgent{
-		endpoint:     cfg.Endpoint,
-		apiKey:       cfg.APIKey,
-		headers:      cfg.Headers,
-		model:        cfg.Model,
-		systemPrompt: cfg.SystemPrompt,
-		httpClient:   &http.Client{Timeout: cfg.Timeout},
-		history:      make(map[string][]ChatMessage),
-		maxHistory:   cfg.MaxHistory,
-		models:       cfg.Models,
-		stateKey:     cfg.Name,
-		shell:        cfg.Shell,
+		endpoint:              cfg.Endpoint,
+		protocol:              strings.ToLower(strings.TrimSpace(cfg.Protocol)),
+		apiKey:                cfg.APIKey,
+		headers:               cfg.Headers,
+		model:                 cfg.Model,
+		systemPrompt:          cfg.SystemPrompt,
+		httpClient:            &http.Client{Timeout: cfg.Timeout},
+		history:               make(map[string][]ChatMessage),
+		summaries:             make(map[string]string),
+		toolReports:           make(map[string]ToolExecutionReport),
+		turns:                 make(map[string]*conversationTurn),
+		maxHistory:            cfg.MaxHistory,
+		models:                cfg.Models,
+		stateKey:              cfg.Name,
+		shell:                 cfg.Shell,
+		agentLimit:            baseLimit,
+		modelLimits:           cfg.ModelLimits,
+		office:                cfg.Office,
+		knowledge:             cfg.Knowledge,
+		repo:                  cfg.Repo,
+		toolResultBudget:      cfg.ToolResultBudget,
+		failClosedOnToolError: cfg.FailClosedOnToolError,
+		officeArtifacts:       make(map[string][]string),
 	}
 	if ag.stateKey == "" {
 		ag.stateKey = "http"
@@ -124,6 +186,21 @@ func NewHTTPAgent(cfg HTTPAgentConfig) *HTTPAgent {
 		}
 	}
 	return ag
+}
+
+func (a *HTTPAgent) currentLimit() config.ModelLimit {
+	return NormalizeModelLimit(a.agentLimit, a.modelLimits[a.currentModel()])
+}
+
+func (a *HTTPAgent) currentLimiter() *RateLimiter {
+	model := a.currentModel()
+	a.limiterMu.Lock()
+	defer a.limiterMu.Unlock()
+	if a.limiter == nil || a.limiterModel != model {
+		a.limiter = NewRateLimiter(a.currentLimit())
+		a.limiterModel = model
+	}
+	return a.limiter
 }
 
 // Info returns metadata about this agent.
@@ -143,9 +220,39 @@ func (a *HTTPAgent) SetCwd(_ string) {}
 // command the owner confirmed in chat.
 func (a *HTTPAgent) Shell() *ServerShell { return a.shell }
 
+type conversationTurn struct {
+	sem  chan struct{}
+	refs int
+}
+
+func (a *HTTPAgent) acquireConversationTurn(conversationID string) func() {
+	a.turnMu.Lock()
+	turn := a.turns[conversationID]
+	if turn == nil {
+		turn = &conversationTurn{sem: make(chan struct{}, 1)}
+		turn.sem <- struct{}{}
+		a.turns[conversationID] = turn
+	}
+	turn.refs++
+	a.turnMu.Unlock()
+
+	<-turn.sem
+	return func() {
+		turn.sem <- struct{}{}
+		a.turnMu.Lock()
+		turn.refs--
+		if turn.refs == 0 {
+			delete(a.turns, conversationID)
+		}
+		a.turnMu.Unlock()
+	}
+}
+
 // AppendHistory records an out-of-band exchange (an owner-confirmed command and
 // its output) so the model sees it in later turns.
 func (a *HTTPAgent) AppendHistory(conversationID, userMessage, assistantMessage string) {
+	unlock := a.acquireConversationTurn(conversationID)
+	defer unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.history[conversationID] = append(a.history[conversationID],
@@ -160,23 +267,46 @@ func (a *HTTPAgent) AppendHistory(conversationID, userMessage, assistantMessage 
 // ReplaceLastReply swaps the newest assistant message, so a reply that ignored
 // a pending confirmation does not stay in history as if it had happened.
 func (a *HTTPAgent) ReplaceLastReply(conversationID, text string) {
+	unlock := a.acquireConversationTurn(conversationID)
+	defer unlock()
+	a.replaceLastReplyLocked(conversationID, "", text)
+}
+
+func (a *HTTPAgent) ReplaceReply(conversationID, expected, text string) bool {
+	unlock := a.acquireConversationTurn(conversationID)
+	defer unlock()
+	return a.replaceLastReplyLocked(conversationID, expected, text)
+}
+
+func (a *HTTPAgent) replaceLastReplyLocked(conversationID, expected, text string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	hist := a.history[conversationID]
 	for i := len(hist) - 1; i >= 0; i-- {
-		if hist[i].Role == "assistant" {
-			hist[i].Content = text
-			return
+		if hist[i].Role != "assistant" {
+			continue
 		}
+		if expected != "" {
+			current, _ := hist[i].Content.(string)
+			if current != expected {
+				return false
+			}
+		}
+		hist[i].Content = text
+		return true
 	}
+	return false
 }
 
 // ResetSession clears the conversation history for the given conversationID.
 // HTTP agents have no server-side session ID, so an empty string is returned.
 func (a *HTTPAgent) ResetSession(_ context.Context, conversationID string) (string, error) {
+	unlock := a.acquireConversationTurn(conversationID)
+	defer unlock()
 	a.mu.Lock()
 	delete(a.history, conversationID)
 	a.mu.Unlock()
+	a.clearSummary(conversationID)
 	return "", nil
 }
 
@@ -226,6 +356,24 @@ func supportsNativeMedia(model string, attachments []Attachment) bool {
 	return true
 }
 
+const chineseReplyInstruction = "与用户交流时请使用简体中文；代码、命令、路径、模型名等专有名词可保留原文。"
+
+func (a *HTTPAgent) systemPromptText() string {
+	if strings.TrimSpace(a.systemPrompt) == "" {
+		return chineseReplyInstruction
+	}
+	return a.systemPrompt + "\n\n" + chineseReplyInstruction
+}
+
+func (a *HTTPAgent) ChatWithPersona(ctx context.Context, message string) (string, error) {
+	messages := make([]ChatMessage, 0, 2)
+	if a.systemPrompt != "" {
+		messages = append(messages, ChatMessage{Role: "system", Content: a.systemPrompt})
+	}
+	messages = append(messages, ChatMessage{Role: "user", Content: message})
+	return a.complete(ctx, messages)
+}
+
 // ChatClean answers a one-off prompt without the persona system prompt or
 // conversation history.
 func (a *HTTPAgent) ChatClean(ctx context.Context, message string) (string, error) {
@@ -242,32 +390,79 @@ var httpRetryDelay = 2 * time.Second
 // completion is one parsed chat.completions response. status/body stay set
 // when the provider rejected the request so callers can log and map errors.
 type completion struct {
-	content   string
-	toolCalls []ToolCall
-	status    int
-	body      string
+	content      string
+	toolCalls    []ToolCall
+	status       int
+	body         string
+	finishReason string
+	retryAfter   time.Duration
 }
 
 const maxToolRounds = 5
+const maxHTTPResponseBytes = 8 << 20
+
+func readHTTPResponse(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxHTTPResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxHTTPResponseBytes {
+		return nil, fmt.Errorf("模型响应超过 %d MB", maxHTTPResponseBytes>>20)
+	}
+	return data, nil
+}
 
 func (a *HTTPAgent) complete(ctx context.Context, messages []ChatMessage) (string, error) {
 	res, err := a.completeOnce(ctx, messages, false)
+	if res.finishReason == "length" {
+		res.content += "\n（输出达到上限，已截断）"
+	}
 	return res.content, err
 }
 
 func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, withTools bool) (completion, error) {
+	globalRelease, err := concurrency.Acquire(ctx)
+	if err != nil {
+		return completion{}, fmt.Errorf("系统繁忙，请稍后重试：%w", err)
+	}
+	defer globalRelease()
+	if a.usesAnthropicMessages() {
+		return a.completeAnthropic(ctx, messages, withTools)
+	}
 	reqBody := map[string]interface{}{
-		"model":    a.currentModel(),
-		"messages": messages,
+		"model":      a.currentModel(),
+		"messages":   messages,
+		"max_tokens": a.currentLimit().MaxOutputTokens,
 	}
 	if withTools {
-		reqBody["tools"] = serverShellTools
+		tools := a.tools
+		knowledge := a.knowledgeHandler()
+		if tools == nil && a.shell != nil {
+			tools = serverShellTools
+		}
+		if a.office != nil {
+			tools = append(append([]map[string]any(nil), tools...), officeTools...)
+		}
+		if knowledge != nil {
+			tools = append(append([]map[string]any(nil), tools...), knowledgeTools...)
+		}
+		if a.repo != nil {
+			tools = append(append([]map[string]any(nil), tools...), repoTools...)
+		}
+		if len(tools) > 0 {
+			reqBody["tools"] = tools
+		}
 	}
 
 	data, err := json.Marshal(reqBody)
 	if err != nil {
-		return completion{}, fmt.Errorf("marshal request: %w", err)
+		return completion{}, fmt.Errorf("序列化请求失败：%w", err)
 	}
+	release, err := a.currentLimiter().Acquire(ctx, estimateMessagesTokens(messages)+a.currentLimit().MaxOutputTokens)
+	if err != nil {
+		return completion{}, err
+	}
+	defer release()
 
 	start := time.Now()
 	res, err := a.doComplete(ctx, data)
@@ -276,6 +471,17 @@ func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, wi
 	}
 	if res.status == 0 {
 		return completion{}, err
+	}
+	if res.status == http.StatusBadRequest && strings.Contains(strings.ToLower(res.body), "max_tokens") {
+		delete(reqBody, "max_tokens")
+		data, _ = json.Marshal(reqBody)
+		res, err = a.doComplete(ctx, data)
+		if err == nil {
+			return res, nil
+		}
+		if res.status == 0 {
+			return completion{}, err
+		}
 	}
 	log.Printf("[http] %s HTTP %d: %s", a.currentModel(), res.status, truncateForLog(res.body, 400))
 	if retryableHTTPStatus(res.status) && time.Since(start) < httpRetryMaxElapsed && ctx.Err() == nil {
@@ -294,57 +500,316 @@ func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, wi
 		}
 		log.Printf("[http] %s HTTP %d after retry: %s", a.currentModel(), res.status, truncateForLog(res.body, 400))
 	}
-	return completion{status: res.status, body: res.body}, friendlyHTTPError(res.status, res.body)
+	return completion{status: res.status, body: res.body}, &HTTPStatusError{Status: res.status, Body: res.body, RetryAfter: res.retryAfter}
+}
+
+func (a *HTTPAgent) SetKnowledgeTool(handler KnowledgeToolHandler) {
+	a.mu.Lock()
+	a.knowledge = handler
+	a.mu.Unlock()
+}
+
+func (a *HTTPAgent) SetToolOutputObserver(observer func(string, string, string)) {
+	a.mu.Lock()
+	a.toolOutputObserver = observer
+	a.mu.Unlock()
+}
+
+func (a *HTTPAgent) SetSystemPromptProvider(provider func() string) {
+	a.systemPromptProvider = provider
+}
+
+func (a *HTTPAgent) knowledgeHandler() KnowledgeToolHandler {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.knowledge
+}
+
+func (a *HTTPAgent) TakeOfficeArtifacts(conversationID string) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	paths := a.officeArtifacts[conversationID]
+	delete(a.officeArtifacts, conversationID)
+	return paths
+}
+
+func (a *HTTPAgent) TakeToolReport(conversationID string) (ToolExecutionReport, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	report, ok := a.toolReports[conversationID]
+	delete(a.toolReports, conversationID)
+	return report, ok
 }
 
 // completeWithTools runs the function-calling loop: the model may ask for
 // server_shell, the command runs, and the output is fed back until the model
 // produces a plain answer (or the round cap is hit).
 func (a *HTTPAgent) completeWithTools(ctx context.Context, conversationID string, messages []ChatMessage) (string, error) {
-	if a.shell == nil {
+	return a.completeWithToolsLimit(ctx, conversationID, messages, maxToolRounds)
+}
+
+func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID string, messages []ChatMessage, maxRounds int) (string, error) {
+	report := ToolExecutionReport{}
+	defer func() {
+		a.mu.Lock()
+		a.toolReports[conversationID] = report
+		a.mu.Unlock()
+	}()
+	if a.shell == nil && a.office == nil && a.knowledgeHandler() == nil && a.repo == nil && a.searchHandler == nil && a.elevationHandler == nil && a.tools == nil {
 		return a.complete(ctx, messages)
 	}
 	msgs := append([]ChatMessage(nil), messages...)
-	for round := 0; round < maxToolRounds; round++ {
+	for round := 0; round < maxRounds; round++ {
+		msgs = a.applySystemPrompt(msgs)
 		res, err := a.completeOnce(ctx, msgs, true)
 		if err != nil {
 			// Some providers 400 on the tools field itself. Keep chat working by
 			// dropping the tool loop for this turn instead of failing the reply.
 			if round == 0 && (res.status == http.StatusBadRequest || res.status == http.StatusUnprocessableEntity) {
+				if a.failClosedOnToolError {
+					return "", fmt.Errorf("当前模型拒绝工具调用（HTTP %d），已停止自动执行", res.status)
+				}
 				log.Printf("[shell] provider rejected tools (HTTP %d), replying without server_shell", res.status)
 				return a.complete(ctx, messages)
 			}
 			return "", err
 		}
 		if len(res.toolCalls) == 0 {
+			if res.finishReason == "length" {
+				res.content += "\n（输出达到上限，已截断）"
+			}
 			return res.content, nil
 		}
 		msgs = append(msgs, ChatMessage{Role: "assistant", Content: res.content, ToolCalls: res.toolCalls})
 		for _, tc := range res.toolCalls {
-			msgs = append(msgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: a.runTool(ctx, conversationID, tc)})
+			fullOutput := sanitizeToolOutput(a.runTool(ctx, conversationID, tc, &report))
+			summarized := truncateToolOutput(fullOutput, defaultToolOutputLimit(tc.Function.Name))
+			if a.toolOutputObserver != nil {
+				a.toolOutputObserver(tc.Function.Name, fullOutput, summarized)
+			}
+			msgs = append(msgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Content: summarized})
 		}
+		rebalanceToolMessages(msgs, a.toolResultBudget)
 		log.Printf("[shell] tool round %d finished (%d call(s))", round+1, len(res.toolCalls))
 	}
-	return "", fmt.Errorf("工具调用轮数超过上限（%d）", maxToolRounds)
+	return "", fmt.Errorf("工具调用轮数超过上限（%d）", maxRounds)
 }
 
-func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolCall) string {
+func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolCall, report *ToolExecutionReport) string {
+	report.request(tc.Function.Name)
+	if tc.Function.Name == "web_search" {
+		if a.searchHandler == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话未启用联网搜索"
+		}
+		var args struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			report.failed(tc.Function.Name)
+			return "搜索参数解析失败：" + err.Error()
+		}
+		result, err := a.searchHandler(ctx, args.Query)
+		if err != nil {
+			report.failed(tc.Function.Name)
+			return "搜索失败：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		return result
+	}
+	if tc.Function.Name == "vibe_request_elevation" {
+		if a.elevationHandler == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话不允许申请高权限操作"
+		}
+		var args struct {
+			Command string `json:"command"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			report.failed(tc.Function.Name)
+			return "高权限申请参数解析失败：" + err.Error()
+		}
+		result, err := a.elevationHandler(ctx, args.Command, args.Reason)
+		if err != nil {
+			report.failed(tc.Function.Name)
+			return "高权限申请未执行：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		return result
+	}
+	if tc.Function.Name == "kb_search" {
+		knowledge := a.knowledgeHandler()
+		if knowledge == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话未启用知识库"
+		}
+		var args struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			report.failed(tc.Function.Name)
+			return "知识库搜索参数解析失败：" + err.Error()
+		}
+		if strings.TrimSpace(args.Query) == "" {
+			report.failed(tc.Function.Name)
+			return "知识库搜索关键词为空"
+		}
+		if args.Limit <= 0 {
+			args.Limit = 5
+		}
+		if args.Limit > 8 {
+			args.Limit = 8
+		}
+		result, err := knowledge.SearchKnowledge(ctx, conversationID, args.Query, args.Limit)
+		if err != nil {
+			report.failed(tc.Function.Name)
+			return "知识库搜索失败：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		return result
+	}
+	if tc.Function.Name == "office_inspect" || tc.Function.Name == "office_apply_edits" {
+		if a.office == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话未启用 Word/Excel 编辑"
+		}
+		var args struct {
+			Path   string           `json:"path"`
+			Output string           `json:"output,omitempty"`
+			Edits  []map[string]any `json:"edits,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			report.failed(tc.Function.Name)
+			return "Office 参数解析失败：" + err.Error()
+		}
+		if strings.TrimSpace(args.Path) == "" {
+			report.failed(tc.Function.Name)
+			return "缺少要处理的 Word/Excel 文件路径"
+		}
+		var result string
+		var err error
+		log.Printf("[office] tool=%s path=%q output=%q edits=%d", tc.Function.Name, args.Path, args.Output, len(args.Edits))
+		if tc.Function.Name == "office_inspect" {
+			result, err = a.office.OfficeInspect(ctx, args.Path)
+		} else {
+			if len(args.Edits) == 0 {
+				report.failed(tc.Function.Name)
+				return "office_apply_edits 至少需要一项修改"
+			}
+			normalizeOfficeEdits(args.Edits)
+			result, err = a.office.OfficeApplyEdits(ctx, args.Path, args.Output, args.Edits)
+		}
+		if err != nil {
+			report.failed(tc.Function.Name)
+			log.Printf("[office] tool=%s failed: %v", tc.Function.Name, err)
+			return "Office 处理失败：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		if marker := officeArtifactMarker(result); marker != "" {
+			a.mu.Lock()
+			a.officeArtifacts[conversationID] = append(a.officeArtifacts[conversationID], marker)
+			a.mu.Unlock()
+			return "文件已生成：" + filepath.Base(marker) + "\n请把文件作为附件发给用户，不要复述服务器路径。"
+		}
+		return result
+	}
+	if isRepoTool(tc.Function.Name) {
+		if a.repo == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话未启用结构化仓库工具"
+		}
+		var args struct {
+			Source      string `json:"source"`
+			ArchivePath string `json:"archive_path"`
+			Path        string `json:"path"`
+			Depth       int    `json:"depth"`
+			Query       string `json:"query"`
+			MaxResults  int    `json:"max_results"`
+			StartLine   int    `json:"start_line"`
+			EndLine     int    `json:"end_line"`
+			Command     string `json:"command"`
+			Content     string `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			report.failed(tc.Function.Name)
+			return "仓库工具参数解析失败：" + err.Error()
+		}
+		var result string
+		var err error
+		switch tc.Function.Name {
+		case "workspace_import":
+			result, err = a.repo.WorkspaceImport(ctx, args.Source, args.ArchivePath)
+		case "repo_tree":
+			result, err = a.repo.RepoTree(ctx, args.Path, args.Depth)
+		case "repo_search":
+			if strings.TrimSpace(args.Query) == "" {
+				report.failed(tc.Function.Name)
+				return "repo_search 缺少搜索关键词"
+			}
+			result, err = a.repo.RepoSearch(ctx, args.Path, args.Query, args.MaxResults)
+		case "repo_read":
+			if strings.TrimSpace(args.Path) == "" {
+				report.failed(tc.Function.Name)
+				return "repo_read 缺少文件路径"
+			}
+			result, err = a.repo.RepoRead(ctx, args.Path, args.StartLine, args.EndLine)
+		case "test_run":
+			if strings.TrimSpace(args.Command) == "" {
+				report.failed(tc.Function.Name)
+				return "test_run 缺少命令"
+			}
+			report.command(tc.Function.Name, args.Command)
+			result, err = a.repo.TestRun(ctx, args.Command)
+		case "file_write":
+			if strings.TrimSpace(args.Path) == "" {
+				report.failed(tc.Function.Name)
+				return "file_write 缺少文件路径"
+			}
+			report.command(tc.Function.Name, "file_write "+args.Path)
+			result, err = a.repo.FileWrite(ctx, args.Path, args.Content)
+		}
+		if err != nil {
+			report.failed(tc.Function.Name)
+			return "仓库工具执行失败：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		return result
+	}
 	if tc.Function.Name != serverShellToolName {
+		report.failed(tc.Function.Name)
 		return "未知工具：" + tc.Function.Name
+	}
+	if a.shell == nil {
+		report.failed(tc.Function.Name)
+		return "当前会话未启用服务器命令"
 	}
 	var args struct {
 		Command string `json:"command"`
 	}
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+		report.failed(tc.Function.Name)
 		return "命令参数解析失败：" + err.Error()
 	}
-	log.Printf("[shell] exec: %s", truncateForLog(args.Command, 300))
+	log.Printf("[shell] requested: %s", truncateForLog(args.Command, 300))
+	report.command(tc.Function.Name, args.Command)
 	out, err := a.shell.RunFor(ctx, conversationID, args.Command)
 	if err != nil {
+		if strings.Contains(err.Error(), "安全策略拦截") {
+			report.blocked(tc.Function.Name)
+		} else {
+			report.failed(tc.Function.Name)
+		}
 		if strings.TrimSpace(out) == "" {
 			return err.Error()
 		}
 		return out + "\n[" + err.Error() + "]"
+	}
+	if strings.Contains(out, "未执行：这条命令需要用户本人确认") {
+		report.staged(tc.Function.Name)
+	} else {
+		report.executed(tc.Function.Name)
 	}
 	return out
 }
@@ -352,7 +817,7 @@ func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolC
 func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(data))
 	if err != nil {
-		return completion{}, fmt.Errorf("create request: %w", err)
+		return completion{}, fmt.Errorf("创建请求失败：%w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if a.apiKey != "" {
@@ -367,17 +832,17 @@ func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, er
 		if errors.Is(err, context.DeadlineExceeded) {
 			return completion{}, fmt.Errorf("模型响应超时，请稍后再试")
 		}
-		return completion{}, fmt.Errorf("HTTP request: %w", err)
+		return completion{}, fmt.Errorf("HTTP 请求失败：%w", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readHTTPResponse(resp.Body)
 	if err != nil {
-		return completion{status: resp.StatusCode}, fmt.Errorf("read response: %w", err)
+		return completion{status: resp.StatusCode}, fmt.Errorf("读取响应失败：%w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return completion{status: resp.StatusCode, body: string(body)}, fmt.Errorf("API error HTTP %d", resp.StatusCode)
+		return completion{status: resp.StatusCode, body: string(body), retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}, fmt.Errorf("接口返回 HTTP %d", resp.StatusCode)
 	}
 
 	var result struct {
@@ -386,23 +851,49 @@ func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, er
 				Content   string     `json:"content"`
 				ToolCalls []ToolCall `json:"tool_calls"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return completion{}, fmt.Errorf("parse response: %w", err)
+		return completion{}, fmt.Errorf("解析响应失败：%w", err)
 	}
 
 	if len(result.Choices) == 0 {
-		return completion{}, fmt.Errorf("no choices in response")
+		return completion{}, fmt.Errorf("响应里没有可选结果")
 	}
 	return completion{
-		content:   result.Choices[0].Message.Content,
-		toolCalls: result.Choices[0].Message.ToolCalls,
+		content:      result.Choices[0].Message.Content,
+		toolCalls:    result.Choices[0].Message.ToolCalls,
+		finishReason: result.Choices[0].FinishReason,
 	}, nil
 }
 
 func retryableHTTPStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
+}
+
+type HTTPStatusError struct {
+	Status     int
+	Body       string
+	RetryAfter time.Duration
+}
+
+func (e *HTTPStatusError) Error() string {
+	return friendlyHTTPError(e.Status, e.Body).Error()
+}
+
+func parseRetryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return time.Until(when)
+	}
+	return 0
 }
 
 // friendlyHTTPError keeps provider JSON out of the chat window; the raw body
@@ -469,11 +960,18 @@ func truncateForLog(s string, max int) string {
 }
 
 func (a *HTTPAgent) chat(ctx context.Context, conversationID string, content any) (string, error) {
-	a.mu.Lock()
-	messages := a.buildMessages(conversationID, content)
-	a.mu.Unlock()
+	return a.chatWithLimit(ctx, conversationID, content, maxToolRounds)
+}
 
-	reply, err := a.completeWithTools(ctx, conversationID, messages)
+func (a *HTTPAgent) chatWithLimit(ctx context.Context, conversationID string, content any, maxRounds int) (string, error) {
+	unlock := a.acquireConversationTurn(conversationID)
+	defer unlock()
+	messages, err := a.buildMessagesWithBudget(ctx, conversationID, content)
+	if err != nil {
+		return "", err
+	}
+
+	reply, err := a.completeWithToolsLimit(ctx, conversationID, messages, maxRounds)
 	if err != nil {
 		return "", err
 	}
@@ -493,11 +991,26 @@ func (a *HTTPAgent) chat(ctx context.Context, conversationID string, content any
 	return reply, nil
 }
 
+func (a *HTTPAgent) applySystemPrompt(messages []ChatMessage) []ChatMessage {
+	if a.systemPromptProvider == nil {
+		return messages
+	}
+	prompt := a.systemPromptProvider()
+	if prompt == "" {
+		return messages
+	}
+	for i := range messages {
+		if messages[i].Role == "system" {
+			messages[i].Content = prompt
+			return messages
+		}
+	}
+	return append([]ChatMessage{{Role: "system", Content: prompt}}, messages...)
+}
+
 func (a *HTTPAgent) buildMessages(conversationID string, content any) []ChatMessage {
 	var messages []ChatMessage
-	if a.systemPrompt != "" {
-		messages = append(messages, ChatMessage{Role: "system", Content: a.systemPrompt})
-	}
+	messages = append(messages, ChatMessage{Role: "system", Content: a.systemPromptText()})
 	if hist, ok := a.history[conversationID]; ok {
 		messages = append(messages, hist...)
 	}
@@ -518,12 +1031,12 @@ func buildNativeMediaContent(message string, attachments []Attachment) ([]chatCo
 		}
 		mediaType = strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0]))
 		if !strings.HasPrefix(mediaType, "image/") && !strings.HasPrefix(mediaType, "video/") {
-			return nil, fmt.Errorf("unsupported native media type %q", mediaType)
+			return nil, fmt.Errorf("不支持的媒体类型 %q", mediaType)
 		}
 
 		data, err := os.ReadFile(attachment.Path)
 		if err != nil {
-			return nil, fmt.Errorf("read attachment %q: %w", attachment.Path, err)
+			return nil, fmt.Errorf("读取附件 %q 失败：%w", attachment.Path, err)
 		}
 		media := &chatMediaURL{URL: "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data)}
 		part := chatContentPart{Type: "image_url", ImageURL: media}

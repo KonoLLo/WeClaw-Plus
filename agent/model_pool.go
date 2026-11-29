@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/atomicfile"
 )
 
 // ModelProbe is the outcome of one availability check against a candidate model.
@@ -51,20 +53,28 @@ func loadModelSelection(agentName string) string {
 	return m[agentName]
 }
 
-func saveModelSelection(agentName, model string) {
+var modelStateMu sync.Mutex
+
+func saveModelSelection(agentName, model string) error {
+	modelStateMu.Lock()
+	defer modelStateMu.Unlock()
 	p, err := modelStatePath()
 	if err != nil {
-		return
+		return err
 	}
 	m := map[string]string{}
 	if b, err := os.ReadFile(p); err == nil {
-		json.Unmarshal(b, &m)
+		_ = json.Unmarshal(b, &m)
+	}
+	if m == nil {
+		m = make(map[string]string)
 	}
 	m[agentName] = model
-	if b, err := json.MarshalIndent(m, "", " "); err == nil {
-		os.MkdirAll(filepath.Dir(p), 0o700)
-		os.WriteFile(p, b, 0o600)
+	b, err := json.MarshalIndent(m, "", " ")
+	if err != nil {
+		return err
 	}
+	return atomicfile.WriteFile(p, b, 0o600)
 }
 
 // Models lists the candidate pool; empty means this agent has no pool.
@@ -77,7 +87,7 @@ func (a *HTTPAgent) CurrentModel() string { return a.currentModel() }
 // An empty argument means "whatever is currently selected".
 func (a *HTTPAgent) SetModel(name string) error {
 	if name == "" {
-		return fmt.Errorf("empty model name")
+		return fmt.Errorf("模型名为空")
 	}
 	if len(a.models) > 0 {
 		found := false
@@ -89,13 +99,15 @@ func (a *HTTPAgent) SetModel(name string) error {
 			}
 		}
 		if !found {
-			return fmt.Errorf("model %q is not in the pool", name)
+			return fmt.Errorf("模型池中没有 %q", name)
 		}
+	}
+	if err := saveModelSelection(a.stateKey, name); err != nil {
+		return fmt.Errorf("保存模型选择失败：%w", err)
 	}
 	a.mu.Lock()
 	a.model = name
 	a.mu.Unlock()
-	saveModelSelection(a.stateKey, name)
 	return nil
 }
 

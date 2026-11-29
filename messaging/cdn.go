@@ -73,10 +73,10 @@ func UploadFileToCDN(ctx context.Context, client *ilink.Client, data []byte, toU
 	filekey := make([]byte, 16)
 	aeskey := make([]byte, 16)
 	if _, err := rand.Read(filekey); err != nil {
-		return nil, fmt.Errorf("generate filekey: %w", err)
+		return nil, fmt.Errorf("生成文件标识失败：%w", err)
 	}
 	if _, err := rand.Read(aeskey); err != nil {
-		return nil, fmt.Errorf("generate aeskey: %w", err)
+		return nil, fmt.Errorf("生成 AES 密钥失败：%w", err)
 	}
 
 	filekeyHex := hex.EncodeToString(filekey)
@@ -104,23 +104,23 @@ func UploadFileToCDN(ctx context.Context, client *ilink.Client, data []byte, toU
 
 	uploadResp, err := client.GetUploadURL(ctx, uploadReq)
 	if err != nil {
-		return nil, fmt.Errorf("get upload URL: %w", err)
+		return nil, fmt.Errorf("获取上传地址失败：%w", err)
 	}
 	if uploadResp.Ret != 0 {
-		return nil, fmt.Errorf("get upload URL failed: ret=%d errmsg=%s", uploadResp.Ret, uploadResp.ErrMsg)
+		return nil, fmt.Errorf("获取上传地址失败：ret=%d，errmsg=%s", uploadResp.Ret, uploadResp.ErrMsg)
 	}
 
 	// Encrypt data with AES-128-ECB
 	encrypted, err := encryptAESECB(data, aeskey)
 	if err != nil {
-		return nil, fmt.Errorf("encrypt: %w", err)
+		return nil, fmt.Errorf("加密失败：%w", err)
 	}
 
 	// Upload to CDN: prefer server-provided full URL, fall back to param-based construction
 	cdnURL := strings.TrimSpace(uploadResp.UploadFullURL)
 	if cdnURL == "" {
 		if uploadResp.UploadParam == "" {
-			return nil, fmt.Errorf("getuploadurl returned no upload URL (need upload_full_url or upload_param)")
+			return nil, fmt.Errorf("上传接口没有返回可用的上传地址")
 		}
 		cdnURL = fmt.Sprintf("%s/upload?encrypted_query_param=%s&filekey=%s",
 			cdnBaseURL, url.QueryEscape(uploadResp.UploadParam), url.QueryEscape(filekeyHex))
@@ -128,7 +128,7 @@ func UploadFileToCDN(ctx context.Context, client *ilink.Client, data []byte, toU
 
 	downloadParam, err := uploadToCDN(ctx, encrypted, cdnURL)
 	if err != nil {
-		return nil, fmt.Errorf("CDN upload: %w", err)
+		return nil, fmt.Errorf("CDN 上传失败：%w", err)
 	}
 
 	return &UploadedFile{
@@ -176,10 +176,10 @@ func DownloadCDNMedia(ctx context.Context, fullURL, encryptQueryParam, aesKeyBas
 // over media.aes_key; images without any key are downloaded as plaintext.
 func DownloadMediaInfo(ctx context.Context, media *ilink.MediaInfo, imageAESKeyHex string) ([]byte, error) {
 	if media == nil {
-		return nil, fmt.Errorf("missing media info")
+		return nil, fmt.Errorf("缺少媒体信息")
 	}
 	if media.FullURL == "" && media.EncryptQueryParam == "" {
-		return nil, fmt.Errorf("missing media URL")
+		return nil, fmt.Errorf("缺少媒体地址")
 	}
 	key := strings.TrimSpace(imageAESKeyHex)
 	if key == "" {
@@ -191,12 +191,12 @@ func DownloadMediaInfo(ctx context.Context, media *ilink.MediaInfo, imageAESKeyH
 func cdnDownloadURL(fullURL, encryptQueryParam string) (string, error) {
 	if u := strings.TrimSpace(fullURL); u != "" {
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-			return "", fmt.Errorf("invalid media full_url")
+			return "", fmt.Errorf("媒体完整地址无效")
 		}
 		return u, nil
 	}
 	if encryptQueryParam == "" {
-		return "", fmt.Errorf("missing media URL")
+		return "", fmt.Errorf("缺少媒体地址")
 	}
 	return fmt.Sprintf("%s/download?encrypted_query_param=%s",
 		cdnBaseURL, url.QueryEscape(encryptQueryParam)), nil
@@ -214,7 +214,7 @@ func parseAESKey(aesKeyBase64 string) ([]byte, error) {
 	}
 	decoded, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, fmt.Errorf("decode AES key base64: %w", err)
+		return nil, fmt.Errorf("解析 AES 密钥失败：%w", err)
 	}
 	if len(decoded) == aes.BlockSize {
 		return decoded, nil
@@ -222,7 +222,7 @@ func parseAESKey(aesKeyBase64 string) ([]byte, error) {
 	if len(decoded) == 32 && aesKeyHexPattern.Match(decoded) {
 		return hex.DecodeString(string(decoded))
 	}
-	return nil, fmt.Errorf("AES key must decode to 16 bytes or a 32-char hex string")
+	return nil, fmt.Errorf("AES 密钥必须是 16 字节或 32 位十六进制字符串")
 }
 
 func downloadCDNBytes(ctx context.Context, rawURL string) ([]byte, error) {
@@ -232,23 +232,23 @@ func downloadCDNBytes(ctx context.Context, rawURL string) ([]byte, error) {
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create download request: %w", err)
+		return nil, fmt.Errorf("创建下载请求失败：%w", err)
 	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("download from CDN: %w", err)
+		return nil, fmt.Errorf("从 CDN 下载失败：%w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("CDN download HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("CDN 下载失败，HTTP %d：%s", resp.StatusCode, string(body))
 	}
 
 	data, err := readAllWithIdleTimeout(resp.Body, timeouts.idle)
 	if err != nil {
-		return nil, fmt.Errorf("read CDN response: %w", err)
+		return nil, fmt.Errorf("读取 CDN 响应失败：%w", err)
 	}
 	return data, nil
 }
@@ -274,12 +274,12 @@ func readAllWithIdleTimeout(body io.ReadCloser, idle time.Duration) ([]byte, err
 			return nil, res.err
 		}
 		if len(res.data) > mediaDownloadMaxBytes {
-			return nil, fmt.Errorf("media exceeds %d bytes", mediaDownloadMaxBytes)
+			return nil, fmt.Errorf("媒体文件超过 %d 字节上限", mediaDownloadMaxBytes)
 		}
 		return res.data, nil
 	case <-timer.C:
 		_ = body.Close()
-		return nil, fmt.Errorf("idle timeout after %s", idle)
+		return nil, fmt.Errorf("下载闲置超时（%s）", idle)
 	}
 }
 
@@ -291,7 +291,7 @@ func decryptAESECB(ciphertext, key []byte) ([]byte, error) {
 	}
 
 	if len(ciphertext)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("ciphertext is not a multiple of block size")
+		return nil, fmt.Errorf("密文长度不是块大小的整数倍")
 	}
 
 	plaintext := make([]byte, len(ciphertext))
@@ -305,7 +305,7 @@ func decryptAESECB(ciphertext, key []byte) ([]byte, error) {
 	}
 	padLen := int(plaintext[len(plaintext)-1])
 	if padLen > aes.BlockSize || padLen == 0 {
-		return nil, fmt.Errorf("invalid PKCS7 padding")
+		return nil, fmt.Errorf("PKCS7 填充无效")
 	}
 	return plaintext[:len(plaintext)-padLen], nil
 }
@@ -326,12 +326,12 @@ func uploadToCDN(ctx context.Context, encrypted []byte, cdnURL string) (string, 
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("CDN upload HTTP %d: %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("CDN 上传失败，HTTP %d：%s", resp.StatusCode, string(body))
 	}
 
 	downloadParam := resp.Header.Get("X-Encrypted-Param")
 	if downloadParam == "" {
-		return "", fmt.Errorf("CDN upload: missing X-Encrypted-Param header")
+		return "", fmt.Errorf("CDN 上传响应缺少 X-Encrypted-Param 头")
 	}
 
 	return downloadParam, nil

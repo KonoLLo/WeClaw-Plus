@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,12 @@ import (
 	"github.com/fastclaw-ai/weclaw/api"
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/account"
+	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/retention"
+	"github.com/fastclaw-ai/weclaw/internal/storage"
+	"github.com/fastclaw-ai/weclaw/internal/store"
+	"github.com/fastclaw-ai/weclaw/internal/vault"
 	"github.com/fastclaw-ai/weclaw/messaging"
 	"github.com/mdp/qrterminal/v3"
 	"github.com/spf13/cobra"
@@ -39,17 +46,37 @@ var startCmd = &cobra.Command{
 	RunE:  runStart,
 }
 
+func requireAPIToken() error {
+	if strings.TrimSpace(os.Getenv("WECLAW_API_TOKEN")) == "" {
+		return fmt.Errorf("WECLAW_API_TOKEN 未配置：API 需要认证，服务拒绝启动")
+	}
+	return nil
+}
+
 func runStart(cmd *cobra.Command, args []string) error {
+	rotatingLog, err := retention.NewRotateWriter(logFile())
+	if err != nil {
+		return fmt.Errorf("初始化日志轮转失败：%w", err)
+	}
+	log.SetOutput(rotatingLog)
+	defer rotatingLog.Close()
 	if !foregroundFlag {
+		if systemdServiceActive() {
+			fmt.Println("weclaw.service is active; use 'systemctl restart weclaw' or 'weclaw restart'.")
+			return nil
+		}
 		// Check if login is needed — if so, do it in foreground first, then daemon
-		accounts, _ := ilink.LoadAllCredentials()
+		accounts, _ := ilink.LoadAllStoredCredentials()
 		if len(accounts) == 0 {
 			fmt.Println("No WeChat accounts found, starting login...")
 			ctx, cancel := notifyContext(context.Background())
-			_, err := doLogin(ctx)
+			creds, err := doLogin(ctx)
 			cancel()
 			if err != nil {
 				return fmt.Errorf("login failed: %w", err)
+			}
+			if err := syncAccountRegistry([]ilink.StoredCredential{localStoredCredential(creds)}); err != nil {
+				log.Printf("Warning: failed to sync account registry: %v", err)
 			}
 		}
 		return runDaemon()
@@ -59,7 +86,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	// Load all accounts
-	accounts, err := ilink.LoadAllCredentials()
+	accounts, err := ilink.LoadAllStoredCredentials()
 	if err != nil {
 		return fmt.Errorf("failed to load credentials: %w", err)
 	}
@@ -71,7 +98,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("login failed: %w", err)
 		}
-		accounts = append(accounts, creds)
+		accounts = append(accounts, localStoredCredential(creds))
 	}
 
 	// Load config and auto-detect agents
@@ -79,9 +106,12 @@ func runStart(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
+	if err := requireAPIToken(); err != nil {
+		return err
+	}
 
 	ilink.ConfigureChannel(cfg.Channel.BotAgent, cfg.Channel.RouteTag)
-	ilink.ConfigureInbound(cfg.Inbound.DebounceMS, cfg.Inbound.MaxBatch)
+	ilink.ConfigureInbound(cfg.Inbound.DebounceMS, cfg.Inbound.MaxBatch, cfg.Inbound.AttachmentDebounceMS)
 	messaging.ConfigureMediaDownload(cfg.Channel.MediaDownload.TimeoutMS, cfg.Channel.MediaDownload.IdleTimeoutMS)
 	messaging.ConfigureErrorNotices(cfg.Channel.ErrorNotices)
 
@@ -113,24 +143,151 @@ func runStart(cmd *cobra.Command, args []string) error {
 		return config.Save(cfg)
 	}
 
+	officeRoots := []string{messaging.DefaultAttachmentWorkspace()}
+	if cfg.SaveDir != "" {
+		officeRoots = append(officeRoots, cfg.SaveDir)
+	}
+	if cfg.Vibe.Root != "" {
+		officeRoots = append(officeRoots, cfg.Vibe.Root)
+	}
+	if cfg.ServerShell.WorkDir != "" {
+		officeRoots = append(officeRoots, cfg.ServerShell.WorkDir)
+	}
+	officeEditor, err := messaging.NewOfficeEditor(cfg.Office, officeRoots)
+	if err != nil {
+		log.Printf("[office] disabled: %v", err)
+	} else if officeEditor != nil {
+		log.Printf("[office] enabled roots=%v", officeRoots)
+	}
+
 	// Create handler with an agent factory for on-demand agent creation
+	var runtimeServices accountRuntimeServices
+	legacyAccount := store.Account{ID: legacyDefaultAccountID}
 	handler := messaging.NewHandler(
 		func(ctx context.Context, name string) agent.Agent {
-			return createAgentByName(ctx, cfg, name)
+			admin := false
+			if runtimeServices.db != nil {
+				if current, ok, err := runtimeServices.db.GetAccount(legacyDefaultAccountID); err == nil && ok {
+					admin = current.IsAdmin
+				}
+			}
+			baseCfg, err := accountAgentBaseConfig(cfg, legacyDefaultAccountID, admin)
+			if err != nil {
+				log.Printf("[account] 主账号 OS 身份不可用：%v", err)
+				return nil
+			}
+			if runtime.GOOS != "windows" {
+				baseCfg.ServerShell.User = account.AccountUsername(legacyDefaultAccountID)
+				baseCfg.ServerShell.WorkDir = filepath.Join(account.AccountRoot(legacyDefaultAccountID), "shell")
+			}
+			persona, personaSet := accountPersona(runtimeServices, legacyDefaultAccountID)
+			applyAccountPersonaConfig(baseCfg, persona, personaSet)
+			baseCfg.ServerShell.PrivilegeChecker = func() bool { return accountIsAdminID(runtimeServices, legacyDefaultAccountID) }
+			if runtimeServices.db != nil && runtimeServices.secrets != nil && runtimeServices.catalog != nil {
+				if accountCfg, ok := accountAgentConfigFor(runtimeServices, legacyAccount, name); ok {
+					return createHTTPAgent(ctx, baseCfg, name, accountCfg, accountOfficeFor(runtimeServices, legacyDefaultAccountID))
+				}
+			}
+			return createAgentByName(ctx, baseCfg, name, accountOfficeFor(runtimeServices, legacyDefaultAccountID))
 		},
 		func(name string) error {
 			return saveCfg(func() { cfg.DefaultAgent = name })
 		},
 	)
+	handler.SetVideoAnalyzer(newGeminiVideoAnalyzer(cfg))
 
-	memoryPath, err := messaging.DefaultMemoryStorePath()
+	dbPath, err := store.DefaultDBPath()
+	var taskCenter *messaging.TaskCenter
+	var checkpointManager *messaging.CheckpointManager
+	var knowledgeManager *messaging.KnowledgeManager
+	var artifactManager *messaging.ArtifactManager
+	var memoryStore *messaging.MemoryStore
+	var appStore *store.DB
+	var accountStorage *storage.Manager
+	var accountVault *vault.Vault
+	var accountRoots []string
+	providerCatalog := provider.Default()
 	if err != nil {
-		log.Printf("Warning: failed to resolve memory store path: %v", err)
-	} else if memoryStore, err := messaging.NewMemoryStore(memoryPath); err != nil {
-		log.Printf("Warning: failed to load memory store: %v", err)
+		return fmt.Errorf("无法定位账号数据库：%w", err)
+	} else if openedStore, err := store.Open(dbPath); err != nil {
+		return fmt.Errorf("无法打开账号数据库：%w", err)
 	} else {
-		handler.SetMemoryStore(memoryStore)
-		log.Printf("Memory store: %s", memoryPath)
+		appStore = openedStore
+		accountStorage = newStorageManager(appStore)
+		defer appStore.Close()
+		go store.StartMaintenance(ctx, appStore)
+		go StartStorageRetention(ctx, appStore, accountStorage)
+		if err := syncAccountsWithStore(appStore, accounts); err != nil {
+			log.Printf("Warning: failed to sync account registry: %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			registered, err := appStore.ListAccounts()
+			if err != nil {
+				return fmt.Errorf("读取账号注册表失败：%w", err)
+			}
+			for _, item := range registered {
+				if item.Status != "active" {
+					continue
+				}
+				if err := account.EnsureAccountUser(item.ID); err != nil {
+					return fmt.Errorf("初始化账号 %d 的独立 OS 用户失败：%w", item.ID, err)
+				}
+				accountRoots = append(accountRoots, account.AccountRoot(item.ID))
+				if officeEditor != nil {
+					officeEditor.AddRoots(account.AccountRoot(item.ID))
+				}
+			}
+		}
+		secretVault, vaultErr := vault.Open(weclawDir())
+		if vaultErr != nil {
+			return fmt.Errorf("账号密钥库不可用，拒绝启动：%w", vaultErr)
+		} else {
+			accountVault = secretVault
+			if accountID, hasAccount := legacyMigrationAccountID(appStore); hasAccount {
+				result, migrateErr := account.MigrateLegacyAgents(appStore, accountVault, providerCatalog, cfg, accountID)
+				if migrateErr != nil {
+					log.Printf("Warning: legacy provider migration failed: %v", migrateErr)
+				} else if len(result.Copied) > 0 || len(result.Existing) > 0 {
+					log.Printf("[account] legacy providers migrated: copied=%v existing=%v unmapped=%v", result.Copied, result.Existing, result.Unmapped)
+				}
+			}
+		}
+		taskCenter = messaging.NewTaskCenter(appStore)
+		taskCenter.MarkInterrupted()
+		handler.SetTaskCenter(taskCenter)
+		checkpointManager = messaging.NewCheckpointManager(appStore)
+		if runtime.GOOS != "windows" {
+			checkpointManager.SetUserResolver(accountShellUser)
+		}
+		handler.SetCheckpointManager(checkpointManager)
+		go checkpointManager.StartCleanup(ctx)
+		handler.SetUsageStore(appStore)
+		knowledgeManager = messaging.NewKnowledgeManager(appStore)
+		handler.SetKnowledgeManager(knowledgeManager)
+		artifactManager = messaging.NewArtifactManager(appStore, append(append([]string(nil), officeRoots...), accountRoots...))
+		handler.SetArtifactManager(artifactManager)
+		messaging.InstallShellArtifactObserver(artifactManager)
+		if legacyPath, err := messaging.DefaultLegacyMemoryStorePath(); err == nil {
+			if migrated, err := appStore.MigrateMemoryJSON(legacyPath); err != nil {
+				log.Printf("Warning: failed to migrate legacy memory: %v", err)
+			} else if migrated {
+				log.Printf("Memory store: migrated %s into %s", legacyPath, dbPath)
+			}
+		}
+		if value, err := messaging.NewMemoryStoreWithDB(appStore); err != nil {
+			log.Printf("Warning: failed to load memory store: %v", err)
+		} else {
+			memoryStore = value
+			handler.SetMemoryStore(value)
+			log.Printf("Memory store: %s", dbPath)
+		}
+	}
+
+	if appStore != nil {
+		handler.SetPersona(
+			func() string { return effectiveAccountPersona(runtimeServices, legacyDefaultAccountID) },
+			func(persona string) error { return appStore.SetAccountPersona(legacyDefaultAccountID, persona) },
+		)
 	}
 
 	if img := newImageGen(cfg); img != nil {
@@ -139,24 +296,161 @@ func runStart(cmd *cobra.Command, args []string) error {
 	if vg := newVideoGen(cfg); vg != nil {
 		handler.SetVideoGen(vg)
 	}
+	var webSearch agent.Searcher
 	if ws := newWebSearch(cfg); ws != nil {
+		webSearch = ws
 		handler.SetWebSearch(ws)
 	}
 	handler.SetAutoSearch(!cfg.Search.DisableAuto)
 	handler.SetAutoSearchSaver(func(on bool) error {
 		return saveCfg(func() { cfg.Search.DisableAuto = !on })
 	})
-	if tts := newTTS(); tts != nil {
+	var tts *agent.TTS
+	if value := newTTS(); value != nil {
+		tts = value
 		handler.SetTTS(tts)
 	}
-	if ws, err := newWorkspaceManager(cfg); err != nil {
-		log.Printf("[workspace] disabled: %v", err)
-	} else if ws != nil {
-		handler.SetWorkspaceManager(ws)
-		defer ws.Close()
+	if appStore != nil && accountVault != nil {
+		if err := appStore.MigrateLegacyUserScopes(); err != nil {
+			log.Printf("Warning: failed to migrate user namespaces: %v", err)
+		} else {
+			handler.SetAccountID(legacyDefaultAccountID)
+			log.Printf("[account] main handler stores conversation state under account %d", legacyDefaultAccountID)
+		}
+	}
+	var vibeManager *messaging.VibeManager
+	if vibe, err := messaging.NewVibeManager(cfg.Vibe, cfg.ServerShell.User, webSearch); err != nil {
+		log.Printf("[vibe] disabled: %v", err)
+	} else if vibe != nil {
+		vibeManager = vibe
+		handler.SetVibeManager(vibe)
+		vibe.SetTaskCenter(taskCenter)
+		vibe.SetCheckpointManager(checkpointManager)
+		vibe.SetKnowledgeManager(knowledgeManager)
+		vibe.SetArtifactManager(artifactManager)
+		if len(cfg.AllowedUsers) > 0 {
+			vibe.SetLegacyOwner(cfg.AllowedUsers[0])
+		}
+		go vibe.StartCleanup(ctx)
+		log.Printf("[vibe] enabled root=%s", cfg.Vibe.Root)
+		if runtime.GOOS != "windows" {
+			vibe.SetShellUserResolver(accountShellUser)
+		}
+		vibe.SetPrivilegedResolver(func(userID string) bool {
+			return accountIsAdmin(runtimeServices, userID)
+		})
+	}
+
+	if err := ReconcileHardQuotas(appStore, accountStorage); err != nil {
+		return err
+	}
+	handler.SetStorageManager(accountStorage)
+	if accountStorage != nil && cfg.SaveDir == "" {
+		handler.SetSaveDir(filepath.Join(accountStorage.AccountRoot(legacyDefaultAccountID), "files"))
+	}
+	if accountStorage != nil {
+		accountStorage.OnExceeded = func(accountID int64) error {
+			if vibeManager != nil {
+				vibeManager.CleanupExpiredForAccount(accountID)
+			}
+			if artifactManager != nil {
+				if _, err := artifactManager.CleanAccount(accountID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	}
 
 	// Populate agent metas for /status
+	var cronStore *messaging.CronStore
+	if cronStorePath, err := messaging.DefaultCronStorePath(); err != nil {
+		log.Printf("Warning: failed to resolve cron store path: %v", err)
+	} else {
+		cronStore = messaging.NewCronStore(cronStorePath)
+		if err := cronStore.Load(); err != nil {
+			log.Printf("Warning: failed to load cron store: %v", err)
+		}
+	}
+
+	extraMonitorBots := make(map[string]struct{})
+	var accountRuntimes *runtimeManager
+	runtimeServices = accountRuntimeServices{
+		cfg: cfg, db: appStore, secrets: accountVault, catalog: providerCatalog,
+		office: officeEditor, searcher: webSearch, tts: tts, taskCenter: taskCenter,
+		checkpoints: checkpointManager, knowledge: knowledgeManager, artifacts: artifactManager,
+		storage: accountStorage,
+		vibe:    vibeManager,
+		memory:  memoryStore, cron: cronStore,
+	}
+	if appStore != nil && accountVault != nil {
+		accountRuntimes = newRuntimeManager(runtimeServices)
+		defer accountRuntimes.Close()
+		legacyAccount.OwnerUserID = accounts[0].Credentials.ILinkUserID
+		installAccountPolicy(handler, runtimeServices, legacyDefaultAccountID)
+		if dir := accountSaveDir(legacyDefaultAccountID); dir != "" {
+			handler.SetSaveDir(dir)
+		}
+		handler.SetAccountSetup(accountSetupFor(runtimeServices, legacyAccount, handler))
+		if allAccounts, err := appStore.ListAccounts(); err == nil {
+			for _, item := range allAccounts {
+				if item.ID == legacyDefaultAccountID || item.Status != "active" || item.BotID == "" {
+					continue
+				}
+				extraMonitorBots[item.BotID] = struct{}{}
+				account := item
+				go accountRuntimes.RunMonitor(ctx, account)
+				log.Printf("[account] started independent runtime for account %d (bot_id=%s)", item.ID, item.BotID)
+			}
+		}
+		loginCallbacks := messaging.AccountLoginCallbacks{
+			FetchQR: func(loginCtx context.Context) (string, string, error) {
+				qr, err := ilink.FetchQRCode(loginCtx)
+				if err != nil {
+					return "", "", err
+				}
+				return qr.QRCodeImgContent, qr.QRCode, nil
+			},
+			Poll: ilink.PollQRStatus,
+			SaveAndStart: func(creds *ilink.Credentials) (int64, error) {
+				if creds == nil || strings.TrimSpace(creds.ILinkBotID) == "" {
+					return 0, fmt.Errorf("扫码返回的凭据不完整")
+				}
+				if err := ilink.SaveCredentials(creds); err != nil {
+					return 0, err
+				}
+				if err := syncAccountsWithStore(appStore, []ilink.StoredCredential{localStoredCredential(creds)}); err != nil {
+					return 0, err
+				}
+				registered, ok, err := appStore.GetAccountByBotID(creds.ILinkBotID)
+				if err != nil || !ok {
+					return 0, fmt.Errorf("扫码账号未写入注册表")
+				}
+				if runtime.GOOS != "windows" {
+					if err := account.EnsureAccountUser(registered.ID); err != nil {
+						return 0, err
+					}
+					if accountStorage != nil {
+						if err := accountStorage.ApplyHardQuota(registered.ID); err != nil {
+							return 0, err
+						}
+					}
+					artifactManager.AddRoots(account.AccountRoot(registered.ID))
+					if officeEditor != nil {
+						officeEditor.AddRoots(account.AccountRoot(registered.ID))
+					}
+				}
+				if _, err := accountRuntimes.Start(ctx, registered); err != nil {
+					return 0, err
+				}
+				go accountRuntimes.RunMonitor(ctx, registered)
+				return registered.ID, nil
+			},
+		}
+		handler.SetAccountLoginCallbacks(loginCallbacks)
+		accountRuntimes.SetLoginCallbacks(loginCallbacks)
+	}
+
 	var metas []messaging.AgentMeta
 	workDirs := make(map[string]string, len(cfg.Agents))
 	for name, agCfg := range cfg.Agents {
@@ -181,33 +475,28 @@ func runStart(cmd *cobra.Command, args []string) error {
 	handler.SetCustomAliases(config.BuildAliasMap(cfg.Agents))
 
 	// Set save directory for images/files if configured
-	if cfg.SaveDir != "" {
+	if cfg.SaveDir != "" && runtime.GOOS == "windows" {
 		handler.SetSaveDir(cfg.SaveDir)
 		log.Printf("Image save directory: %s", cfg.SaveDir)
 	}
 
 	// Initialize cron scheduler
-	cronStorePath, err := messaging.DefaultCronStorePath()
-	if err != nil {
-		log.Printf("Warning: failed to resolve cron store path: %v", err)
-	} else {
-		cronStore := messaging.NewCronStore(cronStorePath)
-		if err := cronStore.Load(); err != nil {
-			log.Printf("Warning: failed to load cron store: %v", err)
-		}
-		if len(cfg.AllowedUsers) > 0 {
-			handler.SetAllowedUsers(cfg.AllowedUsers)
-			log.Printf("Owner allowlist active: %d user(s)", len(cfg.AllowedUsers))
-		} else {
-			log.Println("Owner allowlist empty - serving any WeChat user")
-		}
+	allowedUsers := append([]string(nil), cfg.AllowedUsers...)
+	if len(allowedUsers) == 0 && legacyAccount.OwnerUserID != "" {
+		allowedUsers = []string{legacyAccount.OwnerUserID}
+	}
+	handler.SetAllowedUsers(allowedUsers)
+	if len(allowedUsers) == 0 {
+		log.Printf("[handler] no bound WeChat user for account %d; incoming messages will be denied", legacyDefaultAccountID)
+	}
+	if cronStore != nil {
 		handler.SetCronStore(cronStore)
 
 		// Use the first account's client for sending cron messages
-		firstClient := ilink.NewClient(accounts[0])
+		firstClient := ilink.NewClient(accounts[0].Credentials)
 		targetUser := cfg.Heartbeat.TargetUser
 
-		cronScheduler := messaging.NewCronScheduler(cronStore, firstClient, targetUser, func(name string) agent.Agent {
+		mainAgent := func(name string) agent.Agent {
 			if name == "" {
 				return handler.GetDefaultAgent()
 			}
@@ -216,6 +505,27 @@ func runStart(cmd *cobra.Command, args []string) error {
 				return nil
 			}
 			return ag
+		}
+		cronScheduler := messaging.NewCronScheduler(cronStore, firstClient, targetUser, mainAgent)
+		cronScheduler.SetRouteResolver(func(botID string) (*ilink.Client, func(string) agent.Agent, bool) {
+			if botID == firstClient.BotID() {
+				return firstClient, mainAgent, true
+			}
+			ref, ok := accountRuntimeBots(accountRuntimes)[botID]
+			if !ok {
+				return nil, nil, false
+			}
+			owned := ref.handler
+			return ref.client, func(name string) agent.Agent {
+				if name == "" {
+					return owned.GetDefaultAgent()
+				}
+				ag, err := owned.GetAgent(ctx, name)
+				if err != nil {
+					return nil
+				}
+				return ag
+			}, true
 		})
 		go cronScheduler.Start(ctx)
 
@@ -240,8 +550,8 @@ func runStart(cmd *cobra.Command, args []string) error {
 			return
 		}
 		log.Printf("Initializing default agent %q in background...", initialDefaultAgent)
-		ag := createAgentByName(ctx, cfg, initialDefaultAgent)
-		if ag == nil {
+		ag, err := handler.GetAgent(ctx, initialDefaultAgent)
+		if err != nil || ag == nil {
 			log.Printf("Failed to initialize default agent %q, staying in echo mode", initialDefaultAgent)
 		} else {
 			handler.SetDefaultAgent(initialDefaultAgent, ag)
@@ -250,8 +560,11 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	// Start HTTP API server for sending messages
 	var clients []*ilink.Client
+	botClients := make(map[string]*ilink.Client)
 	for _, c := range accounts {
-		clients = append(clients, ilink.NewClient(c))
+		client := ilink.NewClient(c.Credentials)
+		clients = append(clients, client)
+		botClients[c.Credentials.ILinkBotID] = client
 	}
 	// Resolve API addr: flag > env/config > default
 	apiAddr := cfg.APIAddr // already includes env override from loadEnv
@@ -259,7 +572,19 @@ func runStart(cmd *cobra.Command, args []string) error {
 		apiAddr = apiAddrFlag
 	}
 	apiServer := api.NewServer(clients, apiAddr)
+	if appStore != nil {
+		if defaultAccount, ok, err := appStore.GetAccount(legacyDefaultAccountID); err == nil && ok {
+			apiServer.SetDefaultBot(defaultAccount.BotID)
+		}
+	}
 	apiServer.SetContextTokens(handler.ContextTokens())
+	apiServer.SetAccounts(func(botID string) (*ilink.Client, *sync.Map, bool) {
+		if ref, ok := accountRuntimeBots(accountRuntimes)[botID]; ok {
+			return ref.client, ref.handler.ContextTokens(), true
+		}
+		client, ok := botClients[botID]
+		return client, handler.ContextTokens(), ok
+	})
 	go func() {
 		if err := apiServer.Run(ctx); err != nil {
 			log.Printf("API server error: %v", err)
@@ -282,15 +607,19 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}()
 
 	// Start monitors immediately — they will use echo mode until agent is ready
+	go handler.StartMediaCleanup(ctx)
 	log.Printf("Starting message bridge for %d account(s)...", len(accounts))
 
 	var wg sync.WaitGroup
 	for _, creds := range accounts {
+		if _, managed := extraMonitorBots[creds.Credentials.ILinkBotID]; managed {
+			continue
+		}
 		wg.Add(1)
 		go func(c *ilink.Credentials) {
 			defer wg.Done()
 			runMonitorWithRestart(ctx, c, handler)
-		}(creds)
+		}(creds.Credentials)
 	}
 
 	wg.Wait()
@@ -490,59 +819,13 @@ func newVideoGen(cfg *config.Config) *agent.VideoGen {
 	return g
 }
 
-func newWorkspaceManager(cfg *config.Config) (*messaging.WorkspaceManager, error) {
-	if cfg.Workspace.Disabled {
-		log.Printf("[workspace] disabled by config")
-		return nil, nil
-	}
-	agentName := strings.TrimSpace(cfg.Workspace.Agent)
-	if agentName != "" {
-		agCfg, ok := cfg.Agents[agentName]
-		if !ok || !workspaceAgentType(agCfg.Type) {
-			log.Printf("[workspace] configured agent %q is missing or not acp/cli; /code disabled", agentName)
-			agentName = ""
-		}
-	} else {
-		if agCfg, ok := cfg.Agents["qwen"]; ok && workspaceAgentType(agCfg.Type) {
-			agentName = "qwen"
-		} else if agCfg, ok := cfg.Agents[cfg.DefaultAgent]; ok && workspaceAgentType(agCfg.Type) {
-			agentName = cfg.DefaultAgent
-		}
-	}
-	if agentName == "" {
-		log.Printf("[workspace] no acp/cli agent available; /code disabled, file and run commands stay available")
-	}
-
-	opts := messaging.WorkspaceOptions{
-		Enabled:         true,
-		Root:            cfg.Workspace.Root,
-		Agent:           agentName,
-		AllowShell:      cfg.Workspace.AllowShell,
-		Timeout:         time.Duration(cfg.Workspace.TimeoutSeconds) * time.Second,
-		MaxOutputBytes:  cfg.Workspace.MaxOutputKB << 10,
-		MaxArchiveBytes: int64(cfg.Workspace.MaxArchiveMB) << 20,
-	}
-	factory := func(ctx context.Context, name, cwd string) (agent.Agent, error) {
-		ag := createAgentByNameWithCwd(ctx, cfg, name, cwd)
-		if ag == nil {
-			return nil, fmt.Errorf("agent %q failed to start", name)
-		}
-		return ag, nil
-	}
-	return messaging.NewWorkspaceManager(opts, factory)
-}
-
-func workspaceAgentType(t string) bool {
-	return t == "acp" || t == "cli"
-}
-
 // createAgentByName creates and starts an agent by its config name.
 // Returns nil if the agent is not configured or fails to start.
-func createAgentByName(ctx context.Context, cfg *config.Config, name string) agent.Agent {
-	return createAgentByNameWithCwd(ctx, cfg, name, "")
+func createAgentByName(ctx context.Context, cfg *config.Config, name string, office *messaging.OfficeEditor) agent.Agent {
+	return createAgentByNameWithCwd(ctx, cfg, name, "", office)
 }
 
-func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd string) agent.Agent {
+func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd string, office *messaging.OfficeEditor) agent.Agent {
 	agCfg, ok := cfg.Agents[name]
 	if !ok {
 		log.Printf("[agent] %q not found in config", name)
@@ -560,6 +843,7 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 			Args:         agCfg.Args,
 			Cwd:          workDir,
 			Env:          agCfg.Env,
+			User:         cfg.ServerShell.User,
 			Model:        agCfg.Model,
 			SystemPrompt: agCfg.SystemPrompt,
 		})
@@ -576,45 +860,93 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 			Args:         agCfg.Args,
 			Cwd:          workDir,
 			Env:          agCfg.Env,
+			User:         cfg.ServerShell.User,
 			Model:        agCfg.Model,
 			SystemPrompt: agCfg.SystemPrompt,
 		})
 		log.Printf("[agent] created CLI agent: %s (command=%s, type=%s, model=%s)", name, agCfg.Command, agCfg.Type, agCfg.Model)
 		return ag
 	case "http":
-		if agCfg.Endpoint == "" {
-			log.Printf("[agent] HTTP agent %q has no endpoint", name)
+		primary := createHTTPAgent(ctx, cfg, name, agCfg, office)
+		if primary == nil {
 			return nil
 		}
-		var shell *agent.ServerShell
-		if cfg.ServerShell.Enabled {
-			if len(cfg.AllowedUsers) == 0 {
-				// An empty allow-list serves every WeChat user; handing them a host
-				// shell is one forwarded message away from a remote takeover.
-				log.Printf("[agent] server shell NOT enabled: allowed_users is empty — fill in your own WeChat ID first")
-			} else {
-				shell = agent.NewServerShell(cfg.ServerShell.TimeoutSeconds, cfg.ServerShell.MaxOutputKB)
-				log.Printf("[agent] server shell enabled for %q (timeout=%s, max_output=%dKB)", name, shell.Timeout, shell.MaxOutputBytes>>10)
+		fallbacks := make(map[string]*agent.HTTPAgent)
+		for _, fallbackName := range agCfg.FallbackAgents {
+			fallbackCfg, ok := cfg.Agents[fallbackName]
+			if !ok || fallbackCfg.Type != "http" {
+				continue
+			}
+			if fallback := createHTTPAgent(ctx, cfg, fallbackName, fallbackCfg, office); fallback != nil {
+				fallbacks[fallbackName] = fallback
 			}
 		}
-		ag := agent.NewHTTPAgent(agent.HTTPAgentConfig{
-			Endpoint:     agCfg.Endpoint,
-			APIKey:       agCfg.APIKey,
-			Headers:      agCfg.Headers,
-			Model:        agCfg.Model,
-			SystemPrompt: agCfg.SystemPrompt,
-			MaxHistory:   agCfg.MaxHistory,
-			Models:       agCfg.Models,
-			Name:         name,
-			Timeout:      time.Duration(agCfg.TimeoutSeconds) * time.Second,
-			Shell:        shell,
-		})
-		log.Printf("[agent] created HTTP agent: %s (endpoint=%s, model=%s)", name, agCfg.Endpoint, agCfg.Model)
-		return ag
+		if len(fallbacks) > 0 {
+			log.Printf("[agent] model fallback routing enabled for %q: %v", name, agCfg.FallbackAgents)
+			return agent.NewRoutingAgent(primary, fallbacks, agCfg.FallbackAgents)
+		}
+		return primary
 	default:
 		log.Printf("[agent] unknown type %q for %q", agCfg.Type, name)
 		return nil
 	}
+}
+
+func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg config.AgentConfig, office *messaging.OfficeEditor) *agent.HTTPAgent {
+	if agCfg.Endpoint == "" {
+		log.Printf("[agent] HTTP agent %q has no endpoint", name)
+		return nil
+	}
+	var shell *agent.ServerShell
+	if cfg.ServerShell.Enabled {
+		if len(cfg.AllowedUsers) == 0 {
+			log.Printf("[agent] server shell NOT enabled: allowed_users is empty — fill in your own WeChat ID first")
+		} else if runtime.GOOS == "windows" {
+			log.Printf("[agent] server shell NOT enabled: Windows 暂不支持安全降权")
+		} else if strings.TrimSpace(cfg.ServerShell.User) == "" {
+			log.Printf("[agent] server shell NOT enabled: server_shell.user is required — ordinary commands must run as an unprivileged user")
+		} else {
+			shell = agent.NewServerShell(cfg.ServerShell.TimeoutSeconds, cfg.ServerShell.MaxOutputKB, cfg.ServerShell.User)
+			shell.AllowPrivileged = cfg.ServerShell.AllowPrivileged
+			shell.PrivilegeChecker = cfg.ServerShell.PrivilegeChecker
+			shell.WorkDir = strings.TrimSpace(cfg.ServerShell.WorkDir)
+			if err := shell.Validate(); err != nil {
+				log.Printf("[agent] server shell NOT enabled: %v", err)
+				shell = nil
+			} else {
+				log.Printf("[agent] server shell enabled for %q (identity=%q, work_dir=%q, timeout=%s, max_output=%dKB)", name, shell.User, shell.WorkDir, shell.Timeout, shell.MaxOutputBytes>>10)
+			}
+		}
+	}
+	stateKey := name
+	if strings.TrimSpace(agCfg.StateKey) != "" {
+		stateKey = agCfg.StateKey
+	}
+	ag := agent.NewHTTPAgent(agent.HTTPAgentConfig{
+		Endpoint:            agCfg.Endpoint,
+		Protocol:            strings.TrimSpace(agCfg.Protocol),
+		APIKey:              agCfg.APIKey,
+		Headers:             agCfg.Headers,
+		Model:               agCfg.Model,
+		SystemPrompt:        agCfg.SystemPrompt,
+		MaxHistory:          agCfg.MaxHistory,
+		Models:              agCfg.Models,
+		Name:                stateKey,
+		Timeout:             time.Duration(agCfg.TimeoutSeconds) * time.Second,
+		Shell:               shell,
+		Office:              office,
+		MaxInputTokens:      agCfg.MaxInputTokens,
+		MaxOutputTokens:     agCfg.MaxOutputTokens,
+		HistoryBudgetTokens: agCfg.HistoryBudgetTokens,
+		ReserveOutputTokens: agCfg.ReserveOutputTokens,
+		RPM:                 agCfg.RequestsPerMinute,
+		TPM:                 agCfg.TokensPerMinute,
+		RPD:                 agCfg.RequestsPerDay,
+		MaxConcurrency:      agCfg.MaxConcurrency,
+		ModelLimits:         agCfg.ModelLimits,
+	})
+	log.Printf("[agent] created HTTP agent: %s (endpoint=%s, model=%s)", name, agCfg.Endpoint, agCfg.Model)
+	return ag
 }
 
 // doLogin runs the interactive QR login flow and returns credentials.
@@ -668,6 +1000,61 @@ func doLogin(ctx context.Context) (*ilink.Credentials, error) {
 	return creds, nil
 }
 
+// --- Account registry ---
+
+func localStoredCredential(creds *ilink.Credentials) ilink.StoredCredential {
+	dir, _ := ilink.AccountsDir()
+	return ilink.StoredCredential{
+		Credentials: creds,
+		Path:        filepath.Join(dir, ilink.NormalizeAccountID(creds.ILinkBotID)+".json"),
+		AddedAt:     time.Now(),
+	}
+}
+
+func syncAccountRegistry(stored []ilink.StoredCredential) error {
+	dbPath, err := store.DefaultDBPath()
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return syncAccountsWithStore(db, stored)
+}
+
+func syncStoredAccounts(db *store.DB) error {
+	stored, err := ilink.LoadAllStoredCredentials()
+	if err != nil {
+		return err
+	}
+	return syncAccountsWithStore(db, stored)
+}
+
+func legacyMigrationAccountID(db *store.DB) (int64, bool) {
+	account, ok, err := db.GetAccount(legacyDefaultAccountID)
+	if err != nil || !ok {
+		return 0, false
+	}
+	return account.ID, true
+}
+
+func syncAccountsWithStore(db *store.DB, stored []ilink.StoredCredential) error {
+	mapped := make([]store.SyncedCredential, 0, len(stored))
+	for _, item := range stored {
+		if item.Credentials == nil {
+			continue
+		}
+		mapped = append(mapped, store.SyncedCredential{
+			BotID:       item.Credentials.ILinkBotID,
+			OwnerUserID: item.Credentials.ILinkUserID,
+			CreatedAt:   item.AddedAt,
+		})
+	}
+	return db.SyncAccounts(mapped)
+}
+
 // --- Daemon mode ---
 
 func weclawDir() string {
@@ -683,6 +1070,14 @@ func logFile() string {
 	return filepath.Join(weclawDir(), "weclaw.log")
 }
 
+func systemdServiceActive() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	out, err := exec.Command("systemctl", "is-active", "weclaw").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "active"
+}
+
 // runDaemon spawns weclaw start (without --daemon) as a background process.
 func runDaemon() error {
 	// Kill any existing weclaw processes before starting a new one
@@ -693,12 +1088,6 @@ func runDaemon() error {
 		return fmt.Errorf("create weclaw dir: %w", err)
 	}
 
-	// Open log file
-	lf, err := os.OpenFile(logFile(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("open log file: %w", err)
-	}
-
 	// Re-exec ourselves without --daemon
 	exe, err := os.Executable()
 	if err != nil {
@@ -706,12 +1095,9 @@ func runDaemon() error {
 	}
 
 	cmd := exec.Command(exe, "start", "-f")
-	cmd.Stdout = lf
-	cmd.Stderr = lf
 	setSysProcAttr(cmd)
 
 	if err := cmd.Start(); err != nil {
-		lf.Close()
 		return fmt.Errorf("start daemon: %w", err)
 	}
 
@@ -721,7 +1107,6 @@ func runDaemon() error {
 
 	// Detach — don't wait
 	cmd.Process.Release()
-	lf.Close()
 
 	fmt.Printf("weclaw started in background (pid=%d)\n", pid)
 	fmt.Printf("Log: %s\n", logFile())
@@ -743,19 +1128,21 @@ func readPid() (int, error) {
 
 // stopAllWeclaw kills all running weclaw processes (by PID file and by process scan).
 func stopAllWeclaw() {
-	// 1. Kill by PID file
+	exe, err := os.Executable()
+	if err != nil {
+		log.Printf("[stop] cannot resolve current executable: %v", err)
+		return
+	}
 	if pid, err := readPid(); err == nil && processExists(pid) {
-		if p, err := os.FindProcess(pid); err == nil {
-			_ = signalTerminate(p)
+		if processMatchesExecutable(pid, exe) {
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = signalTerminate(p)
+			}
+		} else {
+			log.Printf("[stop] PID %d does not belong to %s; refusing to terminate", pid, exe)
 		}
 	}
 	os.Remove(pidFile())
-
-	// 2. Kill any remaining weclaw processes by scanning
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
 	killByName(exe)
 	time.Sleep(500 * time.Millisecond)
 }

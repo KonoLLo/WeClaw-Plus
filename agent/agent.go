@@ -57,7 +57,7 @@ func mergeEnv(base []string, extra map[string]string) ([]string, error) {
 	newKeys := make([]string, 0, len(extra))
 	for key, value := range extra {
 		if key == "" || strings.Contains(key, "=") {
-			return nil, fmt.Errorf("invalid env key %q", key)
+			return nil, fmt.Errorf("环境变量名 %q 无效", key)
 		}
 		entry := key + "=" + value
 		if idx, ok := indexByKey[key]; ok {
@@ -98,6 +98,17 @@ type Agent interface {
 // jobs (search summaries) use it to avoid slow role-play turns.
 type CleanChatter interface {
 	ChatClean(ctx context.Context, message string) (string, error)
+}
+
+// PersonaChatter answers a one-off prompt with the agent's configured system
+// prompt, but without conversation history or server tools.
+type PersonaChatter interface {
+	ChatWithPersona(ctx context.Context, message string) (string, error)
+}
+
+// VibeChatter is a bounded tool-using session for one confirmed project.
+type VibeChatter interface {
+	Chat(ctx context.Context, message string) (string, error)
 }
 
 // Attachment describes a local file attached to a user message.
@@ -148,7 +159,7 @@ func MessageWithAttachmentFallback(message string, attachments []Attachment) str
 		b.WriteString(message)
 		b.WriteString("\n\n")
 	}
-	b.WriteString("The user attached the following local file(s):")
+	b.WriteString("用户发来了以下本地文件：")
 	for _, attachment := range attachments {
 		b.WriteString("\n- ")
 		if attachment.Name != "" {
@@ -162,6 +173,6 @@ func MessageWithAttachmentFallback(message string, attachments []Attachment) str
 			b.WriteString(")")
 		}
 	}
-	b.WriteString("\nPlease inspect and process the attachment(s) as needed.")
+	b.WriteString("\n请按需查看并处理这些附件。")
 	return b.String()
 }
