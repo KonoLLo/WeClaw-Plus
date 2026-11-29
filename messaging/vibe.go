@@ -1592,7 +1592,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 		NewVibeSession(string, string, ...agent.VibeSessionOptions) (agent.VibeChatter, error)
 	})
 	if !ok {
-		m.failTask(task, "当前助手不支持 Vibe 执行")
+		m.failTask(task, fmt.Sprintf("当前助手类型 %T 不支持 Vibe 执行", defaultAgent))
 		return
 	}
 	if m.cfg.WebSearch == "always" && strings.TrimSpace(requirement) != "" {

@@ -69,7 +69,7 @@ type VibeSession struct {
 	lastReport     ToolExecutionReport
 }
 
-func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSessionOptions) (*VibeSession, error) {
+func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSessionOptions) (VibeChatter, error) {
 	if workDir == "" {
 		return nil, fmt.Errorf("Vibe 工作目录为空")
 	}

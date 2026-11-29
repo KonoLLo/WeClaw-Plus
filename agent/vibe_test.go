@@ -10,6 +10,13 @@ import (
 	"testing"
 )
 
+type vibeSessionFactory interface {
+	NewVibeSession(string, string, ...VibeSessionOptions) (VibeChatter, error)
+}
+
+var _ vibeSessionFactory = (*HTTPAgent)(nil)
+var _ vibeSessionFactory = (*RoutingAgent)(nil)
+
 func TestVibeSessionSearchAndElevationTools(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,8 +61,12 @@ func TestVibeSessionUsesScopedUserIDForArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if session.conversationID != "account:1/user:u1" {
-		t.Fatalf("conversationID=%q, want scoped user ID", session.conversationID)
+	concrete, ok := session.(*VibeSession)
+	if !ok {
+		t.Fatalf("session type=%T, want *VibeSession", session)
+	}
+	if concrete.conversationID != "account:1/user:u1" {
+		t.Fatalf("conversationID=%q, want scoped user ID", concrete.conversationID)
 	}
 }
 

@@ -11,7 +11,7 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.4.4** · 许可证：[MIT](LICENSE)
+> 当前版本：**1.4.5** · 许可证：[MIT](LICENSE)
 
 ## 项目简介
 
@@ -57,8 +57,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.4/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.4/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.5/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.4.5/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -95,7 +95,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.4" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.4.5" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -163,7 +163,7 @@ weclaw upgrade
 
 升级器从本仓库最新 Release 下载，先比较版本，再校验 SHA256、备份二进制和数据库；systemd 模式下自动重启，失败自动恢复旧版本。
 
-> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.4.4 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
+> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.4.5 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
 
 ## GitHub Actions
 
@@ -190,17 +190,17 @@ git push origin your-branch
 发布构建：
 
 ```bash
-git tag -a v1.4.4 -m "WeClaw·Plus 1.4.4"
-git push origin v1.4.4
+git tag -a v1.4.5 -m "WeClaw·Plus 1.4.5"
+git push origin v1.4.5
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.4
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.5
 ```
 
-手动运行前，目标标签必须已经存在。示例中的 `v1.4.4` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
+手动运行前，目标标签必须已经存在。示例中的 `v1.4.5` 仅是占位，请替换为你要发布且已经存在的标签。构建完成后，既可以在 Actions 运行页面下载 Artifact，也会自动创建或更新对应 GitHub Release。
 
 ### 排障
 
@@ -209,7 +209,7 @@ gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.4.
 - **没有权限创建 Release**：确认工作流权限允许写入，且仓库 Actions 未被组织策略禁用。
 - **只想构建、不发布**：使用 CI 工作流的 Artifact，或 Fork 后不推送 `v*` 标签，只在 Actions 页面手动运行并下载产物。
 
-v1.4.4 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
+v1.4.5 发行包由 GitHub Actions 工作流自动构建并发布；发行资产命名和旧升级通道兼容说明见上一节。
 
 ## 文档
 
