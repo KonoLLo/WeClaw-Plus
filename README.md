@@ -11,7 +11,9 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.5.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前开发版本：**1.6.10-dev（未评审、未发布）** · 最新 Release：**v1.5.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+>
+> `main` 分支已包含 OXYZ 陪伴状态与人生底座 P0/P1 开发代码；测试版：[v1.6.10-dev](https://github.com/KonoLLo/WeClaw-Plus/releases/tag/v1.6.10-dev)（prerelease，不覆盖 latest 稳定版）。
 
 ## 简介
 
@@ -35,6 +37,7 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 | 文件与 Office | Word/Excel 原文件编辑，保留样式、表格和公式；`/export` 生成 DOCX/XLSX；不支持 PDF |
 | 内容生成 | 生图、生视频、文字转语音；多档尺寸和中文音色 |
 | 长期能力 | 长期记忆、SQLite FTS5 知识库、产出物文件库、会话检查点 |
+| 陪伴与生活 | OXYZ 状态快照、关系阶段、日程/身体/财富/社会关系/隐私、事件链与固定公历节日（人生底座为开发中功能） |
 | 自动化 | 自然语言定时提醒、后台任务中心、Vibe 自动项目流程；每用户同时只运行一个 Vibe 项目，可暂停后切换 |
 | 多账号 | 独立服务商 Key、模型、性格、记忆、配额和 Linux UID；管理员统一分配功能权限 |
 | 运维 | 受控 `server_shell`、危险命令二次确认、磁盘配额、自动清理、systemd/Docker 部署、健康检查与升级回滚 |

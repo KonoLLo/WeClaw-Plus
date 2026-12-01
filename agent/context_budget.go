@@ -208,7 +208,7 @@ func (a *HTTPAgent) compactHistory(ctx context.Context, conversationID string, o
 		maxSummaryInput = 2000
 	}
 	input = truncateToTokensKeepTail(input, maxSummaryInput)
-	prompt := "把下面的对话压缩成后续任务可用的摘要。保留：当前目标、已确认决定、重要文件路径、未完成事项、用户偏好和限制。不要写旁白，不超过 1500 字。\n\n" + input
+	prompt := summaryPrompt(a.summaryStyle, input)
 	summary, err := a.complete(ctx, []ChatMessage{{Role: "user", Content: prompt}})
 	if err != nil {
 		return existing, err
@@ -220,6 +220,17 @@ func (a *HTTPAgent) compactHistory(ctx context.Context, conversationID string, o
 	summary = truncateToTokens(summary, 1800)
 	a.saveSummary(conversationID, summary)
 	return summary, nil
+}
+
+// summaryPrompt keeps two audiences apart: chat summaries preserve feelings,
+// inside jokes and promises; Vibe summaries must keep paths, decisions and
+// unfinished steps or the project loses its thread.
+func summaryPrompt(style, input string) string {
+	if style == "vibe" {
+		return "把下面的对话压缩成后续任务可用的摘要。保留：当前目标、已确认决定、重要文件路径、未完成事项、用户偏好和限制。不要写旁白，不超过 1500 字。\n\n" + input
+	}
+	return "把下面的对话压缩成后续聊天可用的摘要。保留：用户的情绪感受、你们之间的默契与约定、用户在意的人和事、尚未兑现的承诺、用户偏好和边界。" +
+		"不要罗列文件路径等技术细节（除非用户自己在意），不要写旁白，不超过 1200 字。\n\n" + input
 }
 
 func (a *HTTPAgent) buildMessagesWithBudget(ctx context.Context, conversationID string, content any) ([]ChatMessage, error) {

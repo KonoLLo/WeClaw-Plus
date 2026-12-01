@@ -15,21 +15,34 @@ import (
 )
 
 type DB struct {
-	db *sql.DB
+	db   *sql.DB
+	mem  *sql.DB // nil = share db (single-file mode)
+	logs *sql.DB // nil = share db (single-file mode)
+	// async batches non-critical inserts (usage, archive) off the hot path.
+	async *AsyncWriter
 }
 
 // sqliteDSN keeps the pragmas on every connection. Exec'ing "PRAGMA ..." once
 // only configures the connection it runs on; a replacement connection used to
 // come up with foreign_keys=0 and busy_timeout=0.
 func sqliteDSN(path string) string {
+	return sqliteDSNFor(path, true)
+}
+
+func sqliteDSNFor(path string, foreignKeys bool) string {
 	query := url.Values{}
-	for _, pragma := range []string{
+	pragmas := []string{
 		"busy_timeout(5000)",
-		"foreign_keys(1)",
 		"journal_mode(WAL)",
 		"synchronous(NORMAL)",
 		"journal_size_limit(67108864)",
-	} {
+	}
+	if foreignKeys {
+		pragmas = append(pragmas, "foreign_keys(1)")
+	} else {
+		pragmas = append(pragmas, "foreign_keys(0)")
+	}
+	for _, pragma := range pragmas {
 		query.Add("_pragma", pragma)
 	}
 	target := filepath.ToSlash(path)
@@ -40,6 +53,47 @@ func sqliteDSN(path string) string {
 }
 
 func Open(path string) (*DB, error) {
+	conn, err := openSQLite(path, true, 4)
+	if err != nil {
+		return nil, err
+	}
+	d := &DB{db: conn}
+	d.async = newAsyncWriter(d)
+	return d, nil
+}
+
+// OpenSplit opens the three-file layout: core (accounts/config/quota),
+// memory (memory/knowledge/archive/sessions) and logs (usage/tasks/checkpoints/
+// artifacts/audit). Memory and logs keep foreign keys off: the account registry
+// lives only in core, so they must not FK-reference it.
+func OpenSplit(corePath, memPath, logsPath string) (*DB, error) {
+	if corePath == "" || memPath == "" || logsPath == "" {
+		return nil, fmt.Errorf("拆库模式需要 core/memory/logs 三个路径")
+	}
+	if corePath == memPath || corePath == logsPath || memPath == logsPath {
+		return nil, fmt.Errorf("拆库模式的三个数据库路径不能相同")
+	}
+	core, err := openSQLite(corePath, true, 4)
+	if err != nil {
+		return nil, fmt.Errorf("打开核心库失败：%w", err)
+	}
+	mem, err := openSQLite(memPath, false, 2)
+	if err != nil {
+		core.Close()
+		return nil, fmt.Errorf("打开记忆库失败：%w", err)
+	}
+	logs, err := openSQLite(logsPath, false, 2)
+	if err != nil {
+		core.Close()
+		mem.Close()
+		return nil, fmt.Errorf("打开日志库失败：%w", err)
+	}
+	d := &DB{db: core, mem: mem, logs: logs}
+	d.async = newAsyncWriter(d)
+	return d, nil
+}
+
+func openSQLite(path string, foreignKeys bool, maxConns int) (*sql.DB, error) {
 	if path == "" {
 		return nil, fmt.Errorf("数据库路径为空")
 	}
@@ -48,21 +102,88 @@ func Open(path string) (*DB, error) {
 			return nil, fmt.Errorf("创建数据库目录失败：%w", err)
 		}
 	}
-	conn, err := sql.Open("sqlite", sqliteDSN(path))
+	conn, err := sql.Open("sqlite", sqliteDSNFor(path, foreignKeys))
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败：%w", err)
 	}
-	conn.SetMaxOpenConns(1)
-	conn.SetMaxIdleConns(1)
+	// File-backed databases get a small pool so background reads no longer wait
+	// behind the single writer. ":memory:" must stay on one connection: every
+	// new connection would otherwise open a separate empty database.
+	if path == ":memory:" {
+		maxConns = 1
+	}
+	conn.SetMaxOpenConns(maxConns)
+	conn.SetMaxIdleConns(maxConns)
 	if err := migrate(conn); err != nil {
 		conn.Close()
 		return nil, err
+	}
+	return conn, nil
+}
+
+func (d *DB) memDB() *sql.DB {
+	if d != nil && d.mem != nil {
+		return d.mem
+	}
+	return d.db
+}
+
+func (d *DB) logsDB() *sql.DB {
+	if d != nil && d.logs != nil {
+		return d.logs
+	}
+	return d.db
+}
+
+// OpenReadOnly opens a read-only handle for background readers (reflection).
+// It skips migrations and never creates tables.
+func OpenReadOnly(path string) (*DB, error) {
+	if path == "" || path == ":memory:" {
+		return nil, fmt.Errorf("只读连接需要文件数据库")
+	}
+	query := url.Values{}
+	query.Add("mode", "ro")
+	query.Add("_pragma", "busy_timeout(5000)")
+	conn, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?"+query.Encode())
+	if err != nil {
+		return nil, fmt.Errorf("打开只读数据库失败：%w", err)
+	}
+	conn.SetMaxOpenConns(1)
+	conn.SetMaxIdleConns(1)
+	if err := conn.Ping(); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("只读数据库不可用：%w", err)
 	}
 	return &DB{db: conn}, nil
 }
 
 func (d *DB) Close() error {
-	return d.db.Close()
+	if d.async != nil {
+		d.async.Close(5 * time.Second)
+	}
+	var firstErr error
+	if d.mem != nil && d.mem != d.db {
+		if err := d.mem.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if d.logs != nil && d.logs != d.db && d.logs != d.mem {
+		if err := d.logs.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := d.db.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// CloseAsync drains queued background writes before the process exits.
+func (d *DB) CloseAsync(timeout time.Duration) {
+	if d == nil || d.async == nil {
+		return
+	}
+	d.async.Close(timeout)
 }
 
 func (d *DB) SQL() *sql.DB {
@@ -102,6 +223,9 @@ func migrate(conn *sql.DB) error {
 		return err
 	}
 	if exists && version == currentSchemaVersion {
+		if err := ensureCompanionSchema(conn); err != nil {
+			return err
+		}
 		return ensureArtifactPathUniqueness(conn)
 	}
 	statements := []string{
@@ -276,6 +400,9 @@ func migrate(conn *sql.DB) error {
 		}
 	}
 	if err := migrateAccountRegistry(conn); err != nil {
+		return err
+	}
+	if err := ensureCompanionSchema(conn); err != nil {
 		return err
 	}
 	return ensureArtifactPathUniqueness(conn)

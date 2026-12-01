@@ -17,6 +17,8 @@ type commandAliasRule struct {
 var commandAliasRules = []commandAliasRule{
 	{from: "/帮助", to: "/help"},
 	{from: "/新会话", to: "/new"},
+	{from: "/会话", to: "/sessions"},
+	{from: "/回到", to: "/resume"},
 	{from: "/停止", to: "/stop"},
 	{from: "/状态", to: "/status"},
 	{from: "/用量", to: "/usage"},
@@ -28,6 +30,7 @@ var commandAliasRules = []commandAliasRule{
 	{from: "/账号", to: "/accounts"},
 	{from: "/项目", to: "/vibe"},
 	{from: "/记忆", to: "/mem"},
+	{from: "/归档", to: "/archive"},
 	{from: "/定时", to: "/cron"},
 	{from: "/助手", to: "/agent"},
 	{from: "/目录", to: "/cd"},
@@ -114,6 +117,12 @@ func normalizeCanonicalCommand(text string) string {
 			return "/记住 " + strings.TrimSpace(rest[len(fields[0]):])
 		case "forget", "delete":
 			return "/忘记 " + strings.TrimSpace(rest[len(fields[0]):])
+		case "reflect", "复盘":
+			tail := strings.TrimSpace(rest[len(fields[0]):])
+			if tail == "" {
+				return "/mem reflect"
+			}
+			return "/mem reflect " + tail
 		}
 		return text
 	case "/export":

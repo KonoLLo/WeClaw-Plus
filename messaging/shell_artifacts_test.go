@@ -53,7 +53,7 @@ func TestArtifactSendRequiresExplicitIntent(t *testing.T) {
 }
 
 func TestUnknownFormatIsSentAsFile(t *testing.T) {
-	mediaType, itemType := classifyMedia("application/octet-stream", "result.customformat")
+	mediaType, itemType := classifyMedia("application/octet-stream", "result.customformat", nil)
 	if mediaType != ilink.CDNMediaTypeFile || itemType != ilink.ItemTypeFile {
 		t.Fatalf("unknown format classified as media=%d item=%d", mediaType, itemType)
 	}

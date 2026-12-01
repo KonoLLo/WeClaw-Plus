@@ -32,7 +32,7 @@ func (d *DB) CreateTask(task Task) error {
 	if task.Payload == "" {
 		task.Payload = "{}"
 	}
-	_, err = d.db.Exec(`INSERT INTO tasks(account_id, id, user_id, kind, label, status, payload, error, retry_of, retryable, created_at, updated_at)
+	_, err = d.logsDB().Exec(`INSERT INTO tasks(account_id, id, user_id, kind, label, status, payload, error, retry_of, retryable, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		accountID, task.ID, task.UserID, task.Kind, task.Label, task.Status, task.Payload, task.Error, task.RetryOf,
 		boolInt(task.Retryable), unixTime(task.CreatedAt), unixTime(task.UpdatedAt))
@@ -51,7 +51,7 @@ func (d *DB) UpdateTask(userID, id, status, taskError string, finishedAt *time.T
 	if finishedAt != nil {
 		finished = unixTime(*finishedAt)
 	}
-	result, err := d.db.Exec(`UPDATE tasks SET status=?, error=?, finished_at=?, updated_at=? WHERE account_id=? AND user_id=? AND id=?`,
+	result, err := d.logsDB().Exec(`UPDATE tasks SET status=?, error=?, finished_at=?, updated_at=? WHERE account_id=? AND user_id=? AND id=?`,
 		status, taskError, finished, unixTime(time.Now()), accountID, userID, id)
 	if err != nil {
 		return fmt.Errorf("更新任务记录失败：%w", err)
@@ -78,7 +78,7 @@ func (d *DB) GetTask(userID, id string) (Task, bool, error) {
 	var task Task
 	var createdAt, updatedAt int64
 	var finishedAt sql.NullInt64
-	err = d.db.QueryRow(`SELECT id, user_id, kind, label, status, payload, error, retry_of, retryable,
+	err = d.logsDB().QueryRow(`SELECT id, user_id, kind, label, status, payload, error, retry_of, retryable,
 		delivery_status, delivery_error, result, created_at, updated_at, finished_at FROM tasks WHERE account_id=? AND user_id=? AND id=?`, accountID, userID, id).Scan(
 		&task.ID, &task.UserID, &task.Kind, &task.Label, &task.Status, &task.Payload, &task.Error, &task.RetryOf,
 		&task.Retryable, &task.DeliveryStatus, &task.DeliveryError, &task.Result, &createdAt, &updatedAt, &finishedAt)
@@ -102,7 +102,7 @@ func (d *DB) ClaimTaskRetry(userID, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	result, err := d.db.Exec(`UPDATE tasks SET status='retrying', updated_at=?
+	result, err := d.logsDB().Exec(`UPDATE tasks SET status='retrying', updated_at=?
 		WHERE account_id=? AND user_id=? AND id=? AND retryable=1
 		  AND status IN ('failed', 'interrupted', 'canceled')`, unixTime(time.Now()), accountID, userID, id)
 	if err != nil {
@@ -117,7 +117,7 @@ func (d *DB) SetTaskDelivery(userID, id, status, result, deliveryError string) e
 	if err != nil {
 		return err
 	}
-	dbResult, err := d.db.Exec(`UPDATE tasks SET delivery_status=?, delivery_error=?, result=?, updated_at=?
+	dbResult, err := d.logsDB().Exec(`UPDATE tasks SET delivery_status=?, delivery_error=?, result=?, updated_at=?
 		WHERE account_id=? AND user_id=? AND id=?`, status, deliveryError, result, unixTime(time.Now()), accountID, userID, id)
 	if err != nil {
 		return fmt.Errorf("更新任务投递状态失败：%w", err)
@@ -130,7 +130,7 @@ func (d *DB) ClaimTaskDelivery(userID, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	result, err := d.db.Exec(`UPDATE tasks SET delivery_status='sending', delivery_error='', updated_at=?
+	result, err := d.logsDB().Exec(`UPDATE tasks SET delivery_status='sending', delivery_error='', updated_at=?
 		WHERE account_id=? AND user_id=? AND id=? AND (
 			delivery_status IN ('pending', 'failed') OR (delivery_status='sending' AND updated_at<?))`,
 		unixTime(time.Now()), accountID, userID, id, unixTime(time.Now().Add(-2*time.Minute)))
@@ -147,7 +147,7 @@ func (d *DB) CompleteTaskRetry(userID, id, status, taskError string) error {
 		return err
 	}
 	now := time.Now().UTC()
-	result, err := d.db.Exec(`UPDATE tasks SET status=?, error=?, finished_at=?, updated_at=?
+	result, err := d.logsDB().Exec(`UPDATE tasks SET status=?, error=?, finished_at=?, updated_at=?
 		WHERE account_id=? AND user_id=? AND id=? AND status='retrying'`, status, taskError, unixTime(now), unixTime(now), accountID, userID, id)
 	if err != nil {
 		return fmt.Errorf("结束任务重试失败：%w", err)
@@ -157,7 +157,7 @@ func (d *DB) CompleteTaskRetry(userID, id, status, taskError string) error {
 }
 
 func (d *DB) MarkInterruptedTasks() (int, error) {
-	result, err := d.db.Exec(`UPDATE tasks SET status='interrupted', error='服务重启，任务已中断', updated_at=?, finished_at=?
+	result, err := d.logsDB().Exec(`UPDATE tasks SET status='interrupted', error='服务重启，任务已中断', updated_at=?, finished_at=?
 		WHERE status IN ('queued', 'running', 'retrying')`, unixTime(time.Now()), unixTime(time.Now()))
 	if err != nil {
 		return 0, fmt.Errorf("标记中断任务失败：%w", err)
@@ -171,12 +171,12 @@ func (d *DB) CleanupTasks(maxAge time.Duration, keepPerUser int) (int, error) {
 		keepPerUser = 200
 	}
 	now := time.Now()
-	if _, err := d.db.Exec(`UPDATE tasks SET status='interrupted', error='任务重试超时，未创建新任务', updated_at=?, finished_at=?
+	if _, err := d.logsDB().Exec(`UPDATE tasks SET status='interrupted', error='任务重试超时，未创建新任务', updated_at=?, finished_at=?
 		WHERE status='retrying' AND updated_at<?`, unixTime(now), unixTime(now), unixTime(now.Add(-30*time.Minute))); err != nil {
 		return 0, fmt.Errorf("回收超时任务重试失败：%w", err)
 	}
 	cutoff := now.Add(-maxAge)
-	result, err := d.db.Exec(`DELETE FROM tasks
+	result, err := d.logsDB().Exec(`DELETE FROM tasks
 		WHERE status NOT IN ('queued', 'running', 'retrying')
 		  AND (created_at < ?
 		       OR id IN (
@@ -200,7 +200,7 @@ func (d *DB) ListTasks(userID string, limit int) ([]Task, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := d.db.Query(`SELECT id, user_id, kind, label, status, payload, error, retry_of, retryable,
+	rows, err := d.logsDB().Query(`SELECT id, user_id, kind, label, status, payload, error, retry_of, retryable,
 		delivery_status, delivery_error, result, created_at, updated_at, finished_at FROM tasks WHERE account_id=? AND user_id=? ORDER BY created_at DESC LIMIT ?`, accountID, userID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("读取任务列表失败：%w", err)
@@ -210,7 +210,7 @@ func (d *DB) ListTasks(userID string, limit int) ([]Task, error) {
 }
 
 func (d *DB) ActiveTasks() ([]Task, error) {
-	rows, err := d.db.Query(`SELECT id, user_id, kind, label, status, payload, error, retry_of, retryable,
+	rows, err := d.logsDB().Query(`SELECT id, user_id, kind, label, status, payload, error, retry_of, retryable,
 		delivery_status, delivery_error, result, created_at, updated_at, finished_at FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at`)
 	if err != nil {
 		return nil, fmt.Errorf("读取运行中任务失败：%w", err)

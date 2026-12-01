@@ -24,7 +24,7 @@
 | 用量面板 | `/usage` 查看今天、7 天、30 天的请求、失败、Token 估算和工具调用；聊天与 Vibe 自动记录 |
 | 会话检查点 | `/undo` 创建、列出、恢复；Vibe/Git 复用 commit，非 Git Vibe 项目使用压缩快照 |
 | 产出物文件库 | `/artifacts` 查看、重发、清理；Office、导出、Vibe 和 shell 产物自动登记，记录保留 30 天 |
-| 自然语言提醒 | “一分钟后提醒我喝水”“每天下午 5 点提醒我写日报”，到点由 Agent 生成 |
+| 提醒 | `/提醒 30分钟后 喝水`、`/提醒 每天下午5点 写日报`，到点由 Agent 生成；自然语不再自动转成命令 |
 | 阅读与文件 | 发链接读网页；发 txt/Markdown/代码/Word/Excel 可分析；不支持 PDF |
 | 导出 | `/export word`、`/export excel`，零依赖生成 DOCX/XLSX |
 | Word/Excel 原文件编辑 | 直接修改上传的 DOCX/XLSX，保留样式、公式和表格，另存副本后自动发回；不做 PDF |
@@ -246,8 +246,8 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
 | 命令 | 说明 |
 | --- | --- |
 | `/cron list/add/delete/enable/disable` | 定时任务 |
-| `一分钟后提醒我喝水` | 自然语言一次性提醒 |
-| `每天下午5点提醒我写日报` | 自然语言重复提醒 |
+| `/提醒 30分钟后 喝水` | 一次性提醒 |
+| `/提醒 每天下午5点 写日报` | 重复提醒 |
 | `/mem add <内容>`、`/mem`、`/mem forget <编号\|关键词>` | 长期记忆 |
 | `/read <链接>` | 读取网页并总结 |
 | `/image <描述>`、`/video <描述>`、`/voice <文字>` | 生图、生视频、语音 |
@@ -362,7 +362,7 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 
 ### 生图与生视频
 
-自然语言生图是两阶段：先由当前 Agent 携带 system prompt 写一段纯绘图提示词，再调用生图模型；描述只在内部使用，不单独作为聊天回复。Agent 不支持该能力或改写失败时回退到原始请求。
+生图由 `/image <描述>` 显式触发（生视频同理 `/video`），自然语不再自动转成生图命令。触发后是两阶段：先由当前 Agent 携带 system prompt 写一段纯绘图提示词，再调用生图模型；描述只在内部使用，不单独作为聊天回复。Agent 不支持该能力或改写失败时回退到原始请求。
 
 依赖智谱免费模型：图片 `cogview-3-flash`（7 档尺寸，消息里写分辨率会自动吸附，默认 120 秒超时）；视频 `cogvideox-flash`（8 档尺寸，默认 1920x1080、无声，可配 `quality`/`with_audio`，1-2 分钟出片，审核失败错误码 `1301` 需换描述）。
 
@@ -423,7 +423,8 @@ install -d -o weclaw-shell -g weclaw-shell -m 700 /var/lib/weclaw-shell/out
   "allow_xlsm_write": false,
   "allow_docm_write": false,
   "venv_dir": "/opt/weclaw-office-venv",
-  "python": "python3"
+  "python": "python3",
+  "worker": true
 }
 ```
 
@@ -431,6 +432,7 @@ install -d -o weclaw-shell -g weclaw-shell -m 700 /var/lib/weclaw-shell/out
 - 支持 Excel：单元格、公式、行列增删、行列宽高、合并单元格、字体填充对齐、条件填色、A4/横向/打印区域/重复标题/页脚页码。
 - 只处理 DOCX/XLSX；XLSM/DOCM 默认只读，显式开启对应写权限后才允许另存副本。旧版 `.doc`/`.xls` 和 PDF 不在此功能范围内。DOCM 编辑会逐字节保留未涉及的 VBA、customXml、ActiveX、嵌入对象和签名部件。
 - 首次实际使用时自动创建 Python venv 并安装 `openpyxl`、`python-docx`，因此运行机器需要 Python 3 和可访问的 Python 包源；依赖只安装一次。`venv_dir` 可按部署位置调整。
+- `worker`（默认在 Linux/macOS 开启）会让第一次 Office 操作后常驻一个 Python 进程，后续读写不再重复启动解释器，单次调用通常快 0.5~1.5 秒。常驻进程只监听 `127.0.0.1` 随机端口，凭随机令牌鉴权（令牌经环境变量传递，不出现在命令行里），且只接受内存中的文件内容，不直接读写磁盘；进程崩溃或请求失败会自动回退为原来的单次进程模式，不影响功能。不需要常驻时设为 `false`。
 - 文件路径限制在附件目录、`save_dir` 和 Vibe 项目目录内；单次最多 200 项编辑，编辑进程最长 2 分钟。为防压缩炸弹和整表操作，解压总量限制 128MB、压缩比 300、条目 10000；Excel 最多 200 万单元格，单次及累计编辑最多 50 万单元格；Word 最多 20 万段落/表格。Vibe 中生成的 Office 文件会随步骤回传，并包含在项目 ZIP 中。
 
 ### 统一 SQLite 存储
@@ -439,6 +441,31 @@ install -d -o weclaw-shell -g weclaw-shell -m 700 /var/lib/weclaw-shell/out
 - 保存长期记忆、知识库索引、任务记录、检查点元数据、产出物索引、用量记录。
 - 首次启动自动把旧 `memory.json` 导入数据库，并生成 `memory.json.bak-时间戳` 备份；旧文件不会被删除。
 - 使用纯 Go SQLite 驱动，保持单二进制和 Windows/Linux 交叉构建，不需要 CGO。
+
+### 拆三库（core / memory / logs，可选）
+
+默认仍用单文件。需要更小的备份体积或让日志可丢时，可在**维护窗口**内切换：
+
+| 库 | 内容 |
+|---|---|
+| core.db（原 `weclaw.db`） | 账号、服务商与密钥、设置、配额、检查点、产出物索引 |
+| memory.db | 长期记忆、知识库与全文索引、原话档案、会话记录、关系/复盘/活跃状态 |
+| logs.db | 用量流水、任务流水 |
+
+步骤（全程停服）：
+
+```bash
+systemctl stop weclaw
+weclaw db-split                       # 复制并校验，保留核心库副本
+weclaw db-split --purge-core          # 校验通过后清理核心库冗余数据
+# config.json: "storage": {"split": true, "dir": "/root/.weclaw/split"}
+systemctl start weclaw
+```
+
+- 迁移工具分页复制（每批 2000 行）、按 rowid 断点续传、重复执行不产生重复行；每张表比对行数与校验和，不一致即中止，两份数据都保留。
+- 原话全文索引在导入后统一 `rebuild`；资料索引逐行复制。
+- 回退：恢复备份的 `weclaw.db`，把 `storage.split` 改回 `false` 重启即可；升级时的自动备份会同时生成 `weclaw-时间-split.memory.db` / `.logs.db`（命名形如 `weclaw-20261130-153000.memory.db`），恢复时一并覆盖。
+- 拆库模式下 memory/logs 关闭外键（账号注册表只在 core），删除账号前请通过程序清理相关数据。
 
 ### 后台任务中心
 
@@ -718,3 +745,30 @@ sudo install -m 0755 weclaw /usr/local/bin/weclaw
 - 上游：[fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) · 本仓库：[KonoLLo/WeClaw-Plus](https://github.com/KonoLLo/WeClaw-Plus) · 许可：[MIT](LICENSE)
 - 联合创作：KonoLLo（项目所有者、需求与验收）与 QoderCN（AI 协作者：架构、实现、测试与文档）。
 - 参考 [@tencent-weixin/openclaw-weixin](https://npmx.dev/package/@tencent-weixin/openclaw-weixin) 实现，仅限个人学习与自用。
+
+## 陪伴状态与人生底座（开发中）
+
+> `main` 的 `1.6.10-dev` 开发代码；是否发布以 Release 为准。以下开关默认开，显式 `false` 才关。
+
+### OXYZ 状态层
+
+- `oxyz.enabled`：总开关；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。
+- `snapshot_max_runes`：软目标，默认 300；`snapshot_hard_max_runes`：硬上限，默认 480。O/Z/Y/纠错为 hard 段，不因生活事实被挤掉。
+- 时间提示按 4h 或时间词触发；当前生活时段随快照注入。
+- `heartbeat` 是独立运维检查，不是陪伴主动消息；正常只回 `HEARTBEAT_OK`，异常才发直白中文。
+
+### 人生底座
+
+```json
+"life": {
+  "enabled": true,
+  "max_schedule_blocks": 16
+}
+```
+
+- `life_profile`：`world_kind`、roles/resources/needs/calendar、routine_hints、wealth_state、payday、income_level。
+- `life_schedule`：按天日程块；`need` 可被 profile.needs=false 丢弃；`energy_cost` 正数消耗、负数恢复。
+- `life_state`：睡债/水分/健康/疲劳、当前块、戏剧点冷却。
+- `life_social_ties` / `life_private_facts`：2–3 个固定关系、0–5 条心事；按好感度阶段披露，secret 不注入原文。
+- `z_event_pool`：可选事件链；最多 3 节点、5 天；激活时 Z −5 / Y −0.05 只应用一次；`CloseEventChain` 供后续用户信号层调用。
+- 固定公历节日只对 `modern_human` 生效；异世界日历留 P2。

@@ -26,7 +26,7 @@ func (h *Handler) recordUsageEvent(userID, agentName, model, kind, input, output
 		InputTokens: agent.EstimateTokens(input), OutputTokens: agent.EstimateTokens(output),
 		ToolCalls: toolCalls, ToolFailures: toolFailures, Success: success, CreatedAt: time.Now(),
 	}
-	if err := h.usage.RecordUsage(event); err != nil {
+	if err := h.usage.SubmitUsage(event); err != nil {
 		log.Printf("[usage] failed to record event: %v", err)
 	}
 }

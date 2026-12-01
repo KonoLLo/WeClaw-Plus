@@ -195,6 +195,19 @@ func runStart(cmd *cobra.Command, args []string) error {
 		},
 	)
 	handler.SetVideoAnalyzer(newGeminiVideoAnalyzer(cfg))
+	location := time.Local
+	tz := strings.TrimSpace(cfg.Timezone)
+	if tz == "" {
+		tz = strings.TrimSpace(cfg.Heartbeat.Timezone)
+	}
+	if tz != "" {
+		if parsed, err := time.LoadLocation(tz); err == nil {
+			location = parsed
+		} else {
+			log.Printf("[time] invalid timezone %q, using local: %v", tz, err)
+		}
+	}
+	handler.SetTimeLocation(location)
 
 	dbPath, err := store.DefaultDBPath()
 	var taskCenter *messaging.TaskCenter
@@ -207,15 +220,19 @@ func runStart(cmd *cobra.Command, args []string) error {
 	var accountVault *vault.Vault
 	var accountRoots []string
 	providerCatalog := provider.Default()
+	splitPaths, splitErr := store.SplitPaths(cfg.Storage.Split, cfg.Storage.Dir, dbPath)
 	if err != nil {
 		return fmt.Errorf("无法定位账号数据库：%w", err)
-	} else if openedStore, err := store.Open(dbPath); err != nil {
+	} else if splitErr != nil {
+		return fmt.Errorf("拆库配置无效：%w", splitErr)
+	} else if openedStore, err := store.OpenLayout(splitPaths); err != nil {
 		return fmt.Errorf("无法打开账号数据库：%w", err)
 	} else {
 		appStore = openedStore
 		accountStorage = newStorageManager(appStore)
 		defer appStore.Close()
 		go store.StartMaintenance(ctx, appStore)
+		go messaging.StartArchiveColdStorage(ctx, appStore)
 		go StartStorageRetention(ctx, appStore, accountStorage)
 		if err := syncAccountsWithStore(appStore, accounts); err != nil {
 			log.Printf("Warning: failed to sync account registry: %v", err)
@@ -271,6 +288,21 @@ func runStart(cmd *cobra.Command, args []string) error {
 		handler.SetCheckpointManager(checkpointManager)
 		go checkpointManager.StartCleanup(ctx)
 		handler.SetUsageStore(appStore)
+		handler.SetSessionStore(appStore)
+		handler.SetOXYZConfig(cfg.OXYZ)
+		handler.SetLifeConfig(cfg.Life)
+		agent.SetDefaultRecallHandler(handler.RecallChat)
+		relationManager := messaging.NewRelationManager(appStore, location)
+		if cfg.Relation.Enabled != nil && !*cfg.Relation.Enabled {
+			relationManager.SetEnabled(false)
+		}
+		handler.SetRelationManager(relationManager)
+		if cfg.Archive.Enabled != nil && !*cfg.Archive.Enabled {
+			handler.SetArchiveEnabled(false)
+		}
+		if cfg.Memory.EvidenceGate != nil && !*cfg.Memory.EvidenceGate {
+			handler.SetEvidenceGate(false)
+		}
 		knowledgeManager = messaging.NewKnowledgeManager(appStore)
 		handler.SetKnowledgeManager(knowledgeManager)
 		artifactManager = messaging.NewArtifactManager(appStore)
@@ -396,6 +428,71 @@ func runStart(cmd *cobra.Command, args []string) error {
 	if appStore != nil && accountVault != nil {
 		accountRuntimes = newRuntimeManager(runtimeServices)
 		defer accountRuntimes.Close()
+		if memoryStore != nil {
+			if readDB, err := store.OpenReadOnly(splitPaths.ReadOnlyPath()); err != nil {
+				log.Printf("[reflection] read-only handle unavailable: %v", err)
+			} else {
+				defer readDB.Close()
+				// 复盘按账号路由：模型与通知都走该账号自己的 runtime，
+				// 禁止一个账号使用另一个账号的 Key 或机器人身份。
+				agentFor := func(accountID int64) agent.Agent {
+					if accountID == legacyDefaultAccountID {
+						return handler.DefaultAgent()
+					}
+					if rt := accountRuntimes.Get(accountID); rt != nil {
+						return rt.handler.DefaultAgent()
+					}
+					return nil
+				}
+				botFor := func(accountID int64) string {
+					if accountID == legacyDefaultAccountID && len(accounts) > 0 {
+						return accounts[0].Credentials.ILinkBotID
+					}
+					if rt := accountRuntimes.Get(accountID); rt != nil && rt.creds != nil {
+						return rt.creds.ILinkBotID
+					}
+					return ""
+				}
+				reflection := messaging.NewReflectionManager(appStore, readDB, memoryStore, agentFor, botFor, location, cfg.Reflection.DailyTokenBudget)
+				handler.SetReflectionManager(reflection)
+				go reflection.Start(ctx)
+				budget := cfg.Reflection.DailyTokenBudget
+				if budget <= 0 {
+					budget = 20000
+				}
+				log.Printf("[reflection] scheduler started (day/week/month, budget=%d tokens)", budget)
+				if cfg.OXYZ.Enabled != nil && *cfg.OXYZ.Enabled {
+					retellOn := cfg.OXYZ.Retell == nil || *cfg.OXYZ.Retell
+					go messaging.StartOXYZNightly(ctx, appStore, agentFor, location, retellOn)
+					log.Printf("[oxyz] nightly scheduler started (retell=%v)", retellOn)
+				}
+				if cfg.OXYZ.Enabled != nil && *cfg.OXYZ.Enabled && (cfg.OXYZ.Proactive == nil || *cfg.OXYZ.Proactive) {
+					adminAccountID := legacyDefaultAccountID
+					sendProactive := func(accountID int64, userID, text string) error {
+						client := accountRuntimes.AccountClients()[accountID]
+						if client == nil {
+							return fmt.Errorf("账号客户端未就绪")
+						}
+						return messaging.SendTextReply(ctx, client, userID, text, "", messaging.NewClientID())
+					}
+					go messaging.StartOXYZProactive(ctx, appStore, agentFor, botFor, sendProactive,
+						func(id int64) bool { return id == adminAccountID }, location)
+					log.Printf("[oxyz] proactive engine started (admin account only)")
+				}
+				messaging.StartDiskAlert(ctx, appStore, func() []messaging.DiskAlertTarget {
+					targets := make([]messaging.DiskAlertTarget, 0, len(accounts))
+					for _, acc := range accounts {
+						if acc.Credentials == nil {
+							continue
+						}
+						targets = append(targets, messaging.DiskAlertTarget{
+							BotID: acc.Credentials.ILinkBotID, UserID: acc.Credentials.ILinkUserID,
+						})
+					}
+					return targets
+				})
+			}
+		}
 		legacyAccount.OwnerUserID = accounts[0].Credentials.ILinkUserID
 		installAccountPolicy(handler, runtimeServices, legacyDefaultAccountID)
 		if dir := accountSaveDir(legacyDefaultAccountID); dir != "" {
@@ -639,6 +736,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}
 
 	wg.Wait()
+	if appStore != nil {
+		appStore.CloseAsync(5 * time.Second)
+	}
 	log.Println("All monitors stopped")
 	return nil
 }

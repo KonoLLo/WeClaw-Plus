@@ -47,6 +47,9 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 		if a.repo != nil {
 			tools = append(append([]map[string]any(nil), tools...), repoTools...)
 		}
+		if a.recallHandler() != nil {
+			tools = append(append([]map[string]any(nil), tools...), recallChatTools...)
+		}
 		if convertedTools := anthropicTools(tools); len(convertedTools) > 0 {
 			body["tools"] = convertedTools
 		}

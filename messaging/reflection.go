@@ -1,0 +1,386 @@
+package messaging
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/store"
+)
+
+const (
+	reflectionTick     = 10 * time.Minute
+	reflectionMaxLines = 2000
+	reflectionRetry1   = 10 * time.Minute
+	reflectionRetry2   = 30 * time.Minute
+	reflectionRetry3   = 60 * time.Minute
+	reflectionMaxTries = 3
+)
+
+type reflectionWindow struct {
+	kind  string
+	key   string
+	start time.Time
+	end   time.Time
+	dueAt time.Time
+}
+
+// ReflectionManager runs the day → week → month reflection chain on a single
+// serial goroutine. It reads archives through a dedicated read-only handle so
+// the writer pool is never held by long scans.
+type ReflectionManager struct {
+	db       *store.DB
+	readDB   *store.DB
+	memory   *MemoryStore
+	agentFor func(accountID int64) agent.Agent
+	botFor   func(accountID int64) string
+	loc      *time.Location
+	budget   int
+}
+
+// NewReflectionManager routes model calls and failure notices through
+// per-account lookups so one account never uses another's agent or bot.
+func NewReflectionManager(db, readDB *store.DB, memory *MemoryStore, agentFor func(accountID int64) agent.Agent, botFor func(accountID int64) string, loc *time.Location, dailyBudget int) *ReflectionManager {
+	if loc == nil {
+		loc = time.Local
+	}
+	if dailyBudget <= 0 {
+		dailyBudget = 20000
+	}
+	if agentFor == nil {
+		agentFor = func(int64) agent.Agent { return nil }
+	}
+	if botFor == nil {
+		botFor = func(int64) string { return "" }
+	}
+	return &ReflectionManager{db: db, readDB: readDB, memory: memory, agentFor: agentFor, botFor: botFor, loc: loc, budget: dailyBudget}
+}
+
+func (m *ReflectionManager) Start(ctx context.Context) {
+	if m == nil || m.db == nil || m.readDB == nil {
+		return
+	}
+	m.tick()
+	ticker := time.NewTicker(reflectionTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.tick()
+		}
+	}
+}
+
+// tick runs day, week and month serially for each user; a slow day pass delays
+// (never races) the week and month passes.
+func (m *ReflectionManager) tick() {
+	users, err := m.db.ListArchiveUsers()
+	if err != nil {
+		log.Printf("[reflection] list users: %v", err)
+		return
+	}
+	now := time.Now().In(m.loc)
+	for _, user := range users {
+		for _, window := range []reflectionWindow{
+			m.dayWindow(now),
+			m.weekWindow(now),
+			m.monthWindow(now),
+		} {
+			if window.start.IsZero() || now.Before(window.dueAt) {
+				continue
+			}
+			m.runDue(user, window, now)
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+func (m *ReflectionManager) dayWindow(now time.Time) reflectionWindow {
+	target := now.AddDate(0, 0, -1)
+	start := time.Date(target.Year(), target.Month(), target.Day(), 0, 0, 0, 0, m.loc)
+	dueAt := time.Date(now.Year(), now.Month(), now.Day(), 3, 0, 0, 0, m.loc)
+	return reflectionWindow{kind: "day", key: start.Format("2006-01-02"), start: start, end: start.AddDate(0, 0, 1), dueAt: dueAt}
+}
+
+func (m *ReflectionManager) weekWindow(now time.Time) reflectionWindow {
+	weekday := int(now.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	monday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, m.loc).AddDate(0, 0, -(weekday - 1))
+	start := monday.AddDate(0, 0, -7)
+	isoYear, isoWeek := start.ISOWeek()
+	return reflectionWindow{
+		kind:  "week",
+		key:   fmt.Sprintf("%d-W%02d", isoYear, isoWeek),
+		start: start,
+		end:   monday,
+		dueAt: monday.Add(3*time.Hour + 30*time.Minute),
+	}
+}
+
+func (m *ReflectionManager) monthWindow(now time.Time) reflectionWindow {
+	firstThisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, m.loc)
+	start := firstThisMonth.AddDate(0, -1, 0)
+	return reflectionWindow{kind: "month", key: start.Format("2006-01"), start: start, end: firstThisMonth, dueAt: firstThisMonth.Add(4 * time.Hour)}
+}
+
+func (m *ReflectionManager) runDue(user store.ArchiveUser, window reflectionWindow, now time.Time) {
+	state, exists, err := m.db.GetReflectionState(user.AccountID, user.UserID, window.kind, window.key)
+	if err != nil {
+		log.Printf("[reflection] state read failed: %v", err)
+		return
+	}
+	if exists {
+		if state.Status == "done" {
+			return
+		}
+		if state.Attempts >= reflectionMaxTries {
+			return
+		}
+		if !state.NextRetryAt.IsZero() && now.Before(state.NextRetryAt) {
+			return
+		}
+	}
+	m.execute(user, window)
+}
+
+func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWindow) {
+	lines, err := m.readDB.ArchiveLinesSince(user.AccountID, user.UserID, window.start, window.end, reflectionMaxLines)
+	if err != nil {
+		m.fail(user, window, "读取原话失败："+err.Error(), time.Now().In(m.loc))
+		return
+	}
+	if len(lines) == 0 {
+		_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
+		return
+	}
+	chatter, ok := m.agentFor(user.AccountID).(interface {
+		ChatClean(ctx context.Context, message string) (string, error)
+	})
+	if !ok || chatter == nil {
+		m.fail(user, window, "账号模型未就绪", time.Now().In(m.loc))
+		return
+	}
+	var existing []MemoryEntry
+	if m.memory != nil {
+		existing = m.memory.List(user.UserID)
+	}
+	prompt := buildReflectionPrompt(window.kind, window.key, formatReflectionTranscript(lines), existing)
+	if agent.EstimateTokens(prompt) > m.budget {
+		m.fail(user, window, fmt.Sprintf("复盘预算不足（>%d tokens）", m.budget), time.Now().In(m.loc))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	raw, err := chatter.ChatClean(ctx, prompt)
+	if err != nil {
+		m.fail(user, window, "复盘模型失败："+err.Error(), time.Now().In(m.loc))
+		return
+	}
+	facts, err := parseMemoryLearnOutput(raw)
+	if err != nil {
+		m.fail(user, window, "复盘结果不可用："+err.Error(), time.Now().In(m.loc))
+		return
+	}
+	saved := 0
+	for _, fact := range facts {
+		entry, _, err := m.memory.UpsertAuto(user.UserID, fact)
+		if err != nil {
+			continue
+		}
+		saved++
+		if tag := normalizeEmotionTag(fact.EmotionTag); tag != "" {
+			_ = m.db.SetMemoryEmotionTag(user.AccountID, user.UserID, entry.ID, tag)
+		}
+	}
+	_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
+	log.Printf("[reflection] %s %s for %s: %d line(s), %d memory item(s)", window.kind, window.key, user.UserID, len(lines), saved)
+}
+
+func (m *ReflectionManager) fail(user store.ArchiveUser, window reflectionWindow, reason string, now time.Time) {
+	state, exists, _ := m.db.GetReflectionState(user.AccountID, user.UserID, window.kind, window.key)
+	attempts := 0
+	if exists {
+		attempts = state.Attempts
+	}
+	attempts++
+	var delay time.Duration
+	switch attempts {
+	case 1:
+		delay = reflectionRetry1
+	case 2:
+		delay = reflectionRetry2
+	default:
+		delay = reflectionRetry3
+	}
+	_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "failed", attempts, now.Add(delay), reason)
+	log.Printf("[reflection] %s %s for %s failed (attempt %d): %s", window.kind, window.key, user.UserID, attempts, reason)
+	if attempts >= reflectionMaxTries {
+		rawUser := rawUserFromScoped(user.UserID)
+		botID := ""
+		if m.botFor != nil {
+			botID = m.botFor(user.AccountID)
+		}
+		if botID != "" && rawUser != "" {
+			text := fmt.Sprintf("记忆复盘连续失败 %d 次（%s %s）：%s\n\n回复 /mem reflect retry 重试。", attempts, window.kind, window.key, reason)
+			if err := EnqueuePendingNotification(botID, rawUser, text); err != nil {
+				log.Printf("[reflection] enqueue notice failed: %v", err)
+			}
+		}
+	}
+}
+
+func rawUserFromScoped(userID string) string {
+	if idx := strings.Index(userID, "/user:"); idx >= 0 {
+		return userID[idx+len("/user:"):]
+	}
+	return userID
+}
+
+func reflectionKindLabel(kind string) string {
+	switch kind {
+	case "day":
+		return "日"
+	case "week":
+		return "周"
+	case "month":
+		return "月"
+	default:
+		return kind
+	}
+}
+
+func reflectionStatusLabel(status string) string {
+	switch status {
+	case "done":
+		return "已完成"
+	case "failed":
+		return "失败"
+	case "pending":
+		return "待重试"
+	default:
+		return status
+	}
+}
+
+func formatReflectionTranscript(lines []store.ArchiveHit) string {
+	var b strings.Builder
+	for _, line := range lines {
+		role := "用户"
+		if line.Role == "assistant" {
+			role = "助手"
+		}
+		text := strings.TrimSpace(line.Text)
+		if text == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "%s %s：%s\n", line.CreatedAt.In(time.Local).Format("01-02 15:04"), role, truncateRecallSnippet(text))
+		if b.Len() > 12000 {
+			break
+		}
+	}
+	return b.String()
+}
+
+func buildReflectionPrompt(kind, periodKey, transcript string, existing []MemoryEntry) string {
+	label := map[string]string{"day": "当天", "week": "这一周", "month": "这个月"}[kind]
+	return fmt.Sprintf(`你是长期记忆整理器。下面是用户与助手在%s（%s）的聊天摘录。请提炼 1-3 条值得长期记住的记忆。
+
+规则：
+- 单次行为只能记为 event，禁止改写成偏好；“今天吃了冰淇淋”不等于“喜欢冰淇淋”。
+- 偏好需明确表述或多次出现；偏好可以有多条（冰淇淋、棉花糖各一条），不得合并。
+- 关系变化、达成的默契、约定的约定可记为 event。
+- 每条给一个 emotion_tag（委屈/开心/愤怒/平静/焦虑/难过，选最贴近的）。
+- 输出 JSON：{"memories":[{"text":"…","emotion_tag":"平静","category":"profile|work|note","layer":"profile|fact|event","basis":"explicit|behavior|inferred","confidence":0.6,"occurrences":1,"replaces_id":0}]}
+- 没有值得记的就输出 {"memories":[]}；只输出 JSON，不要解释。
+
+已有记忆：
+%s
+
+聊天摘录：
+%s`, label, periodKey, formatMemoryForExtraction(existing), transcript)
+}
+
+// SetReflectionManager wires the scheduler into the handler for /mem reflect.
+func (h *Handler) SetReflectionManager(manager *ReflectionManager) {
+	h.mu.Lock()
+	h.reflection = manager
+	h.mu.Unlock()
+}
+
+// DefaultAgent exposes the current default agent to background services.
+func (h *Handler) DefaultAgent() agent.Agent { return h.getDefaultAgent() }
+
+// handleReflectCommand serves /mem reflect status|retry.
+func (h *Handler) handleReflectCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "/mem reflect") && !strings.HasPrefix(trimmed, "/记忆 reflect") {
+		return false
+	}
+	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/mem reflect"))
+	if arg == "" {
+		arg = strings.TrimSpace(strings.TrimPrefix(trimmed, "/记忆 reflect"))
+	}
+	userID := h.dataUser(msg.FromUserID)
+	reply := ""
+	switch strings.ToLower(arg) {
+	case "status", "状态", "":
+		if h.usage == nil {
+			reply = "记忆复盘未启用。"
+			break
+		}
+		rows, err := h.usage.ListReflectionStates(h.AccountID(), userID, 8)
+		if err != nil {
+			reply = "读取复盘状态失败：" + err.Error()
+			break
+		}
+		if len(rows) == 0 {
+			reply = "还没有复盘记录。"
+			break
+		}
+		var b strings.Builder
+		b.WriteString("最近复盘：\n")
+		sort.SliceStable(rows, func(i, j int) bool {
+			order := map[string]int{"day": 0, "week": 1, "month": 2}
+			if order[rows[i].Kind] != order[rows[j].Kind] {
+				return order[rows[i].Kind] < order[rows[j].Kind]
+			}
+			return rows[i].PeriodKey > rows[j].PeriodKey
+		})
+		for _, row := range rows {
+			fmt.Fprintf(&b, "%s %s：%s", reflectionKindLabel(row.Kind), row.PeriodKey, reflectionStatusLabel(row.Status))
+			if row.Attempts > 0 {
+				fmt.Fprintf(&b, "（已试 %d 次）", row.Attempts)
+			}
+			if row.LastError != "" && row.Status != "done" {
+				fmt.Fprintf(&b, " — %s", truncateRecallSnippet(row.LastError))
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("失败任务可回复 /mem reflect retry 重置。")
+		reply = b.String()
+	case "retry", "重试":
+		if h.usage == nil {
+			reply = "记忆复盘未启用。"
+			break
+		}
+		count, err := h.usage.ResetReflectionFailures(h.AccountID(), userID)
+		if err != nil {
+			reply = "重置失败：" + err.Error()
+			break
+		}
+		reply = fmt.Sprintf("已重置 %d 条失败任务，下一轮复盘会自动重试。", count)
+	default:
+		reply = "用法：/mem reflect status 查看状态；/mem reflect retry 重置失败任务。"
+	}
+	h.sendBridgeText(ctx, client, msg, reply, clientID)
+	return true
+}

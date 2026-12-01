@@ -22,7 +22,7 @@ const (
 	defaultHeartbeatFile = "HEARTBEAT.md"
 )
 
-// HeartbeatRunner periodically reads HEARTBEAT.md and sends it to the default agent.
+// HeartbeatRunner runs built-in read-only health checks and reports only problems.
 type HeartbeatRunner struct {
 	cfg         config.HeartbeatConfig
 	client      *ilink.Client
@@ -84,6 +84,18 @@ func NewHeartbeatRunner(cfg config.HeartbeatConfig, client *ilink.Client, target
 // Start runs the heartbeat loop until context is cancelled.
 func (r *HeartbeatRunner) Start(ctx context.Context) {
 	log.Printf("[heartbeat] runner started (interval=%s, activeHours=%s)", r.interval, r.cfg.ActiveHours)
+	// 启动后先等 systemd 状态稳定，再触发一次真实检查，便于部署后立即验收。
+	go func() {
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			r.tick(ctx)
+		}
+	}()
+
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
 
@@ -102,43 +114,20 @@ func (r *HeartbeatRunner) tick(ctx context.Context) {
 	if !r.isActiveTime() {
 		return
 	}
-
-	content, err := r.readHeartbeatFile()
-	if err != nil {
-		return
-	}
-	if isEffectivelyEmpty(content) {
-		return
-	}
-
-	ag := r.getAgent()
-	if ag == nil {
-		return
-	}
-
-	prompt := fmt.Sprintf("这是一次定时检查。请按照下面的说明执行，并报告任何需要关注的情况。如果一切正常，请只回复：%s\n\n%s", heartbeatOKToken, content)
 	log.Println("[heartbeat] running check")
-
-	reply, err := ag.Chat(ctx, "heartbeat", prompt)
-	if err != nil {
-		log.Printf("[heartbeat] agent error: %v", err)
-		return
-	}
-
-	reply = strings.TrimSpace(reply)
-	if reply == "" || strings.EqualFold(reply, heartbeatOKToken) || strings.HasPrefix(strings.TrimSpace(strings.ToUpper(reply)), heartbeatOKToken) {
+	problems := r.checkHealth()
+	if len(problems) == 0 {
 		log.Println("[heartbeat] all clear")
 		return
 	}
-
-	if r.isDuplicate(reply) {
-		log.Println("[heartbeat] duplicate reply suppressed")
+	text := formatHeartbeatReport(problems)
+	if r.isDuplicate(text) {
+		log.Println("[heartbeat] duplicate report suppressed")
 		return
 	}
-
 	if r.client != nil && r.targetUser != "" {
-		if err := SendTextReply(ctx, r.client, r.targetUser, "[定时检查] "+reply, "", ""); err != nil {
-			log.Printf("[heartbeat] failed to send reply: %v", err)
+		if err := SendTextReply(ctx, r.client, r.targetUser, text, "", ""); err != nil {
+			log.Printf("[heartbeat] failed to send report: %v", err)
 		}
 	}
 }

@@ -11,7 +11,7 @@ import (
 
 func TestBatchNeedsSequentialForFeatureRequests(t *testing.T) {
 	h := NewHandler(nil, nil)
-	for _, text := range []string{"一分钟后提醒我喝水", "帮我画一只猫", "生成一段视频", "联网搜索今天的新闻"} {
+	for _, text := range []string{"/提醒 一分钟后 喝水", "/图 一只猫", "/视频 生成一段视频", "/搜 今天的新闻"} {
 		msg := ilink.WeixinMessage{ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: text}}}}
 		if !h.batchNeedsSequential([]ilink.WeixinMessage{msg}) {
 			t.Fatalf("feature request should not be merged: %q", text)
@@ -27,10 +27,19 @@ type fakeAgent struct {
 	resetConversationIDs []string
 	lastCwd              string
 	infoName             string
+	chatReply            string
+	chatErr              error
+	lastPrompt           string
+	toolReport           agent.ToolExecutionReport
 }
 
-func (f *fakeAgent) Chat(context.Context, string, string) (string, error) {
-	return "", nil
+func (f *fakeAgent) Chat(_ context.Context, _ string, prompt string) (string, error) {
+	f.lastPrompt = prompt
+	return f.chatReply, f.chatErr
+}
+
+func (f *fakeAgent) TakeToolReport(string) (agent.ToolExecutionReport, bool) {
+	return f.toolReport, true
 }
 
 func (f *fakeAgent) ResetSession(_ context.Context, conversationID string) (string, error) {

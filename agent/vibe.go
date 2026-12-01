@@ -94,6 +94,7 @@ func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSes
 		Headers:               a.headers,
 		Model:                 a.currentModel(),
 		SystemPrompt:          vibeSystemPrompt,
+		SummaryStyle:          "vibe",
 		MaxHistory:            20,
 		Timeout:               a.httpClient.Timeout,
 		Models:                a.models,
@@ -112,6 +113,7 @@ func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSes
 		FailClosedOnToolError: true,
 	})
 	clone.model = a.currentModel()
+	clone.noDefaultRecall = true
 	clone.tools = append([]map[string]any(nil), serverShellTools...)
 	clone.tools = append(clone.tools, vibeRequestElevationTool, vibeWebSearchTool)
 	clone.office = a.office

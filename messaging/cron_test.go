@@ -586,3 +586,48 @@ func TestCronStoreLoadsLegacyJobWithoutLedger(t *testing.T) {
 		t.Fatalf("legacy state was not preserved: %+v", job.State)
 	}
 }
+
+func TestOneShotJobDeletedAfterSuccess(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	job := CronJob{
+		ID: "one-shot", Name: "提醒：喝水", Enabled: true,
+		Schedule: "at:2026-11-30T22:38:36", Message: "喝水", UserID: "u", BotID: "b",
+		State: JobState{
+			NextRunAt:        time.Now().Add(-time.Minute),
+			DeleteAfter:      true,
+			PendingExecution: &CronExecution{ID: "e1"},
+		},
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	s := NewCronScheduler(store, nil, "", nil)
+	s.recordResult(job, "ok", "")
+	if _, ok := store.Get("one-shot"); ok {
+		t.Fatal("one-shot job should be removed after a successful run")
+	}
+}
+
+func TestRecurringJobKeptAfterSuccess(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	job := CronJob{
+		ID: "daily", Name: "日报", Enabled: true,
+		Schedule: "0 17 * * *", Message: "写日报", UserID: "u", BotID: "b",
+		State: JobState{
+			NextRunAt:        time.Now().Add(-time.Minute),
+			PendingExecution: &CronExecution{ID: "e2"},
+		},
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	s := NewCronScheduler(store, nil, "", nil)
+	s.recordResult(job, "ok", "")
+	got, ok := store.Get("daily")
+	if !ok {
+		t.Fatal("recurring job must stay in the list")
+	}
+	if got.State.NextRunAt.IsZero() {
+		t.Fatal("recurring job should get a next run time")
+	}
+}

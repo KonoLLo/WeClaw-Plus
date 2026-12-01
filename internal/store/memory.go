@@ -6,16 +6,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 type MemoryEntry struct {
-	ID        int64      `json:"id"`
-	Text      string     `json:"text"`
-	Source    string     `json:"source,omitempty"`
-	Category  string     `json:"category,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	ID          int64      `json:"id"`
+	Text        string     `json:"text"`
+	Source      string     `json:"source,omitempty"`
+	Category    string     `json:"category,omitempty"`
+	Layer       string     `json:"layer,omitempty"`
+	Confidence  float64    `json:"confidence,omitempty"`
+	HitCount    int        `json:"hit_count,omitempty"`
+	LastHitAt   *time.Time `json:"last_hit_at,omitempty"`
+	Basis       string     `json:"basis,omitempty"`
+	Occurrences int        `json:"occurrences,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
 }
 
 type MemoryRecord struct {
@@ -24,7 +31,8 @@ type MemoryRecord struct {
 }
 
 func (d *DB) ListMemoryEntries() ([]MemoryRecord, error) {
-	rows, err := d.db.Query(`SELECT id, user_id, text, source, category, created_at, updated_at
+	rows, err := d.memDB().Query(`SELECT id, user_id, text, source, category, created_at, updated_at,
+		layer, confidence, hit_count, last_hit_at, basis, occurrences
 		FROM memory_entries ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("读取记忆失败：%w", err)
@@ -35,13 +43,19 @@ func (d *DB) ListMemoryEntries() ([]MemoryRecord, error) {
 		var record MemoryRecord
 		var createdAt int64
 		var updatedAt sql.NullInt64
-		if err := rows.Scan(&record.Entry.ID, &record.UserID, &record.Entry.Text, &record.Entry.Source, &record.Entry.Category, &createdAt, &updatedAt); err != nil {
+		var lastHitAt int64
+		if err := rows.Scan(&record.Entry.ID, &record.UserID, &record.Entry.Text, &record.Entry.Source, &record.Entry.Category, &createdAt, &updatedAt,
+			&record.Entry.Layer, &record.Entry.Confidence, &record.Entry.HitCount, &lastHitAt, &record.Entry.Basis, &record.Entry.Occurrences); err != nil {
 			return nil, fmt.Errorf("读取记忆失败：%w", err)
 		}
 		record.Entry.CreatedAt = time.Unix(createdAt, 0).UTC()
 		if updatedAt.Valid {
 			t := time.Unix(updatedAt.Int64, 0).UTC()
 			record.Entry.UpdatedAt = &t
+		}
+		if lastHitAt > 0 {
+			t := time.Unix(lastHitAt, 0).UTC()
+			record.Entry.LastHitAt = &t
 		}
 		records = append(records, record)
 	}
@@ -53,7 +67,7 @@ func (d *DB) ReplaceMemoryEntries(userID string, entries []MemoryEntry) error {
 	if err != nil {
 		return err
 	}
-	tx, err := d.db.Begin()
+	tx, err := d.memDB().Begin()
 	if err != nil {
 		return fmt.Errorf("开始记忆事务失败：%w", err)
 	}
@@ -90,16 +104,19 @@ func (d *DB) SyncMemoryEntries(userID string, entries []MemoryEntry, removedIDs 
 	if err != nil {
 		return nil, err
 	}
-	tx, err := d.db.Begin()
+	tx, err := d.memDB().Begin()
 	if err != nil {
 		return nil, fmt.Errorf("开始记忆事务失败：%w", err)
 	}
 	defer tx.Rollback()
 	saved := append([]MemoryEntry(nil), entries...)
-	stmt, err := tx.Prepare(`INSERT INTO memory_entries(account_id, id, user_id, text, source, category, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	stmt, err := tx.Prepare(`INSERT INTO memory_entries(account_id, id, user_id, text, source, category, created_at, updated_at,
+		layer, confidence, hit_count, last_hit_at, basis, occurrences)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET text=excluded.text, source=excluded.source,
-			category=excluded.category, updated_at=excluded.updated_at
+			category=excluded.category, updated_at=excluded.updated_at, layer=excluded.layer,
+			confidence=excluded.confidence, hit_count=excluded.hit_count, last_hit_at=excluded.last_hit_at,
+			basis=excluded.basis, occurrences=excluded.occurrences
 		WHERE memory_entries.account_id=excluded.account_id AND memory_entries.user_id=excluded.user_id`)
 	if err != nil {
 		return nil, fmt.Errorf("准备记忆写入失败：%w", err)
@@ -107,6 +124,8 @@ func (d *DB) SyncMemoryEntries(userID string, entries []MemoryEntry, removedIDs 
 	defer stmt.Close()
 	for i := range saved {
 		entry := &saved[i]
+		layer, confidence, basis, occurrences, lastHitAt := memoryEntryDefaults(*entry)
+		entry.Layer, entry.Confidence, entry.Basis, entry.Occurrences = layer, confidence, basis, occurrences
 		var updatedAt any
 		if entry.UpdatedAt != nil {
 			updatedAt = unixTime(*entry.UpdatedAt)
@@ -114,9 +133,11 @@ func (d *DB) SyncMemoryEntries(userID string, entries []MemoryEntry, removedIDs 
 		if entry.ID <= 0 {
 			// Let SQLite assign the ID: two processes starting from the same
 			// max(id) would otherwise collide and overwrite each other's note.
-			res, err := tx.Exec(`INSERT INTO memory_entries(account_id, user_id, text, source, category, created_at, updated_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?)`,
-				accountID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt)
+			res, err := tx.Exec(`INSERT INTO memory_entries(account_id, user_id, text, source, category, created_at, updated_at,
+				layer, confidence, hit_count, last_hit_at, basis, occurrences)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				accountID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt,
+				layer, confidence, entry.HitCount, lastHitAt, basis, occurrences)
 			if err != nil {
 				return nil, fmt.Errorf("写入记忆失败：%w", err)
 			}
@@ -127,7 +148,8 @@ func (d *DB) SyncMemoryEntries(userID string, entries []MemoryEntry, removedIDs 
 			entry.ID = id
 			continue
 		}
-		if _, err := stmt.Exec(accountID, entry.ID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt); err != nil {
+		if _, err := stmt.Exec(accountID, entry.ID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt,
+			layer, confidence, entry.HitCount, lastHitAt, basis, occurrences); err != nil {
 			return nil, fmt.Errorf("写入记忆失败：%w", err)
 		}
 	}
@@ -142,9 +164,32 @@ func (d *DB) SyncMemoryEntries(userID string, entries []MemoryEntry, removedIDs 
 	return saved, nil
 }
 
+func memoryEntryDefaults(entry MemoryEntry) (layer string, confidence float64, basis string, occurrences int, lastHitAt int64) {
+	layer = strings.TrimSpace(entry.Layer)
+	if layer == "" {
+		layer = "fact"
+	}
+	confidence = entry.Confidence
+	if confidence <= 0 {
+		confidence = 0.6
+	}
+	basis = strings.TrimSpace(entry.Basis)
+	if basis == "" {
+		basis = "explicit"
+	}
+	occurrences = entry.Occurrences
+	if occurrences <= 0 {
+		occurrences = 1
+	}
+	if entry.LastHitAt != nil {
+		lastHitAt = unixTime(*entry.LastHitAt)
+	}
+	return
+}
+
 func (d *DB) CountMemoryEntries() (int, error) {
 	var count int
-	err := d.db.QueryRow(`SELECT COUNT(*) FROM memory_entries`).Scan(&count)
+	err := d.memDB().QueryRow(`SELECT COUNT(*) FROM memory_entries`).Scan(&count)
 	return count, err
 }
 
@@ -180,7 +225,7 @@ func (d *DB) MigrateMemoryJSON(path string) (bool, error) {
 	if err := os.WriteFile(backup, data, 0o600); err != nil {
 		return false, fmt.Errorf("备份旧记忆文件失败：%w", err)
 	}
-	tx, err := d.db.Begin()
+	tx, err := d.memDB().Begin()
 	if err != nil {
 		return false, fmt.Errorf("开始记忆迁移失败：%w", err)
 	}

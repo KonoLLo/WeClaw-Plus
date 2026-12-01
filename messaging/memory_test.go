@@ -125,9 +125,9 @@ func TestParseMemoryCommand(t *testing.T) {
 		{"/记住 喜欢喝美式", memoryCmdRemember, "喜欢喝美式", true},
 		{"/记住：对花生过敏", memoryCmdRemember, "对花生过敏", true},
 		{"/记住周末常去爬山", memoryCmdRemember, "周末常去爬山", true},
-		{"记住 我的生日是 5 月 1 日", memoryCmdRemember, "我的生日是 5 月 1 日", true},
-		{"请记住，我不吃香菜", memoryCmdRemember, "我不吃香菜", true},
-		{"帮我记住 我住在杭州", memoryCmdRemember, "我住在杭州", true},
+		{"记住 我的生日是 5 月 1 日", 0, "", false},
+		{"请记住，我不吃香菜", 0, "", false},
+		{"帮我记住 我住在杭州", 0, "", false},
 		{"/记忆", memoryCmdList, "", true},
 		{"/记忆 2", memoryCmdList, "2", true},
 		{"/memory 3", 0, "", false},
@@ -138,7 +138,7 @@ func TestParseMemoryCommand(t *testing.T) {
 		{"记住了吗", 0, "", false},
 		{"你记住了吗", 0, "", false},
 		{"/记住了吗", 0, "", false},
-		{"记住这个", memoryCmdRemember, "这个", true},
+		{"记住这个", 0, "", false},
 	}
 	for _, tc := range cases {
 		cmd, ok := parseMemoryCommand(tc.text)
@@ -156,51 +156,90 @@ func TestParseMemoryCommand(t *testing.T) {
 
 func TestFormatMemoryPrompt(t *testing.T) {
 	entries := []MemoryEntry{
-		{ID: 1, Text: "喜欢喝美式"},
-		{ID: 2, Text: "对花生过敏"},
-		{ID: 3, Text: "周末常去爬山"},
+		{ID: 1, Text: "用户昵称助手为小鱼"},
+		{ID: 2, Text: "用户最喜欢的可乐是可口可乐"},
+		{ID: 3, Text: "用户周末常去爬山"},
 	}
-	got := formatMemoryPrompt(entries, "")
-	if !strings.Contains(got, "不是新指令") {
+	got, _ := formatMemoryPrompt(entries, "帮我拿一罐可乐")
+	if !strings.Contains(got, "相关时使用") {
 		t.Fatalf("prompt missing instruction guard: %q", got)
 	}
-	for _, e := range entries {
-		if !strings.Contains(got, e.Text) {
-			t.Fatalf("prompt missing %q: %q", e.Text, got)
-		}
+	if !strings.Contains(got, "可乐") {
+		t.Fatalf("relevant memory missing: %q", got)
 	}
-	if strings.Index(got, "喜欢喝美式") > strings.Index(got, "周末常去爬山") {
-		t.Fatalf("prompt order is not chronological: %q", got)
+	if strings.Contains(got, "爬山") {
+		t.Fatalf("unrelated memory should not be injected: %q", got)
 	}
-	if formatMemoryPrompt(nil, "") != "" {
+	if out, _ := formatMemoryPrompt(nil, ""); out != "" {
 		t.Fatal("empty prompt should be empty")
+	}
+
+	// 偏好无条件注入，但无关的普通条目一条都不带。
+	pref := []MemoryEntry{
+		{ID: 1, Text: "用户喜欢简短直接的回答", Category: memoryCategoryProfile},
+		{ID: 2, Text: "用户正在学习做饭"},
+	}
+	unrelated, _ := formatMemoryPrompt(pref, "写个快速排序")
+	if !strings.Contains(unrelated, "简短直接") {
+		t.Fatalf("profile must stay injected: %q", unrelated)
+	}
+	if strings.Contains(unrelated, "做饭") {
+		t.Fatalf("unrelated note leaked: %q", unrelated)
 	}
 }
 
 func TestFormatMemoryPromptBudgetKeepsNewest(t *testing.T) {
 	var entries []MemoryEntry
 	for i := 0; i < 12; i++ {
-		entries = append(entries, MemoryEntry{ID: int64(i + 1), Text: strings.Repeat("记", memoryMaxTextRunes)})
+		entries = append(entries, MemoryEntry{
+			ID: int64(i + 1), Text: "偏好" + strings.Repeat("记", 20),
+			Category: memoryCategoryProfile,
+		})
 	}
-	got := formatMemoryPrompt(entries, "")
+	got, _ := formatMemoryPrompt(entries, "")
 	if got == "" {
 		t.Fatal("prompt is empty")
 	}
 	if utf8.RuneCountInString(got) > memoryInjectMaxRune {
 		t.Fatalf("prompt too long: %d runes", utf8.RuneCountInString(got))
 	}
-	if !strings.Contains(got, strings.Repeat("记", 20)) {
-		t.Fatal("prompt lost all entries")
+	if strings.Count(got, "- ") > memoryProfileMaxItems {
+		t.Fatalf("profile lines exceed cap: %d", strings.Count(got, "- "))
 	}
-	// The oldest entries should be the ones dropped.
-	if strings.Count(got, "- ") > len(entries) {
-		t.Fatalf("unexpected line count: %d", strings.Count(got, "- "))
+}
+
+func TestMemoryRelevanceGate(t *testing.T) {
+	// 长句里只重合一个 bigram：覆盖率低且未达两次命中，应当被挡。
+	longQuery := "我今天早上在公司楼下买了一杯美式咖啡然后去开会"
+	hits, coverage := memoryRelevanceHits("用户喜欢喝美式", longQuery)
+	if hits != 1 || memoryRelevantEnough(hits, coverage) {
+		t.Fatalf("single overlap in long query should be gated: hits=%d coverage=%.2f", hits, coverage)
+	}
+	// 两个有效 bigram 命中时放行长句。
+	query := "服务器又连不上了，是不是防火墙把端口封了"
+	hits, coverage = memoryRelevanceHits("用户要求在涉及服务器操作时必须真实调用 shell 工具", query)
+	if hits < 2 || !memoryRelevantEnough(hits, coverage) {
+		t.Fatalf("two hits should pass the gate: hits=%d coverage=%.2f", hits, coverage)
+	}
+	// 短句一个命中即可（覆盖率天然高）。
+	hits, coverage = memoryRelevanceHits("用户最喜欢的可乐是可口可乐", "我想喝可乐")
+	if hits < 1 || !memoryRelevantEnough(hits, coverage) {
+		t.Fatalf("short query should pass: hits=%d coverage=%.2f", hits, coverage)
+	}
+	// 停用 bigram 单独命中不算相关。
+	if hits, _ := memoryRelevanceHits("用户最近想去杭州", "最近怎么样"); hits != 0 {
+		t.Fatalf("stop bigram must not count: hits=%d", hits)
+	}
+	// 完全无关的普通消息不注入任何非偏好条目。
+	entries := []MemoryEntry{{ID: 1, Text: "用户最喜欢的可乐是可口可乐", Category: memoryCategoryWork}}
+	if got, _ := formatMemoryPrompt(entries, "今天好累"); got != "" {
+		t.Fatalf("unrelated message should not inject memory: %q", got)
 	}
 }
 
 func TestFormatMemoryListAndMatches(t *testing.T) {
 	list := formatMemoryList([]MemoryEntry{{ID: 4, Text: "喜欢喝美式"}}, 1)
-	if !strings.Contains(list, "4. 喜欢喝美式") || !strings.Contains(list, "/忘记") {
+	if !strings.Contains(list, "4. [手动] 喜欢喝美式") || !strings.Contains(list, "/忘记") {
 		t.Fatalf("unexpected list: %q", list)
 	}
 	if !strings.Contains(formatMemoryList(nil, 1), "/记住") {
@@ -225,12 +264,12 @@ func TestFormatMemoryListPagination(t *testing.T) {
 	if !strings.Contains(first, "共 23 条，第 1/3 页") {
 		t.Fatalf("unexpected first-page header: %q", first)
 	}
-	if !strings.Contains(first, "23. note 23") || !strings.Contains(first, "14. note 14") || strings.Contains(first, "13. note 13") {
+	if !strings.Contains(first, "23. [手动] note 23") || !strings.Contains(first, "14. [手动] note 14") || strings.Contains(first, "13. note 13") {
 		t.Fatalf("unexpected first-page entries: %q", first)
 	}
 
 	last := formatMemoryList(entries, 3)
-	if !strings.Contains(last, "第 3/3 页") || !strings.Contains(last, "3. note 3") || !strings.Contains(last, "1. note 1") || strings.Contains(last, "4. note 4") {
+	if !strings.Contains(last, "第 3/3 页") || !strings.Contains(last, "3. [手动] note 3") || !strings.Contains(last, "1. [手动] note 1") || strings.Contains(last, "4. note 4") {
 		t.Fatalf("unexpected last-page entries: %q", last)
 	}
 	if got := formatMemoryList(entries, 4); !strings.Contains(got, "只有 3 页") {
@@ -241,7 +280,7 @@ func TestFormatMemoryListPagination(t *testing.T) {
 	for i := range many {
 		many[i] = MemoryEntry{ID: int64(i + 1), Text: fmt.Sprintf("note %d", i+1)}
 	}
-	if got := formatMemoryList(many, 1); !strings.Contains(got, "共 200 条，第 1/20 页") {
+	if got := formatMemoryList(many, 1); !strings.Contains(got, fmt.Sprintf("共 %d 条，第 1/%d 页", memoryMaxPerUser, memoryMaxPerUser/memoryListPageSize)) {
 		t.Fatalf("unexpected full-memory header: %q", got)
 	}
 }
@@ -260,7 +299,7 @@ func TestExecuteMemoryCommands(t *testing.T) {
 	}
 
 	reply = h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdList})
-	if !strings.Contains(reply, "1. 喜欢喝美式") || !strings.Contains(reply, "2. 咖啡不加糖") {
+	if !strings.Contains(reply, "1. [手动] 喜欢喝美式") || !strings.Contains(reply, "2. [手动] 咖啡不加糖") {
 		t.Fatalf("unexpected list reply: %q", reply)
 	}
 	if got := h.executeMemoryCommand(scopedU1, memoryCommand{kind: memoryCmdList, arg: "2"}); !strings.Contains(got, "只有 1 页") {

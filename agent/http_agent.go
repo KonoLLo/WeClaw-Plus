@@ -88,6 +88,9 @@ type HTTPAgent struct {
 	tools                 []map[string]any
 	elevationHandler      func(context.Context, string, string) (string, error)
 	searchHandler         func(context.Context, string) (string, error)
+	recall                RecallHandler
+	noDefaultRecall       bool   // Vibe clones skip the global archive tool
+	summaryStyle          string // "vibe" keeps engineering details; empty = chat style
 }
 
 // DefaultHTTPTimeout is the request timeout for HTTP agents when the config
@@ -115,6 +118,7 @@ type HTTPAgentConfig struct {
 	Models                []string
 	Name                  string
 	Shell                 *ServerShell
+	SummaryStyle          string // "vibe" keeps file paths and steps; empty = chat style
 	MaxInputTokens        int
 	MaxOutputTokens       int
 	HistoryBudgetTokens   int
@@ -173,6 +177,7 @@ func NewHTTPAgent(cfg HTTPAgentConfig) *HTTPAgent {
 		office:                cfg.Office,
 		knowledge:             cfg.Knowledge,
 		repo:                  cfg.Repo,
+		summaryStyle:          cfg.SummaryStyle,
 		toolResultBudget:      cfg.ToolResultBudget,
 		failClosedOnToolError: cfg.FailClosedOnToolError,
 		officeArtifacts:       make(map[string][]string),
@@ -320,6 +325,45 @@ func (a *HTTPAgent) ResetSession(_ context.Context, conversationID string) (stri
 	return "", nil
 }
 
+// SnapshotHistory returns a copy of the text-only history for one conversation.
+func (a *HTTPAgent) SnapshotHistory(conversationID string) []ChatMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	hist := a.history[conversationID]
+	out := make([]ChatMessage, 0, len(hist))
+	for _, msg := range hist {
+		if _, ok := msg.Content.(string); ok {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+// RestoreHistory replaces the conversation history, e.g. after /resume or a
+// restart. Only plain text turns are restored; media turns cannot be rebuilt.
+func (a *HTTPAgent) RestoreHistory(conversationID string, messages []ChatMessage) {
+	unlock := a.acquireConversationTurn(conversationID)
+	defer unlock()
+	hist := make([]ChatMessage, 0, len(messages))
+	for _, msg := range messages {
+		if msg.Role != "user" && msg.Role != "assistant" {
+			continue
+		}
+		content, ok := msg.Content.(string)
+		if !ok || strings.TrimSpace(content) == "" {
+			continue
+		}
+		hist = append(hist, ChatMessage{Role: msg.Role, Content: content})
+	}
+	if len(hist) > a.maxHistory*2 {
+		hist = hist[len(hist)-a.maxHistory*2:]
+	}
+	a.mu.Lock()
+	a.history[conversationID] = hist
+	a.mu.Unlock()
+	a.clearSummary(conversationID)
+}
+
 // Chat sends a message to the OpenAI-compatible API and returns the response.
 func (a *HTTPAgent) Chat(ctx context.Context, conversationID string, message string) (string, error) {
 	return a.chat(ctx, conversationID, message)
@@ -400,12 +444,13 @@ var httpRetryDelay = 2 * time.Second
 // completion is one parsed chat.completions response. status/body stay set
 // when the provider rejected the request so callers can log and map errors.
 type completion struct {
-	content      string
-	toolCalls    []ToolCall
-	status       int
-	body         string
-	finishReason string
-	retryAfter   time.Duration
+	content          string
+	toolCalls        []ToolCall
+	status           int
+	body             string
+	finishReason     string
+	completionTokens int
+	retryAfter       time.Duration
 }
 
 const maxToolRounds = 5
@@ -427,7 +472,41 @@ func (a *HTTPAgent) complete(ctx context.Context, messages []ChatMessage) (strin
 	if res.finishReason == "length" {
 		res.content += "\n（输出达到上限，已截断）"
 	}
+	if err == nil && strings.TrimSpace(res.content) == "" && len(res.toolCalls) == 0 {
+		a.dumpEmptyCompletion(res)
+		// 上游偶发空返回：最多再试两次（间隔 300ms/600ms），仍空再交给上层兜底。
+		if retried, ok := a.retryEmptyCompletion(ctx, messages, false, res); ok {
+			log.Printf("[agent] empty completion recovered by retry (first finish=%s)", res.finishReason)
+			res = retried
+		}
+	}
 	return res.content, err
+}
+
+const emptyRetryAttempts = 2
+
+// retryEmptyCompletion 对空返回做有间隔的补试，降低上游偶发空包造成的“走神”。
+func (a *HTTPAgent) retryEmptyCompletion(ctx context.Context, messages []ChatMessage, withTools bool, first completion) (completion, bool) {
+	if !retryableEmpty(first.finishReason) {
+		return first, false
+	}
+	for attempt := 0; attempt < emptyRetryAttempts; attempt++ {
+		select {
+		case <-time.After(time.Duration(attempt+1) * 300 * time.Millisecond):
+		case <-ctx.Done():
+			return first, false
+		}
+		got, err := a.completeOnce(ctx, messages, withTools)
+		if err == nil && strings.TrimSpace(got.content) != "" {
+			return got, true
+		}
+	}
+	return first, false
+}
+
+func retryableEmpty(finishReason string) bool {
+	reason := strings.ToLower(strings.TrimSpace(finishReason))
+	return reason == "" || reason == "stop"
 }
 
 func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, withTools bool) (completion, error) {
@@ -458,6 +537,9 @@ func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, wi
 		}
 		if a.repo != nil {
 			tools = append(append([]map[string]any(nil), tools...), repoTools...)
+		}
+		if a.recallHandler() != nil {
+			tools = append(append([]map[string]any(nil), tools...), recallChatTools...)
 		}
 		if len(tools) > 0 {
 			reqBody["tools"] = tools
@@ -529,6 +611,12 @@ func (a *HTTPAgent) SetSystemPromptProvider(provider func() string) {
 	a.systemPromptProvider = provider
 }
 
+// HasCustomPersona reports whether the owner configured a character. Callers
+// use it to avoid layering generic tone hints on top of a deliberate persona.
+func (a *HTTPAgent) HasCustomPersona() bool {
+	return strings.TrimSpace(a.systemPrompt) != ""
+}
+
 func (a *HTTPAgent) knowledgeHandler() KnowledgeToolHandler {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -565,7 +653,7 @@ func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID s
 		a.toolReports[conversationID] = report
 		a.mu.Unlock()
 	}()
-	if a.shell == nil && a.office == nil && a.knowledgeHandler() == nil && a.repo == nil && a.searchHandler == nil && a.elevationHandler == nil && a.tools == nil {
+	if a.shell == nil && a.office == nil && a.knowledgeHandler() == nil && a.repo == nil && a.searchHandler == nil && a.elevationHandler == nil && a.tools == nil && a.recallHandler() == nil {
 		return a.complete(ctx, messages)
 	}
 	msgs := append([]ChatMessage(nil), messages...)
@@ -587,6 +675,14 @@ func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID s
 		if len(res.toolCalls) == 0 {
 			if res.finishReason == "length" {
 				res.content += "\n（输出达到上限，已截断）"
+			}
+			// 工具循环里同样可能遇到上游空返回；以前直接返回 ""，用户只看到“走神了”。
+			if strings.TrimSpace(res.content) == "" {
+				a.dumpEmptyCompletion(res)
+				if retried, ok := a.retryEmptyCompletion(ctx, msgs, true, res); ok {
+					log.Printf("[agent] empty completion recovered by retry (tool loop, first finish=%s)", res.finishReason)
+					return retried.content, nil
+				}
 			}
 			return res.content, nil
 		}
@@ -656,6 +752,48 @@ func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolC
 			return "高权限申请未执行：" + err.Error()
 		}
 		report.executed(tc.Function.Name)
+		return result
+	}
+	if tc.Function.Name == "recall_chat" {
+		handler := a.recallHandler()
+		if handler == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话未启用回忆检索"
+		}
+		var args struct {
+			Query string `json:"query"`
+			Days  int    `json:"days,omitempty"`
+			Limit int    `json:"limit,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			report.failed(tc.Function.Name)
+			return "回忆检索参数解析失败：" + err.Error()
+		}
+		if strings.TrimSpace(args.Query) == "" {
+			report.failed(tc.Function.Name)
+			return "回忆检索关键词为空"
+		}
+		if args.Days <= 0 {
+			args.Days = 30
+		}
+		if args.Days > 3650 {
+			args.Days = 3650
+		}
+		if args.Limit <= 0 {
+			args.Limit = 5
+		}
+		if args.Limit > 10 {
+			args.Limit = 10
+		}
+		result, err := handler(ctx, conversationID, args.Query, args.Days, args.Limit)
+		if err != nil {
+			report.failed(tc.Function.Name)
+			return "回忆检索失败：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		if strings.TrimSpace(result) == "" {
+			return "没有检索到相关原话。"
+		}
 		return result
 	}
 	if tc.Function.Name == "kb_search" {
@@ -873,6 +1011,9 @@ func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, er
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
+		Usage struct {
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return completion{}, fmt.Errorf("解析响应失败：%w", err)
@@ -882,9 +1023,11 @@ func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, er
 		return completion{}, fmt.Errorf("响应里没有可选结果")
 	}
 	return completion{
-		content:      result.Choices[0].Message.Content,
-		toolCalls:    result.Choices[0].Message.ToolCalls,
-		finishReason: result.Choices[0].FinishReason,
+		content:          result.Choices[0].Message.Content,
+		toolCalls:        result.Choices[0].Message.ToolCalls,
+		finishReason:     result.Choices[0].FinishReason,
+		completionTokens: result.Usage.CompletionTokens,
+		body:             string(body),
 	}, nil
 }
 
@@ -1067,4 +1210,30 @@ func buildNativeMediaContent(message string, attachments []Attachment) ([]chatCo
 	}
 
 	return parts, nil
+}
+
+// dumpEmptyCompletion 记录模型返回空内容时的原始响应，用于定位是拦截、思考占满还是协议异常。
+func (a *HTTPAgent) dumpEmptyCompletion(res completion) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	path := filepath.Join(home, ".weclaw", "empty-replies.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	body := res.body
+	if len(body) > 8192 {
+		body = body[:8192]
+	}
+	fmt.Fprintf(f, `%s model=%s finish=%s completion_tokens=%d raw_bytes=%d safety_marker=%v
+%s
+---
+`,
+		time.Now().Format("2006-01-02 15:04:05"), a.currentModel(), res.finishReason,
+		res.completionTokens, len(res.body), strings.Contains(res.body, "safety") || strings.Contains(res.body, "blockReason"), body)
+	log.Printf("[agent] empty completion: finish=%s completion_tokens=%d raw_bytes=%d (see %s)",
+		res.finishReason, res.completionTokens, len(res.body), path)
 }

@@ -211,6 +211,15 @@ func parseReminderRequestAt(text string, now time.Time) (reminderRequest, bool) 
 	}, true
 }
 
+// 只含"叫我/喊我"的话很容易出现在闲聊里（“你叫我主人吗”），必须同时出现
+// 时间线索才当作提醒意图；带"提醒"的短语保持原行为（没时间就给出用法）。
+var reminderWeakIntentPhrases = map[string]bool{"叫我": true, "喊我": true, "记得叫我": true}
+
+var reminderTimeMarkers = []string{
+	"点", "分钟", "小时", "明天", "明早", "今晚", "今天", "后天", "大后天",
+	"每天", "工作日", "周", "星期", "上午", "下午", "中午", "早上", "晚上", "凌晨",
+}
+
 func findReminderIntent(text string) (int, int, bool) {
 	for _, phrase := range reminderIntentPhrases {
 		idx := strings.Index(text, phrase)
@@ -220,6 +229,18 @@ func findReminderIntent(text string) (int, int, bool) {
 		after := idx + len(phrase)
 		if strings.HasSuffix(phrase, "我") && strings.HasPrefix(text[after:], "们") {
 			continue
+		}
+		if reminderWeakIntentPhrases[phrase] {
+			hasTime := false
+			for _, marker := range reminderTimeMarkers {
+				if strings.Contains(text, marker) {
+					hasTime = true
+					break
+				}
+			}
+			if !hasTime {
+				continue
+			}
 		}
 		return idx, after, true
 	}
@@ -574,13 +595,41 @@ func formatReminderWhen(t time.Time) string {
 	return t.Format("01/02 15:04")
 }
 
-func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) bool {
-	if strings.HasPrefix(strings.TrimSpace(text), "/") {
-		return false
+// reminderSlashText 让 "/提醒 明天9点 交报告" 这种省略“提醒我”的写法也能复用原解析器。
+func reminderSlashText(arg string) string {
+	if _, _, ok := findReminderIntent(arg); ok {
+		return arg
 	}
-	req, ok := parseReminderRequest(text)
+	return "提醒我 " + arg
+}
+
+// slashReminderArg 只认 /提醒、/remind；自然语“提醒我…”交给聊天模型。
+func slashReminderArg(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range []string{"/提醒", "/remind"} {
+		if trimmed == prefix {
+			return "", true
+		}
+		if strings.HasPrefix(trimmed, prefix+" ") {
+			return strings.TrimSpace(trimmed[len(prefix):]), true
+		}
+	}
+	return "", false
+}
+
+func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) bool {
+	arg, ok := slashReminderArg(text)
 	if !ok {
 		return false
+	}
+	if strings.TrimSpace(arg) == "" {
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "用法：/提醒 明天9点 交报告"), msg.ContextToken, clientID)
+		return true
+	}
+	req, ok := parseReminderRequest(reminderSlashText(arg))
+	if !ok {
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "没看懂这个提醒。试试：/提醒 明天9点 交报告"), msg.ContextToken, clientID)
+		return true
 	}
 	if h.cronStore == nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "定时提醒没启用（cron 存储没加载）。"), msg.ContextToken, clientID)

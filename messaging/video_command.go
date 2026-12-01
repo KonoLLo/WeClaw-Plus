@@ -18,7 +18,6 @@ const videoGenDeadline = 5*time.Minute + 30*time.Second
 var videoCmdPrefixes = []string{"/视频", "/video"}
 
 // 生成一段视频 / 做个视频 / 拍个视频 / 来段视频
-var videoNounRe = regexp.MustCompile(`(?:帮我|给我|请|麻烦)?(?:生成|做|拍|来|制作|剪)(?:一|1|两|2|几)?[段个条]?视频`)
 
 // English keeps the whole sentence: "generate a video of a fox" is already a
 // usable prompt. Only explicit video wording triggers it.
@@ -41,36 +40,8 @@ func detectVideoRequest(text string) (prompt string, ok bool) {
 			return cleanPrompt(t[len(lp):]), true
 		}
 	}
-	// Long prose is chat, not a prompt.
-	if len([]rune(t)) > 120 {
-		return "", false
-	}
-	// "生成视频功能上线了吗" is a question, not an order.
-	if strings.HasSuffix(t, "吗") || strings.HasSuffix(t, "呢") || strings.HasSuffix(t, "？") || strings.HasSuffix(t, "?") {
-		return "", false
-	}
-	if loc := videoNounRe.FindStringIndex(t); loc != nil {
-		if rest := cleanPrompt(t[loc[1]:]); rest != "" && !isQuestionParticle(rest) {
-			return rest, true
-		}
-		if before := cleanPrompt(t[:loc[0]]); before != "" && before != "能" && before != "可以" {
-			return before, true
-		}
-		return "", true
-	}
-	eng := strings.TrimSpace(engPoliteRe.ReplaceAllString(t, ""))
-	if engVideoRe.MatchString(eng) {
-		return eng, true
-	}
+	// 命令只认 /视频、/video；自然语交给聊天模型。
 	return "", false
-}
-
-func isQuestionParticle(s string) bool {
-	switch strings.TrimSpace(s) {
-	case "吗", "么", "呢", "嘛":
-		return true
-	}
-	return false
 }
 
 // extractVideoSize pulls "1920x1080"-style hints out of the text and snaps

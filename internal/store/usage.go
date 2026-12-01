@@ -46,7 +46,7 @@ func (d *DB) RecordUsage(event UsageEvent) error {
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now()
 	}
-	_, err = d.db.Exec(`INSERT INTO usage_events(account_id, user_id, agent, model, kind, input_tokens, output_tokens, tool_calls, tool_failures, success, created_at)
+	_, err = d.logsDB().Exec(`INSERT INTO usage_events(account_id, user_id, agent, model, kind, input_tokens, output_tokens, tool_calls, tool_failures, success, created_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		accountID, event.UserID, event.Agent, event.Model, event.Kind, event.InputTokens, event.OutputTokens,
 		event.ToolCalls, event.ToolFailures, boolInt(event.Success), unixTime(event.CreatedAt))
@@ -56,13 +56,35 @@ func (d *DB) RecordUsage(event UsageEvent) error {
 	return nil
 }
 
+// SubmitUsage records a usage event on the background writer. The account scope
+// is resolved synchronously so an invalid user ID still surfaces as an error.
+func (d *DB) SubmitUsage(event UsageEvent) error {
+	accountID, err := scopedAccountID(event.UserID)
+	if err != nil {
+		return err
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now()
+	}
+	createdAt := unixTime(event.CreatedAt)
+	success := boolInt(event.Success)
+	d.async.Submit(d.logsDB(), func(x execer) error {
+		_, err := x.Exec(`INSERT INTO usage_events(account_id, user_id, agent, model, kind, input_tokens, output_tokens, tool_calls, tool_failures, success, created_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			accountID, event.UserID, event.Agent, event.Model, event.Kind, event.InputTokens, event.OutputTokens,
+			event.ToolCalls, event.ToolFailures, success, createdAt)
+		return err
+	})
+	return nil
+}
+
 func (d *DB) UsageSummarySince(userID string, since time.Time) (UsageSummary, error) {
 	accountID, err := scopedAccountID(userID)
 	if err != nil {
 		return UsageSummary{}, err
 	}
 	var summary UsageSummary
-	rows, err := d.db.Query(`SELECT model,
+	rows, err := d.logsDB().Query(`SELECT model,
 		COUNT(*), SUM(CASE WHEN success=0 THEN 1 ELSE 0 END),
 		SUM(input_tokens), SUM(output_tokens), SUM(tool_calls), SUM(tool_failures)
 		FROM usage_events WHERE account_id=? AND user_id=? AND created_at>=?
@@ -89,7 +111,7 @@ func (d *DB) UsageSummarySince(userID string, since time.Time) (UsageSummary, er
 
 func (d *DB) CleanupUsage(maxAge time.Duration) (int, error) {
 	cutoff := time.Now().Add(-maxAge)
-	result, err := d.db.Exec(`DELETE FROM usage_events WHERE created_at<?`, unixTime(cutoff))
+	result, err := d.logsDB().Exec(`DELETE FROM usage_events WHERE created_at<?`, unixTime(cutoff))
 	if err != nil {
 		return 0, fmt.Errorf("清理用量历史失败：%w", err)
 	}

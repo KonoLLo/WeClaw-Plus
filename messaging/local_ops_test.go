@@ -36,13 +36,40 @@ func TestDetectSearchRequestSkipsLocalOps(t *testing.T) {
 	if q, ok := detectSearchRequest("帮我查一下服务器当前健康状况"); ok {
 		t.Fatalf("local ops question must go to the model, got query %q", q)
 	}
-	if _, ok := detectSearchRequest("帮我查一下今天的天气"); !ok {
-		t.Fatal("weather question should still be a search")
+	if _, ok := detectSearchRequest("帮我查一下今天的天气"); ok {
+		t.Fatal("natural wording must no longer trigger search; use /搜")
 	}
 	if _, ok := detectSearchRequest("/search 服务器健康状况"); !ok {
 		t.Fatal("explicit /search must always search")
 	}
 	if _, ok := detectSearchRequest("/搜 服务器状态"); !ok {
 		t.Fatal("explicit /搜 must always search")
+	}
+}
+
+func TestIsLocalOpsStatusQuery(t *testing.T) {
+	yes := []string{
+		"小鱼，帮我看看服务器状态~",
+		"小鱼再帮我查一下服务器的网络状况",
+		"磁盘满了吗",
+		"内存还剩多少",
+		"看看 docker 容器",
+	}
+	for _, text := range yes {
+		if !isLocalOpsStatusQuery(text) {
+			t.Fatalf("should force host check: %q", text)
+		}
+	}
+	no := []string{
+		"推荐一台便宜服务器",
+		"服务器多少钱一个月",
+		"怎么写日志文件",
+		"学习一下 systemctl 原理",
+		"帮我看看这个方案",
+	}
+	for _, text := range no {
+		if isLocalOpsStatusQuery(text) {
+			t.Fatalf("must not force host check: %q", text)
+		}
 	}
 }

@@ -343,7 +343,7 @@ func (s *CronScheduler) recordResult(job CronJob, status, errMsg string) {
 	}
 	next, err := s.computeNextRun(job.Schedule, time.Now())
 	disable := job.State.DeleteAfter || err != nil
-	if err != nil {
+	if err != nil && !job.State.DeleteAfter {
 		log.Printf("[cron] cannot compute next run for %q, disabling: %v", job.Name, err)
 	}
 	matched, err := s.store.FinishExecution(job.ID, executionID, status, errMsg, time.Now(), next, disable)
@@ -353,6 +353,13 @@ func (s *CronScheduler) recordResult(job CronJob, status, errMsg string) {
 	}
 	if !matched {
 		log.Printf("[cron] ignored stale result for job %q (%s)", job.Name, executionID)
+		return
+	}
+	// 一次性任务按设计应在成功后从列表移除，而不是留一个“已停用”的残影。
+	if job.State.DeleteAfter && status == "ok" {
+		if err := s.store.Delete(job.ID); err != nil {
+			log.Printf("[cron] failed to delete one-shot job %q: %v", job.Name, err)
+		}
 	}
 }
 

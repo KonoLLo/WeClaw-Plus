@@ -22,6 +22,9 @@ const (
 	autoSearchMaxDigest     = 700
 	autoSearchMaxSnippet    = 200
 	autoSearchMaxPage       = 1100
+
+	// 一次真实搜索失败后暂停自动联网，避免 DNS 抖动把每条消息都拖进超时。
+	autoSearchFailureCooldown = 10 * time.Minute
 )
 
 // autoSearchPrompt decides whether this normal chat turn needs fresh facts,
@@ -29,6 +32,10 @@ const (
 // "" means the turn goes out without web material.
 func (h *Handler) autoSearchPrompt(ctx context.Context, userID, text string, ag agent.Agent) string {
 	if !h.autoSearchEnabled() || h.webSearch == nil {
+		return ""
+	}
+	if h.searchCoolingAt(time.Now()) {
+		log.Printf("[search] auto search cooling down after a failure")
 		return ""
 	}
 	if isLocalOpsQuery(text) {
@@ -61,7 +68,8 @@ func (h *Handler) autoSearchPrompt(ctx context.Context, userID, text string, ag 
 	}
 	bundle, err := agent.DeepSearch(sctx, h.webSearch, queries, autoSearchFetchPages)
 	if err != nil {
-		log.Printf("[search] auto search %q failed: %v", queries, err)
+		h.markSearchFailure(time.Now())
+		log.Printf("[search] auto search %q failed, cooling down: %v", queries, err)
 		return ""
 	}
 	if len(bundle.Results) == 0 && bundle.Answer == "" {
@@ -193,4 +201,13 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "…"
+}
+
+func (h *Handler) searchCoolingAt(now time.Time) bool {
+	until := h.searchFailUntil.Load()
+	return until > 0 && now.Before(time.Unix(0, until))
+}
+
+func (h *Handler) markSearchFailure(now time.Time) {
+	h.searchFailUntil.Store(now.Add(autoSearchFailureCooldown).UnixNano())
 }

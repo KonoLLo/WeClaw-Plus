@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import json
 import io
 import os
@@ -15,6 +16,7 @@ OFFICE_MAX_ENTRIES = 10000
 OFFICE_MAX_EXCEL_CELLS = 2_000_000
 OFFICE_MAX_EDIT_CELLS = 500_000
 OFFICE_MAX_WORD_BLOCKS = 200_000
+OFFICE_MAX_REQUEST_BYTES = 96 << 20
 
 
 def validate_office_archive(source):
@@ -409,36 +411,50 @@ def apply_docm(source, output, edits):
     output.flush()
 
 
-def main():
-    req = load_json()
+class RequestError(Exception):
+    pass
+
+
+def run_request(req):
     action = req.get("action")
     path = os.path.abspath(req.get("path", ""))
     input_fd = req.get("input_fd")
-    source = os.fdopen(int(input_fd), "rb") if input_fd is not None else open(path, "rb")
+    inline = req.get("data")
     ext = os.path.splitext(path)[1].lower()
     if ext not in {".xlsx", ".xlsm", ".docx", ".docm"}:
-        fail("unsupported office file")
+        raise RequestError("unsupported office file")
+    if inline is not None:
+        try:
+            source = io.BytesIO(base64.b64decode(inline, validate=True))
+        except Exception:
+            raise RequestError("invalid file data")
+    else:
+        source = os.fdopen(int(input_fd), "rb") if input_fd is not None else open(path, "rb")
     validate_office_archive(source)
     if action == "inspect":
         if ext in {".xlsx", ".xlsm"}:
             result = excel_inspect(source, ext == ".xlsm")
         else:
             result = word_inspect(source)
-        print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
-        return
+        return {"ok": True, "result": result}
     if action != "apply":
-        fail("unsupported action")
-    output_path = os.path.abspath(req.get("output", ""))
-    if not output_path or os.path.realpath(output_path) == os.path.realpath(path):
-        fail("output must be a different file")
-    out_ext = os.path.splitext(output_path)[1].lower()
-    if (ext in {".xlsx", ".xlsm"} and out_ext != ext) or (ext in {".docx", ".docm"} and out_ext != ext):
-        fail("output extension must match input")
+        raise RequestError("unsupported action")
     edits = req.get("edits", [])
     if not isinstance(edits, list) or len(edits) > 200:
-        fail("edits must be a list of at most 200 items")
-    output_fd = req.get("output_fd")
-    output = os.fdopen(int(output_fd), "w+b") if output_fd is not None else open(output_path, "x+b")
+        raise RequestError("edits must be a list of at most 200 items")
+    if inline is not None:
+        output_path = ""
+        output_fd = None
+        output = io.BytesIO()
+    else:
+        output_path = os.path.abspath(req.get("output", ""))
+        if not output_path or os.path.realpath(output_path) == os.path.realpath(path):
+            raise RequestError("output must be a different file")
+        out_ext = os.path.splitext(output_path)[1].lower()
+        if (ext in {".xlsx", ".xlsm"} and out_ext != ext) or (ext in {".docx", ".docm"} and out_ext != ext):
+            raise RequestError("output extension must match input")
+        output_fd = req.get("output_fd")
+        output = os.fdopen(int(output_fd), "w+b") if output_fd is not None else open(output_path, "x+b")
     try:
         if ext in {".xlsx", ".xlsm"}:
             from openpyxl import load_workbook
@@ -461,11 +477,84 @@ def main():
     except Exception:
         output.seek(0)
         output.truncate()
-        if output_fd is None:
+        if output_fd is None and inline is None:
             output.close()
             os.remove(output_path)
         raise
-    print(json.dumps({"ok": True, "output": output_path, "edits": count}, ensure_ascii=False))
+    if inline is not None:
+        return {"ok": True, "data": base64.b64encode(output.getvalue()).decode("ascii"), "edits": count}
+    return {"ok": True, "output": output_path, "edits": count}
+
+
+def serve(port, token):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    if not token:
+        raise SystemExit("missing WECLAW_OFFICE_TOKEN")
+
+    for module in ("openpyxl", "docx"):
+        try:
+            __import__(module)
+        except Exception:
+            pass
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self, code, payload):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorized(self):
+            return not token or self.headers.get("X-Office-Token", "") == token
+
+        def do_GET(self):
+            if self.path == "/health" and self._authorized():
+                self._reply(200, {"ok": True})
+            else:
+                self._reply(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            if not self._authorized():
+                self._reply(403, {"ok": False, "error": "forbidden"})
+                return
+            if self.path != "/run":
+                self._reply(404, {"ok": False, "error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > OFFICE_MAX_REQUEST_BYTES:
+                    self._reply(413, {"ok": False, "error": "request too large"})
+                    return
+                req = json.loads(self.rfile.read(length) or b"{}")
+                self._reply(200, run_request(req))
+            except Exception as exc:
+                self._reply(200, {"ok": False, "error": str(exc)})
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(json.dumps({"ready": True}), flush=True)
+    server.serve_forever()
+
+
+def main():
+    if "--serve" in sys.argv:
+        index = sys.argv.index("--serve")
+        port = int(sys.argv[index + 1])
+        serve(port, os.environ.get("WECLAW_OFFICE_TOKEN", ""))
+        return
+    try:
+        result = run_request(load_json())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
@@ -70,9 +71,16 @@ type Handler struct {
 	videoGen        *agent.VideoGen // text-to-video generator (nil = /视频 disabled)
 	videoAnalyzer   agent.VideoAnalyzer
 	webSearch       agent.Searcher // search pool (nil = disabled)
+	location        *time.Location // timezone for environment hints
+	archiveEnabled  atomic.Bool    // chat body archive (default on)
+	archivePending  sync.Map       // map[userID]archivePendingAction
+	evidenceGate    atomic.Bool    // intercept unverified recall replies (default on)
+	reflection      *ReflectionManager
+	relation        *RelationManager
 	autoSearchMu    sync.RWMutex
 	autoSearch      bool             // search the web before normal replies
 	saveAutoSearch  func(bool) error // persist /se on|off to config (nil = runtime only)
+	searchFailUntil atomic.Int64     // unixnano; auto search is skipped until then
 	tts             *agent.TTS       // edge-tts client (nil = voice disabled)
 	vibe            *VibeManager
 	setup           *AccountSetup // /setup provider wizard (nil = disabled)
@@ -90,6 +98,15 @@ type Handler struct {
 	taskCenter  *TaskCenter
 	checkpoints *CheckpointManager
 	usage       *store.DB
+
+	sessionStore     *store.DB
+	sessionRestoreMu sync.Mutex
+	sessionRestored  map[string]string // userID -> session id whose history is loaded in the agent
+
+	oxyz            oxyzSettings
+	life            lifeSettings
+	oxyzEmotionAt   map[string]time.Time
+	oxyzOriginTried sync.Map // userID -> time.Time
 }
 
 func (h *Handler) SetStorageManager(manager *storage.Manager) {
@@ -212,7 +229,7 @@ func (h *Handler) shouldBypassBridgeCommand(trimmed string) bool {
 
 // NewHandler creates a new message handler.
 func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
-	return &Handler{
+	h := &Handler{
 		agents:        make(map[string]agent.Agent),
 		agentWorkDirs: make(map[string]string),
 		factory:       factory,
@@ -220,6 +237,9 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 		memoryLearn:   newMemoryLearner(),
 		autoSearch:    true,
 	}
+	h.archiveEnabled.Store(true)
+	h.evidenceGate.Store(true)
+	return h
 }
 
 // SetAllowedUsers restricts service to explicitly bound WeChat users. An empty
@@ -587,6 +607,27 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 
 	// Store context token for this user
 	userID := h.dataUser(msg.FromUserID)
+	if h.usage != nil {
+		now := time.Now().In(h.timeLocation())
+		last, hasLast, err := h.usage.LastActivity(h.AccountID(), userID)
+		if err != nil {
+			log.Printf("[time] failed to read last activity for %s: %v", userID, err)
+		}
+		if err := h.usage.TouchActivity(h.AccountID(), userID, now); err != nil {
+			log.Printf("[time] failed to record activity for %s: %v", userID, err)
+		}
+		// 只有在问到时间/日期、道早晚安或久别重逢时才注入时钟；否则模型会
+		// 在无关寒暄里主动报“今天是周一下午”。
+		var gap time.Duration
+		if hasLast && !last.IsZero() {
+			gap = now.Sub(last)
+		}
+		if needsTimeContext(extractText(msg), gap) {
+			if info := formatEnvironment(now, last, hasLast); info != "" {
+				ctx = withTimeInfo(ctx, info)
+			}
+		}
+	}
 	if msg.ContextToken != "" {
 		// Keyed by the raw WeChat ID: the outbound API and cron sender look
 		// tokens up by recipient, which is a transport identity, not a
@@ -637,6 +678,15 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 			return
 		}
 	}
+	if h.usage != nil && h.ArchiveEnabled() {
+		if trimmed := strings.TrimSpace(text); trimmed != "" && !strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "@") {
+			messageID := ""
+			if msg.MessageID != 0 {
+				messageID = fmt.Sprintf("%d", msg.MessageID)
+			}
+			h.usage.AsyncAppendArchive(h.AccountID(), userID, "user", text, messageID, time.Now())
+		}
+	}
 
 	if secretPending {
 		log.Printf("[handler] received setup secret from %s (redacted)", msg.FromUserID)
@@ -661,6 +711,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.handleShellConfirmation(ctx, client, msg, trimmed, clientID) {
 		return
 	}
+	if h.handleArchiveConfirm(ctx, client, msg, trimmed, clientID) {
+		return
+	}
 	if h.handleFallbackCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
@@ -674,6 +727,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		return
 	}
 	if h.handlePersonaCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleRelationCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
 	if feature := h.blockedFeature(trimmed); feature != "" {
@@ -711,11 +767,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 			return
-		} else if trimmed == "/new" {
-			reply := h.resetDefaultSession(ctx, userID)
-			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
-				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
-			}
+		} else if h.handleSessionCommand(ctx, client, msg, trimmed, clientID) {
 			return
 		} else if trimmed == "/agent" || strings.HasPrefix(trimmed, "/agent ") {
 			if h.handleAgentCommand(ctx, client, msg, trimmed, clientID) {
@@ -725,6 +777,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}
 
 	if h.handleContextCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleReflectCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
 	if h.handleMemoryCommand(ctx, client, msg, trimmed, clientID) {
@@ -791,6 +846,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		return
 	}
 	if h.handleJobsCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
+	if h.handleArchiveCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
 	if h.handleArtifactsCommand(ctx, client, msg, trimmed, clientID) {
@@ -1218,6 +1276,17 @@ func (h *Handler) finalizeAgentReply(ag agent.Agent, userID, reply string, hadBe
 	}); ok {
 		if report, found := reporter.TakeToolReport(userID); found {
 			toolReport = report
+			if filled := agent.EnsureOpsHeadings(reply, report); filled != reply {
+				original := reply
+				reply = filled
+				if replacer, ok := ag.(interface {
+					ReplaceReply(string, string, string) bool
+				}); ok {
+					replacer.ReplaceReply(userID, original, reply)
+				} else if replacer, ok := ag.(interface{ ReplaceLastReply(string, string) }); ok {
+					replacer.ReplaceLastReply(userID, reply)
+				}
+			}
 			if checked, valid := agent.ValidateToolReply(reply, report); !valid {
 				log.Printf("[shell] rejected unverified command output for %s (requested=%d executed=%d staged=%d blocked=%d failed=%d)", userID, report.Requested, report.Executed, report.Staged, report.Blocked, report.Failed)
 				original := reply
@@ -1280,6 +1349,8 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 	info := ag.Info()
 	userID := h.dataUser(msg.FromUserID)
 	rawUserMessage := message
+	var sessionID string
+	var oxyzThought bool
 	var toolReport agent.ToolExecutionReport
 	defer func() {
 		h.recordChatUsage(userID, info, rawUserMessage, reply, toolReport, err)
@@ -1302,6 +1373,9 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		finish(status, err)
 	}()
 
+	if info := timeInfoFrom(ctx); info != "" {
+		message = info + "\n\n" + message
+	}
 	if len(attachments) == 0 && !strings.HasPrefix(strings.TrimSpace(message), "/") {
 		message = h.attachPendingIncomingFile(userID, info.Type, message)
 		if hint := inboundMediaResendHint(client.BotID(), msg.FromUserID); hint != "" {
@@ -1314,6 +1388,7 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 	// one, show the fixed confirmation prompt instead of the model's reply.
 	_, stagedBefore, hadBefore := agent.PeekShellPending(userID)
 
+	prefetchedEvidence := false
 	start := time.Now()
 	if len(attachments) == 0 {
 		if reply, handled, err := h.handleHermesNativeCommand(taskCtx, ag, userID, message); handled {
@@ -1331,10 +1406,30 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 	}
 
 	if strings.TrimSpace(message) != "" && !strings.HasPrefix(strings.TrimSpace(message), "/") {
+		sessionID = h.prepareChatSession(userID, ag, rawUserMessage)
 		h.maybeLearnFromMessage(userID, rawUserMessage, ag)
-		if mem := h.memoryPromptFor(userID, rawUserMessage); mem != "" {
+		if mem, memIDs := h.memoryPromptFor(userID, rawUserMessage); mem != "" {
 			message = mem + "\n\n" + message
-			log.Printf("[memory] injected saved notes for %s", userID)
+			if h.memoryStore != nil {
+				h.memoryStore.MarkHit(userID, memIDs)
+			}
+			log.Printf("[memory] injected saved notes for %s (%d entries)", userID, len(memIDs))
+		}
+		if len(attachments) == 0 && len([]rune(strings.TrimSpace(rawUserMessage))) <= 30 {
+			chatter, _ := ag.(memoryCleanChatter)
+			if excerpt := h.prefetchArchive(taskCtx, userID, rawUserMessage, chatter); excerpt != "" {
+				message = excerpt + "\n\n" + message
+				prefetchedEvidence = true
+			}
+		}
+		if h.relation != nil {
+			hint := h.relation.ToneHint(h.AccountID(), userID)
+			if persona, ok := ag.(interface{ HasCustomPersona() bool }); ok && persona.HasCustomPersona() {
+				hint = h.relation.MoodHint(h.AccountID(), userID)
+			}
+			if hint != "" {
+				message = hint + "\n\n" + message
+			}
 		}
 		if web := h.autoSearchPrompt(taskCtx, userID, rawUserMessage, ag); web != "" {
 			message = web + "\n\n" + message
@@ -1343,6 +1438,20 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 			message = quotePrompt + "\n\n" + message
 			attachments = append(attachments, quoteAttachments...)
 			log.Printf("[quote] injected quoted context for %s (%d chars, %d attachment(s))", userID, len(quotePrompt), len(quoteAttachments))
+		}
+		if settings := h.oxyzSettings(); settings.Enabled && len(attachments) == 0 {
+			h.recordDNDBoundary(userID, rawUserMessage)
+			h.ensureOriginFromPersona(userID)
+			if snapshot := h.oxyzSnapshot(userID, rawUserMessage); snapshot != "" {
+				message = snapshot + "\n\n" + message
+			}
+			if settings.Thought {
+				oxyzThought = true
+				message = oxyzThoughtInstruction + "\n\n" + message
+			}
+		}
+		if len(attachments) == 0 && isLocalOpsStatusQuery(rawUserMessage) {
+			message += localOpsToolHint
 		}
 	}
 
@@ -1376,8 +1485,85 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		return "", err, taskID
 	}
 
+	// 内心戏剥离：无论模型是否按格式输出，都先做一次安全截断；残缺标签走兜底。
+	if h.oxyzSettings().Enabled && strings.TrimSpace(reply) != "" && len(attachments) == 0 {
+		thought, clean, splitErr := splitThoughtReply(reply)
+		switch {
+		case splitErr != nil && (strings.Contains(reply, "<thought") || oxyzThought):
+			log.Printf("[oxyz] thought parse failed for %s: %v", userID, splitErr)
+			salvagedThought, salvagedReply := salvageThoughtReply(reply)
+			if salvagedReply != "" {
+				reply = salvagedReply
+				if salvagedThought != "" && h.usage != nil {
+					_ = h.usage.AppendInnerMonologue(h.AccountID(), userID, salvagedThought)
+				}
+				log.Printf("[oxyz] salvaged reply from malformed thought tags for %s", userID)
+			} else {
+				reply = h.oxyzFallbackReply(userID)
+			}
+		case splitErr == nil:
+			reply = clean
+			if thought != "" && h.usage != nil {
+				_ = h.usage.AppendInnerMonologue(h.AccountID(), userID, thought)
+			}
+		}
+	}
+
 	reply, _, toolReport = h.finalizeAgentReply(ag, userID, reply, hadBefore, stagedBefore)
 
+	if h.EvidenceGateEnabled() && !prefetchedEvidence && isRecallQuery(rawUserMessage) && toolReport.ForTool("recall_chat").Requested == 0 && hasConcreteDetail(reply) {
+		original := reply
+		recallText := ""
+		if h.usage != nil {
+			if text, recallErr := h.RecallChat(ctx, userID, rawUserMessage, 3650, 8); recallErr == nil {
+				recallText = text
+			}
+		}
+		go func() {
+			if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
+				log.Printf("[evidence] typing hint failed: %v", typingErr)
+			}
+		}()
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		rewritten := false
+		if rewriter, ok := ag.(interface {
+			RewriteWithRecall(context.Context, string, string, string) (string, error)
+		}); ok {
+			regenerated, rewriteErr := rewriter.RewriteWithRecall(rctx, rawUserMessage, original, recallText)
+			if rewriteErr != nil {
+				log.Printf("[evidence] rewrite failed for %s: %v", userID, rewriteErr)
+			} else if strings.TrimSpace(regenerated) != "" {
+				reply = regenerated
+				rewritten = true
+			}
+		}
+		cancel()
+		if !rewritten {
+			reply = evidenceForgottenLine()
+		}
+		log.Printf("[evidence] intercepted recall reply for %s (rewritten=%v, evidence=%d chars)", userID, rewritten, len(recallText))
+	}
+	if _, ok := ag.(shellToolReporter); ok && len(attachments) == 0 && isLocalOpsStatusQuery(rawUserMessage) &&
+		toolReport.ForTool("server_shell").Requested == 0 {
+		if fixed, rerunOK := h.rerunLocalOps(taskCtx, ag, userID, rawUserMessage); rerunOK {
+			log.Printf("[ops] fabricated reply rerun with real shell output for %s", userID)
+			reply = fixed
+		} else {
+			log.Printf("[ops] fabricated reply blocked for %s", userID)
+			reply = "（诚实说）……我还没真正跑到服务器那边，没拿到真实结果。你再发一次，我马上查。"
+		}
+	}
+	if checked, replaced := h.oxyzCheckReply(userID, rawUserMessage, reply); replaced {
+		reply = checked
+	}
+	h.oxyzRememberTurn(userID, rawUserMessage, reply)
+	if h.usage != nil && h.ArchiveEnabled() && strings.TrimSpace(reply) != "" {
+		h.usage.AsyncAppendArchive(h.AccountID(), userID, "assistant", reply, "", time.Now())
+	}
+	if h.relation != nil {
+		h.relation.Observe(h.AccountID(), userID, rawUserMessage, strings.TrimSpace(reply) != "")
+	}
+	h.recordChatSessionTurn(userID, sessionID, rawUserMessage, reply)
 	log.Printf("[handler] agent replied (%s, elapsed=%s): %q", info, elapsed, truncate(reply, 100))
 	return reply, nil, taskID
 }
@@ -1693,7 +1879,9 @@ func buildHelpText() string {
 /help - 常用命令；/help all - 完整命令；/help cn - 中文命令
 
 【会话与助手】
-/new - 开始新会话
+/new - 开始新会话（旧会话保留）
+/sessions - 查看最近会话与编号
+/resume <编号> - 回到旧会话继续聊
 /status - 查看助手、模型与上下文
 /stop - 停止当前任务
 /compact - 压缩早期对话
@@ -1741,7 +1929,9 @@ func buildAdvancedHelpText() string {
 /persona [内容] - 查看、设置或清空账号性格
 /status - 查看助手、模型和上下文
 /compact - 压缩早期对话
-/new - 开始新会话
+/new - 开始新会话（旧会话保留）
+/sessions - 查看最近会话与编号
+/resume <编号> - 回到旧会话继续聊
 /stop - 停止当前任务
 /cd [路径] - 切换助手工作目录（旧命令，仅 ACP/CLI 助手有效）
 
@@ -1800,7 +1990,10 @@ func buildAdvancedHelpText() string {
 /cron list|add|delete|enable|disable - 管理定时任务
 /mem add <内容> - 保存长期记忆
 /mem [页码] - 查看记忆
-/mem forget <编号或关键词> - 删除记忆`)
+/mem forget <编号或关键词> - 删除记忆
+/mem reflect - 查看日/周/月复盘状态；/mem reflect retry - 重试失败复盘
+/archive - 原话档案统计；/archive on|off - 开关归档
+/archive forget <关键词> - 删除匹配原话（需确认）；/archive purge - 清空本人原话（需确认）`)
 }
 
 func buildChineseHelpText() string {
@@ -1809,7 +2002,9 @@ func buildChineseHelpText() string {
 /帮助 - 常用命令；/帮助 all - 完整命令；/帮助 cn - 中文命令
 
 【会话与助手】
-/新会话 - 开始新会话
+/新会话 - 开始新会话（旧会话保留）
+/会话 - 查看最近会话与编号
+/回到 <编号> - 回到旧会话继续聊
 /状态 - 查看助手、模型与上下文
 /停止 - 停止当前任务
 /压缩 - 压缩早期对话
@@ -1874,10 +2069,14 @@ func buildChineseHelpText() string {
 /导出 word|excel [内容] - 导出 Word 或 Excel
 
 【定时与记忆】
+/提醒 明天9点 交报告 - 一句话提醒（/提醒 每天下午5点 写日报 可重复）
 /定时 list|add|delete|enable|disable - 管理定时任务
 /记住 <内容> - 保存长期记忆
 /记忆 [页码] - 查看记忆
-/忘记 <编号或关键词> - 删除记忆`)
+/忘记 <编号或关键词> - 删除记忆
+/记忆 复盘 - 查看日/周/月复盘状态
+/归档 - 查看原话档案与占用；/归档 on|off - 开关
+/归档 forget <关键词> / 归档 purge - 删除原话（需确认）`)
 }
 
 func buildAccountsHelpText(chinese bool) string {

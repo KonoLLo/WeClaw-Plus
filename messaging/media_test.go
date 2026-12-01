@@ -1,6 +1,10 @@
 package messaging
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/fastclaw-ai/weclaw/ilink"
+)
 
 func TestExtractImageURLs(t *testing.T) {
 	text := "check ![img](https://example.com/a.png) and ![](https://example.com/b.jpg)"
@@ -87,5 +91,15 @@ func TestStripQuery(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("stripQuery(%q) = %q, want %q", tt.input, got, tt.want)
 		}
+	}
+}
+
+func TestClassifyMediaSniffsImageBytes(t *testing.T) {
+	png := append([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, make([]byte, 512)...)
+	if _, item := classifyMedia("application/octet-stream", "https://cdn.example/7GiQu1", png); item != ilink.ItemTypeImage {
+		t.Fatal("png bytes must be sent as an image even without extension")
+	}
+	if _, item := classifyMedia("application/octet-stream", "https://cdn.example/blob", []byte("plain text payload")); item == ilink.ItemTypeImage {
+		t.Fatal("non-image bytes must stay a file")
 	}
 }

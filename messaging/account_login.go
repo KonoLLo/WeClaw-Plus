@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"rsc.io/qr"
 )
 
 const accountLoginTTL = 5 * time.Minute
@@ -62,7 +63,7 @@ func (h *Handler) startAccountLogin(ctx context.Context, client *ilink.Client, m
 	}
 
 	if state.qrImage != "" {
-		if err := SendMediaFromURL(ctx, client, msg.FromUserID, state.qrImage, msg.ContextToken); err != nil {
+		if err := sendLoginQRCode(ctx, client, msg.FromUserID, state.qrImage, msg.ContextToken); err != nil {
 			log.Printf("[accounts] send QR image failed: %v", err)
 		}
 	}
@@ -117,4 +118,22 @@ func accountCommandName(trimmed string) string {
 		return strings.ToLower(fields[1])
 	}
 	return ""
+}
+
+// sendLoginQRCode 把 iLink 给的扫码地址渲染成真正的二维码图片再发送。
+// 上游的 qrcode_img_content 是一个由微信客户端渲染的网页地址，直接下载只会得到 HTML。
+func sendLoginQRCode(ctx context.Context, client *ilink.Client, toUserID, content, contextToken string) error {
+	png, err := encodeQRPNG(content)
+	if err != nil {
+		return fmt.Errorf("生成二维码失败：%w", err)
+	}
+	return sendMediaData(ctx, client, toUserID, "wx-login-qrcode.png", "qrcode", png, "image/png", contextToken)
+}
+
+func encodeQRPNG(content string) ([]byte, error) {
+	code, err := qr.Encode(content, qr.M)
+	if err != nil {
+		return nil, err
+	}
+	return code.PNG(), nil
 }

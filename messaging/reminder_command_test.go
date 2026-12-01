@@ -206,6 +206,20 @@ func TestParseReminderIntentGuard(t *testing.T) {
 	if _, ok := parseReminderRequestAt("提醒我们明天9点开会", now); ok {
 		t.Fatal("提醒我们 should not be treated as 提醒我")
 	}
+	// “叫我/喊我”只有带时间线索才算提醒，否则是闲聊（回归：女仆那类角色扮演被误判）。
+	for _, text := range []string{
+		"你叫我主人吗，看来你想当我的小女仆",
+		"以后叫我姐姐",
+		"你喊我一声试试",
+	} {
+		if _, ok := parseReminderRequestAt(text, now); ok {
+			t.Fatalf("%q must not be claimed as a reminder", text)
+		}
+	}
+	// 带时间线索的“叫我”仍然有效。
+	if req, ok := parseReminderRequestAt("明天早上7点叫我起床", now); !ok || req.Content != "起床" {
+		t.Fatalf("timed 叫我 should stay a reminder: ok=%v req=%+v", ok, req)
+	}
 }
 
 func TestDirectReminderWithoutTargetRecordsFailure(t *testing.T) {
@@ -249,5 +263,32 @@ func TestParseReminderChineseNumbers(t *testing.T) {
 		if _, ok := parseReminderNumber(raw); ok {
 			t.Errorf("parseReminderNumber(%q) unexpectedly succeeded", raw)
 		}
+	}
+}
+
+func TestSlashReminderArg(t *testing.T) {
+	if arg, ok := slashReminderArg("/提醒 明天9点 交报告"); !ok || arg != "明天9点 交报告" {
+		t.Fatalf("arg = %q ok=%v", arg, ok)
+	}
+	if arg, ok := slashReminderArg("/remind 30分钟后 喝水"); !ok || arg != "30分钟后 喝水" {
+		t.Fatalf("arg = %q ok=%v", arg, ok)
+	}
+	if arg, ok := slashReminderArg("/提醒"); !ok || arg != "" {
+		t.Fatalf("bare command = %q ok=%v", arg, ok)
+	}
+	if _, ok := slashReminderArg("提醒我明天9点交报告"); ok {
+		t.Fatal("natural wording must not trigger the reminder command")
+	}
+}
+
+func TestReminderSlashTextReusesParser(t *testing.T) {
+	now := testReminderNow()
+	req, ok := parseReminderRequestAt(reminderSlashText("明天9点 交报告"), now)
+	if !ok || req.Err != "" || req.Content != "交报告" {
+		t.Fatalf("slash reminder parse = %+v ok=%v", req, ok)
+	}
+	req, ok = parseReminderRequestAt(reminderSlashText("每天下午5点写日报"), now)
+	if !ok || req.Err != "" || req.Schedule != "0 17 * * *" {
+		t.Fatalf("slash repeat parse = %+v ok=%v", req, ok)
 	}
 }

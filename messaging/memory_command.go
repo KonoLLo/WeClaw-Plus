@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
 func (h *Handler) handleMemoryCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) bool {
@@ -98,9 +99,27 @@ func (h *Handler) forgetMemoryByID(userID string, id int64) string {
 	return "已忘记第 " + strconv.FormatInt(id, 10) + " 条。\n\n" + entry.Text
 }
 
-func (h *Handler) memoryPromptFor(userID, query string) string {
+func (h *Handler) memoryPromptFor(userID, query string) (string, []int64) {
 	if h.memoryStore == nil {
-		return ""
+		return "", nil
 	}
-	return formatMemoryPrompt(h.memoryStore.List(userID), query)
+	entries := h.memoryStore.List(userID)
+	if h.oxyzSettings().Retell && h.usage != nil {
+		if traits, err := h.usage.GetMemoryTraits(h.AccountID(), userID); err == nil && len(traits) > 0 {
+			entries = applyRetoldText(entries, traits)
+		}
+	}
+	return formatMemoryPrompt(entries, query)
+}
+
+// applyRetoldText 让注入用“她现在的说法”，原文仍留在数据库里供复盘与纠错。
+func applyRetoldText(entries []MemoryEntry, traits map[int64]store.MemoryTraits) []MemoryEntry {
+	out := make([]MemoryEntry, 0, len(entries))
+	for _, entry := range entries {
+		if trait, ok := traits[entry.ID]; ok && trait.RetoldText != "" {
+			entry.Text = trait.RetoldText
+		}
+		out = append(out, entry)
+	}
+	return out
 }

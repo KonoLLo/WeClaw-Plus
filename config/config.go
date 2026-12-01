@@ -18,6 +18,7 @@ type Config struct {
 	DefaultAgent       string                   `json:"default_agent"`
 	APIAddr            string                   `json:"api_addr,omitempty"`
 	SaveDir            string                   `json:"save_dir,omitempty"`
+	Timezone           string                   `json:"timezone,omitempty"` // IANA timezone for time hints and reminders
 	AllowedUsers       []string                 `json:"allowed_users,omitempty"`
 	Agents             map[string]AgentConfig   `json:"agents"`
 	Heartbeat          HeartbeatConfig          `json:"heartbeat,omitempty"`
@@ -28,8 +29,45 @@ type Config struct {
 	Channel            ChannelConfig            `json:"channel,omitempty"`
 	ServerShell        ServerShellConfig        `json:"server_shell,omitempty"`
 	Vibe               VibeConfig               `json:"vibe,omitempty"`
+	Archive            ArchiveConfig            `json:"archive,omitempty"`
+	Memory             MemoryConfig             `json:"memory,omitempty"`
+	Reflection         ReflectionConfig         `json:"reflection,omitempty"`
+	Relation           RelationConfig           `json:"relation,omitempty"`
 	Office             OfficeConfig             `json:"office,omitempty"`
+	Storage            StorageConfig            `json:"storage,omitempty"`
+	OXYZ               OXYZConfig               `json:"oxyz,omitempty"`
+	Life               LifeConfig               `json:"life,omitempty"`
 	VideoUnderstanding VideoUnderstandingConfig `json:"video_understanding,omitempty"`
+}
+
+// LifeConfig controls the P0 life-base layer (schedule/body/current block).
+// New features default to on; only an explicit false disables it.
+type LifeConfig struct {
+	Enabled          *bool `json:"enabled,omitempty"`
+	MaxScheduleBlock int   `json:"max_schedule_blocks,omitempty"`
+}
+
+// OXYZConfig controls the companion (O/X/Y/Z) state layer. Everything is off
+// unless Enabled; the sub-switches default to true when Enabled.
+type OXYZConfig struct {
+	Enabled              *bool `json:"enabled,omitempty"`
+	Thought              *bool `json:"thought,omitempty"`                 // <thought>/<reply> 标签
+	ConsistencyCheck     *bool `json:"consistency_check,omitempty"`       // 事实一致性复验
+	Retell               *bool `json:"retell,omitempty"`                  // 夜间记忆重述（Enabled 时默认开）
+	Proactive            *bool `json:"proactive,omitempty"`               // 主动消息（Enabled 时默认开）
+	Expand               *bool `json:"expand,omitempty"`                  // 模糊指代检索扩写（Enabled 时默认开）
+	CrisisMode           *bool `json:"crisis_mode,omitempty"`             // 危机安抚前缀（未实现）
+	LegalGuard           *bool `json:"legal_guard,omitempty"`             // 法律红线（未实现）
+	SnapshotMaxRunes     int   `json:"snapshot_max_runes,omitempty"`      // 软目标，默认 300
+	SnapshotHardMaxRunes int   `json:"snapshot_hard_max_runes,omitempty"` // 硬上限，默认 480；超出才压缩软事实
+}
+
+// StorageConfig switches between the single-file database and the three-file
+// layout (core / memory / logs). Split mode requires a completed `db-split`
+// migration; see ADVANCED.md.
+type StorageConfig struct {
+	Split bool   `json:"split,omitempty"`
+	Dir   string `json:"dir,omitempty"`
 }
 
 // CurrentConfigVersion is the version written by this build.
@@ -62,6 +100,23 @@ type VibeConfig struct {
 	CleanupIntervalHours int    `json:"cleanup_interval_hours,omitempty"`
 }
 
+type ArchiveConfig struct {
+	Enabled *bool `json:"enabled,omitempty"` // nil = on
+}
+
+type MemoryConfig struct {
+	EvidenceGate *bool `json:"evidence_gate,omitempty"` // nil = on
+	MaxEntries   int   `json:"max_entries,omitempty"`   // 0 = default (1000)
+}
+
+type ReflectionConfig struct {
+	DailyTokenBudget int `json:"daily_token_budget,omitempty"` // 0 = 20000
+}
+
+type RelationConfig struct {
+	Enabled *bool `json:"enabled,omitempty"` // nil = on
+}
+
 type OfficeConfig struct {
 	Enabled        bool   `json:"enabled,omitempty"`
 	MaxFileMB      int    `json:"max_file_mb,omitempty"`
@@ -69,6 +124,7 @@ type OfficeConfig struct {
 	AllowDocmWrite bool   `json:"allow_docm_write,omitempty"`
 	VenvDir        string `json:"venv_dir,omitempty"`
 	Python         string `json:"python,omitempty"`
+	Worker         *bool  `json:"worker,omitempty"`
 }
 
 type VideoUnderstandingConfig struct {

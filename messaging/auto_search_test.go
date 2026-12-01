@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 )
@@ -194,5 +195,30 @@ func TestAutoSearchPromptSwallowsSearchErrors(t *testing.T) {
 	ag := &fakeCleanAgent{replies: []string{`{"search":true,"query":"测试"}`}}
 	if got := h.autoSearchPrompt(context.Background(), "u1", "这句话需要查点什么吗", ag); got != "" {
 		t.Fatalf("search errors must degrade quietly: %q", got)
+	}
+}
+
+func TestAutoSearchFailureCoolsDownTenMinutes(t *testing.T) {
+	searcher := &fakeSearcher{err: errors.New("dns timeout")}
+	h := &Handler{webSearch: searcher, autoSearch: true}
+	ag := &fakeCleanAgent{replies: []string{`{"search":true,"query":"测试"}`}}
+	if got := h.autoSearchPrompt(context.Background(), "u1", "这句话需要查点什么吗", ag); got != "" {
+		t.Fatalf("failed search must degrade quietly: %q", got)
+	}
+	if len(searcher.queries) != 1 || len(ag.prompts) != 1 {
+		t.Fatalf("first failure should have run router+search: %#v %#v", searcher.queries, ag.prompts)
+	}
+	// 冷却期内不再调 router，也不再打搜索。
+	if got := h.autoSearchPrompt(context.Background(), "u1", "再问一句需要联网的话", ag); got != "" {
+		t.Fatalf("cooling search must stay silent: %q", got)
+	}
+	if len(ag.prompts) != 1 || len(searcher.queries) != 1 {
+		t.Fatalf("cooling period must skip model and searcher: prompts=%d queries=%d", len(ag.prompts), len(searcher.queries))
+	}
+	if !h.searchCoolingAt(time.Now()) {
+		t.Fatal("failure should arm the cooldown")
+	}
+	if h.searchCoolingAt(time.Now().Add(autoSearchFailureCooldown + time.Second)) {
+		t.Fatal("cooldown should expire")
 	}
 }

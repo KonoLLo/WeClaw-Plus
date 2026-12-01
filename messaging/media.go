@@ -121,7 +121,7 @@ func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName
 		contextToken = token
 	}
 
-	cdnMediaType, itemType := classifyMedia(contentType, source)
+	cdnMediaType, itemType := classifyMedia(contentType, source, data)
 
 	log.Printf("[media] uploading %s (%s, %d bytes) for %s", source, contentType, len(data), toUserID)
 
@@ -238,7 +238,7 @@ func downloadFile(ctx context.Context, rawURL string) ([]byte, string, error) {
 	return data, contentType, nil
 }
 
-func classifyMedia(contentType, url string) (cdnMediaType int, itemType int) {
+func classifyMedia(contentType, url string, data []byte) (cdnMediaType int, itemType int) {
 	ct := strings.ToLower(contentType)
 
 	if strings.HasPrefix(ct, "image/") || isImageExt(url) {
@@ -246,6 +246,13 @@ func classifyMedia(contentType, url string) (cdnMediaType int, itemType int) {
 	}
 	if strings.HasPrefix(ct, "video/") || isVideoExt(url) {
 		return ilink.CDNMediaTypeVideo, ilink.ItemTypeVideo
+	}
+	// 上游常把图片标成 application/octet-stream 且 URL 无扩展名（如 iLink 二维码），
+	// 按文件头兜底识别，避免二维码被当成文件发出去。
+	if len(data) > 0 {
+		if sniffed := http.DetectContentType(data); strings.HasPrefix(sniffed, "image/") {
+			return ilink.CDNMediaTypeImage, ilink.ItemTypeImage
+		}
 	}
 	return ilink.CDNMediaTypeFile, ilink.ItemTypeFile
 }

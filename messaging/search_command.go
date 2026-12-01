@@ -16,12 +16,6 @@ const searchDeadline = 90 * time.Second
 
 var searchCmdPrefixes = []string{"/搜", "/search"}
 
-// 只用明确的"要联网查"措辞；"查查这个方案"这类闲聊不在此列。
-var searchTriggers = []string{
-	"搜一下", "搜一搜", "搜索一下", "搜索", "帮我搜", "帮我查", "查一下",
-	"search for", "look up",
-}
-
 // detectSearchRequest reports whether this message asks for a web search and
 // returns the query with the trigger wording removed.
 func detectSearchRequest(text string) (string, bool) {
@@ -44,22 +38,7 @@ func detectSearchRequest(text string) (string, bool) {
 			return cleanPrompt(t[len(lp):]), true
 		}
 	}
-	if len([]rune(t)) > 120 {
-		return "", false
-	}
-	lower := strings.ToLower(t)
-	for _, tr := range searchTriggers {
-		if i := strings.Index(lower, tr); i >= 0 {
-			rest := strings.TrimPrefix(cleanPrompt(t[i+len(tr):]), "一下")
-			rest = cleanPrompt(rest)
-			if rest == "" {
-				rest = cleanPrompt(t[:i])
-			}
-			if rest != "" {
-				return rest, true
-			}
-		}
-	}
+	// 命令只认 /搜、/search；自然语交给聊天模型。
 	return "", false
 }
 

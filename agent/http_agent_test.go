@@ -469,3 +469,47 @@ func assertContentPartType(t *testing.T, raw any, wantType, wantPayload, wantVal
 		t.Fatalf("media payload = %#v, want URL %q", payload, wantValue)
 	}
 }
+
+func TestEmptyReplyInToolLoopRetriedOnce(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 1 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":""},"finish_reason":""}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"这次接上了"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	ag := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test", Shell: NewServerShell(0, 0)})
+	reply, err := ag.completeWithToolsLimit(context.Background(), "u1", []ChatMessage{{Role: "user", Content: "test"}}, 3)
+	if err != nil || reply != "这次接上了" {
+		t.Fatalf("reply=%q err=%v calls=%d", reply, err, calls)
+	}
+	if calls != 2 {
+		t.Fatalf("calls=%d, want 2", calls)
+	}
+}
+
+func TestEmptyRepliesRecoveredOnThirdAttempt(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		if calls < 3 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":""},"finish_reason":""}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"第三次终于有内容了"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	ag := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test", Shell: NewServerShell(0, 0)})
+	reply, err := ag.completeWithToolsLimit(context.Background(), "u1", []ChatMessage{{Role: "user", Content: "test"}}, 3)
+	if err != nil || reply != "第三次终于有内容了" {
+		t.Fatalf("reply=%q err=%v calls=%d", reply, err, calls)
+	}
+	if calls != 3 {
+		t.Fatalf("calls=%d, want 3", calls)
+	}
+}

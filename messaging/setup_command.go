@@ -38,14 +38,19 @@ const (
 	setupStepEndpoint
 	setupStepKey
 	setupStepModel
+	setupStepOrigin
+	setupStepOriginConfirm
 )
 
 type setupDraft struct {
-	step       int
-	providerID string
-	endpoint   string
-	models     []provider.Model
-	expires    time.Time
+	step          int
+	providerID    string
+	endpoint      string
+	models        []provider.Model
+	originRaw     string
+	origin        store.AgentOrigin
+	originSummary string
+	expires       time.Time
 }
 
 func (h *Handler) SetAccountSetup(setup *AccountSetup) {
@@ -223,6 +228,23 @@ func (h *Handler) advanceSetup(ctx context.Context, client *ilink.Client, msg il
 	case setupStepModel:
 		h.finishSetup(ctx, client, msg, userID, setup, draft, text, clientID)
 		return
+	case setupStepOrigin:
+		h.captureOrigin(ctx, client, msg, userID, draft, text, clientID)
+		return
+	case setupStepOriginConfirm:
+		if isOriginConfirm(text) {
+			if err := h.saveOrigin(userID, draft.origin); err != nil {
+				h.sendSetup(ctx, client, msg, "保存角色设定失败："+err.Error(), clientID)
+				return
+			}
+			h.setupDrafts.Delete(userID)
+			h.sendSetup(ctx, client, msg, "角色设定已保存。现在可以直接聊天，她会记得自己是谁。", clientID)
+			return
+		}
+		// 用户继续补充：合并原话重新提取。
+		draft.originRaw = strings.TrimSpace(draft.originRaw + "\n" + text)
+		h.captureOrigin(ctx, client, msg, userID, draft, draft.originRaw, clientID)
+		return
 	}
 	h.setupDrafts.Delete(userID)
 }
@@ -329,9 +351,22 @@ func (h *Handler) finishSetup(ctx context.Context, client *ilink.Client, msg ili
 		h.sendSetup(ctx, client, msg, "设置默认服务商失败："+err.Error(), clientID)
 		return
 	}
-	h.setupDrafts.Delete(userID)
 	h.SetDefaultName(draft.providerID)
 	h.notifySetupChanged(setup)
+	if h.oxyzSettings().Enabled && h.usage != nil {
+		if _, ok, _ := h.usage.GetAgentOrigin(setup.AccountID, userID); !ok {
+			draft.step = setupStepOrigin
+			draft.models = nil
+			h.saveSetupDraft(userID, draft)
+			h.sendSetup(ctx, client, msg, `配置完成。
+
+最后花 10 秒告诉我她是谁：种族/性格/称呼/雷区/底线，比如“鲸鱼娘，嘴硬心软，怕缺水，绝不提分手”。
+
+回复 /跳过 可以以后再设。`, clientID)
+			return
+		}
+	}
+	h.setupDrafts.Delete(userID)
 	entryName := draft.providerID
 	if entry, ok := setup.Catalog.Lookup(draft.providerID); ok {
 		entryName = entry.DisplayName

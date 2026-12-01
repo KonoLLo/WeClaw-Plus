@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
@@ -70,8 +71,36 @@ func backupDatabase() (string, error) {
 	} else if err != nil {
 		return "", err
 	}
-	backupPath := filepath.Join(filepath.Dir(dbPath), fmt.Sprintf("weclaw-%s.db", time.Now().Format("20060102-150405")))
-	return backupPath, backupDatabaseTo(dbPath, backupPath)
+	stamp := time.Now().Format("20060102-150405")
+	layout := store.Layout{Split: false, Core: dbPath, Memory: dbPath, Logs: dbPath}
+	if cfg, loadErr := config.Load(); loadErr == nil {
+		if resolved, splitErr := store.SplitPaths(cfg.Storage.Split, cfg.Storage.Dir, dbPath); splitErr == nil {
+			layout = resolved
+		}
+	}
+	if !layout.Split {
+		backupPath := filepath.Join(filepath.Dir(dbPath), fmt.Sprintf("weclaw-%s.db", stamp))
+		return backupPath, backupDatabaseTo(dbPath, backupPath)
+	}
+	// 拆库模式：三个文件各自 VACUUM INTO 一份快照，文件名带用途后缀。
+	dir := filepath.Dir(dbPath)
+	coreBackup := filepath.Join(dir, fmt.Sprintf("weclaw-%s.db", stamp))
+	files := []struct{ src, dst string }{
+		{layout.Core, coreBackup},
+		{layout.Memory, filepath.Join(dir, fmt.Sprintf("weclaw-%s.memory.db", stamp))},
+		{layout.Logs, filepath.Join(dir, fmt.Sprintf("weclaw-%s.logs.db", stamp))},
+	}
+	for _, item := range files {
+		if _, err := os.Stat(item.src); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		if err := backupDatabaseTo(item.src, item.dst); err != nil {
+			return "", fmt.Errorf("备份 %s 失败：%w", item.src, err)
+		}
+	}
+	return coreBackup, nil
 }
 
 func restoreDatabase(backupPath, dbPath string) error {
@@ -149,7 +178,35 @@ func restoreDatabase(backupPath, dbPath string) error {
 		rollback()
 		return fmt.Errorf("替换数据库失败：%w", err)
 	}
+	restoreSplitSiblings(backupPath, dbPath)
 	return nil
+}
+
+// restoreSplitSiblings 在拆库模式下把 .memory.db/.logs.db 快照一并恢复。
+// 单文件模式没有同名文件，函数直接返回。
+func restoreSplitSiblings(backupPath, dbPath string) {
+	cfg, err := config.Load()
+	if err != nil {
+		return
+	}
+	layout, err := store.SplitPaths(cfg.Storage.Split, cfg.Storage.Dir, dbPath)
+	if err != nil || !layout.Split {
+		return
+	}
+	base := strings.TrimSuffix(backupPath, ".db")
+	for _, item := range []struct{ from, to string }{
+		{base + ".memory.db", layout.Memory},
+		{base + ".logs.db", layout.Logs},
+	} {
+		data, err := os.ReadFile(item.from)
+		if err != nil {
+			continue
+		}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Remove(item.to + suffix)
+		}
+		_ = os.WriteFile(item.to, data, 0o600)
+	}
 }
 
 func backupDatabaseTo(dbPath, backupPath string) error {

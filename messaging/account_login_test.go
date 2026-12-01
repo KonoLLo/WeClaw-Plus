@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
 func TestAccountLoginReservationIsSingleFlight(t *testing.T) {
@@ -41,5 +43,18 @@ func TestAccountLoginFetchFailureDoesNotReserve(t *testing.T) {
 	}
 	if h.accountLogin != nil {
 		t.Fatal("failed fetch must not leave a pending login")
+	}
+}
+
+func TestEncodeQRPNGProducesImage(t *testing.T) {
+	png, err := encodeQRPNG("https://liteapp.weixin.qq.com/q/abc?qrcode=def&bot_type=3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(png) < 200 || string(png[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("not a png: %d bytes", len(png))
+	}
+	if _, item := classifyMedia("application/octet-stream", "https://cdn/x", png); item != ilink.ItemTypeImage {
+		t.Fatal("encoded qr must classify as image")
 	}
 }

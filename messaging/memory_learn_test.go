@@ -200,7 +200,7 @@ func TestFormatMemoryPromptKeepsPreferencesAndRelevantWork(t *testing.T) {
 		})
 	}
 
-	got := formatMemoryPrompt(entries, "微信机器人怎么调试")
+	got, _ := formatMemoryPrompt(entries, "微信机器人怎么调试")
 	if !strings.Contains(got, "喜欢简短直接的回答") {
 		t.Fatalf("preference missing from prompt: %q", got)
 	}
@@ -214,9 +214,12 @@ func TestFormatMemoryPromptKeepsPreferencesAndRelevantWork(t *testing.T) {
 		t.Fatalf("prompt too long: %d runes", utf8.RuneCountInString(got))
 	}
 
-	unrelated := formatMemoryPrompt(entries, "写一个快速排序函数")
+	unrelated, _ := formatMemoryPrompt(entries, "写一个快速排序函数")
 	if !strings.Contains(unrelated, "喜欢简短直接的回答") {
 		t.Fatalf("preference should always be injected: %q", unrelated)
+	}
+	if strings.Contains(unrelated, "微信 AI 机器人") || strings.Contains(unrelated, "爬山") {
+		t.Fatalf("unrelated notes must not be injected: %q", unrelated)
 	}
 }
 
@@ -226,7 +229,7 @@ func TestFormatMemoryListMarksAutoEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	list := formatMemoryList(store.List(scopedU1), 1)
-	if !strings.Contains(list, "[自动]") || !strings.Contains(list, "/忘记") {
+	if !strings.Contains(list, "[偏好]") || !strings.Contains(list, "/忘记") {
 		t.Fatalf("auto marker missing: %q", list)
 	}
 }
@@ -350,5 +353,18 @@ func TestMaybeLearnFromMessageEndToEnd(t *testing.T) {
 	promptMu.Unlock()
 	if !strings.Contains(prompt, "长期记忆整理器") || !strings.Contains(prompt, "我在做一个微信机器人项目") {
 		t.Fatalf("unexpected extraction prompt: %q", prompt)
+	}
+}
+
+func TestNormalizeEmotionTag(t *testing.T) {
+	cases := map[string]string{
+		"委屈": "委屈", "开心": "开心", "愤怒": "愤怒", "平静": "平静", "焦虑": "焦虑", "难过": "难过",
+		"有点失落": "委屈", "很生气": "愤怒", "特别紧张": "焦虑", "想哭": "难过",
+		"": "", "neutral": "",
+	}
+	for raw, want := range cases {
+		if got := normalizeEmotionTag(raw); got != want {
+			t.Errorf("normalizeEmotionTag(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }

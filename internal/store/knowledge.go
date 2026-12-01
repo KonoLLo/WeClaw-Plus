@@ -35,7 +35,7 @@ func (d *DB) CreateDocument(document Document, chunks []KnowledgeChunk) error {
 	if err != nil {
 		return err
 	}
-	tx, err := d.db.Begin()
+	tx, err := d.memDB().Begin()
 	if err != nil {
 		return fmt.Errorf("开始知识库事务失败：%w", err)
 	}
@@ -73,7 +73,7 @@ func (d *DB) ListDocuments(userID string, limit int) ([]Document, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := d.db.Query(`SELECT id, user_id, name, source_path, size_bytes, created_at
+	rows, err := d.memDB().Query(`SELECT id, user_id, name, source_path, size_bytes, created_at
 		FROM kb_documents WHERE account_id=? AND user_id=? ORDER BY created_at DESC LIMIT ?`, accountID, userID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("读取资料列表失败：%w", err)
@@ -99,7 +99,7 @@ func (d *DB) CountDocuments(userID string) (int, error) {
 		return 0, err
 	}
 	var count int
-	err = d.db.QueryRow(`SELECT COUNT(*) FROM kb_documents WHERE account_id=? AND user_id=?`, accountID, userID).Scan(&count)
+	err = d.memDB().QueryRow(`SELECT COUNT(*) FROM kb_documents WHERE account_id=? AND user_id=?`, accountID, userID).Scan(&count)
 	return count, err
 }
 
@@ -108,7 +108,7 @@ func (d *DB) DeleteDocument(userID, id string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := d.db.Begin()
+	tx, err := d.memDB().Begin()
 	if err != nil {
 		return fmt.Errorf("开始删除资料事务失败：%w", err)
 	}
@@ -136,13 +136,13 @@ func (d *DB) SearchChunks(userID, query string, limit int) ([]SearchHit, error) 
 	}
 	var rows *sql.Rows
 	if utf8.RuneCountInString(query) < 3 {
-		rows, err = d.db.Query(`SELECT d.id, d.name, f.chunk_index, f.content
+		rows, err = d.memDB().Query(`SELECT d.id, d.name, f.chunk_index, f.content
 			FROM kb_chunks_fts f JOIN kb_documents d ON d.id=f.document_id
 			WHERE f.account_id=? AND f.user_id=? AND d.account_id=? AND instr(f.content, ?)>0
 			ORDER BY f.chunk_index LIMIT ?`, accountID, userID, accountID, query, limit)
 	} else {
 		quoted := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
-		rows, err = d.db.Query(`SELECT d.id, d.name, f.chunk_index, f.content, bm25(kb_chunks_fts)
+		rows, err = d.memDB().Query(`SELECT d.id, d.name, f.chunk_index, f.content, bm25(kb_chunks_fts)
 			FROM kb_chunks_fts f JOIN kb_documents d ON d.id=f.document_id
 			WHERE f.account_id=? AND f.user_id=? AND d.account_id=? AND kb_chunks_fts MATCH ?
 			ORDER BY bm25(kb_chunks_fts) LIMIT ?`, accountID, userID, accountID, quoted, limit)

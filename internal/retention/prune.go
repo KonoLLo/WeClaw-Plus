@@ -18,6 +18,11 @@ const (
 	DatabaseMaxAge = 30 * 24 * time.Hour
 	// BinaryBackups is the maximum number of timestamped binary backups retained.
 	BinaryBackups = 3
+	// DeploymentBackups is the maximum number of timestamped deployment backup
+	// directories retained by PruneDeploymentBackups.
+	DeploymentBackups = 3
+	// DeploymentMaxAge is the maximum filename-timestamp age of a deployment backup.
+	DeploymentMaxAge = 30 * 24 * time.Hour
 	// FailedMaxAge is how long failed-restore artifacts are retained.
 	FailedMaxAge = 7 * 24 * time.Hour
 
@@ -25,9 +30,10 @@ const (
 )
 
 var (
-	databaseBackupPattern = regexp.MustCompile(`^weclaw-[0-9]{8}-[0-9]{6}\.db$`)
-	binaryBackupPattern   = regexp.MustCompile(`^.+\.bak-[0-9]{8}-[0-9]{6}$`)
-	failedPattern         = regexp.MustCompile(`^.+\.failed-[0-9]{8}-[0-9]{6}(?:\.[0-9]{1,9})?$`)
+	deploymentBackupPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}$`)
+	databaseBackupPattern   = regexp.MustCompile(`^weclaw-[0-9]{8}-[0-9]{6}\.db$`)
+	binaryBackupPattern     = regexp.MustCompile(`^.+\.bak-[0-9]{8}-[0-9]{6}$`)
+	failedPattern           = regexp.MustCompile(`^.+\.failed-[0-9]{8}-[0-9]{6}(?:\.[0-9]{1,9})?$`)
 )
 
 type backupCandidate struct {
@@ -170,4 +176,51 @@ func removeStateSidecar(path string) error {
 		return fmt.Errorf("retention: remove state sidecar %q: %w", path, err)
 	}
 	return nil
+}
+
+// PruneDeploymentBackups removes timestamped deployment backup directories under
+// root, keeping the newest DeploymentBackups and nothing older than DeploymentMaxAge.
+// Only directories named exactly YYYYMMDD-HHMMSS are considered; labeled backups
+// such as pre-split-... are left untouched. A missing root is not an error.
+func PruneDeploymentBackups(root string) (int, error) {
+	return pruneDeploymentBackupsAt(root, time.Now())
+}
+
+func pruneDeploymentBackupsAt(root string, now time.Time) (int, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("retention: read deployment backup directory %q: %w", root, err)
+	}
+	var candidates []backupCandidate
+	var errs []error
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !deploymentBackupPattern.MatchString(name) {
+			continue
+		}
+		at, err := time.ParseInLocation(backupStampLayout, name, time.Local)
+		if err != nil {
+			continue
+		}
+		candidates = append(candidates, backupCandidate{path: filepath.Join(root, name), name: name, at: at})
+	}
+	sortNewestFirst(candidates)
+	deleted := 0
+	for i, candidate := range candidates {
+		if i < DeploymentBackups && now.Sub(candidate.at) <= DeploymentMaxAge {
+			continue
+		}
+		if err := os.RemoveAll(candidate.path); err != nil {
+			errs = append(errs, fmt.Errorf("retention: remove deployment backup %q: %w", candidate.path, err))
+			continue
+		}
+		deleted++
+	}
+	return deleted, errors.Join(errs...)
 }

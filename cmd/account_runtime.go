@@ -63,6 +63,16 @@ func newRuntimeManager(services accountRuntimeServices) *runtimeManager {
 	return &runtimeManager{services: services, items: make(map[int64]*boundRuntime)}
 }
 
+// Get returns the running runtime for one account (nil when not started).
+func (m *runtimeManager) Get(accountID int64) *boundRuntime {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.items[accountID]
+}
+
 func (m *runtimeManager) Start(parent context.Context, account store.Account) (*boundRuntime, error) {
 	m.mu.Lock()
 	if item := m.items[account.ID]; item != nil {
@@ -127,6 +137,8 @@ func (m *runtimeManager) newHandler(account store.Account) *messaging.Handler {
 		handler.SetTaskCenter(m.services.taskCenter)
 		handler.SetCheckpointManager(m.services.checkpoints)
 		handler.SetUsageStore(m.services.db)
+		handler.SetSessionStore(m.services.db)
+		handler.SetOXYZConfig(m.services.cfg.OXYZ)
 		handler.SetKnowledgeManager(m.services.knowledge)
 		handler.SetArtifactManager(m.services.artifacts)
 	}

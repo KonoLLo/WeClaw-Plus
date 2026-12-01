@@ -1,0 +1,399 @@
+package messaging
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/store"
+)
+
+// saveLifePlan 把同一次 z_plan 输出里的 profile/schedule 落到生活表；
+// 失败只记日志，不影响原有 z_plan 的状态与事件。
+func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanOutput, now time.Time) error {
+	if db == nil {
+		return nil
+	}
+	lock := lifeLock(accountID, userID)
+	lock.Lock()
+	defer lock.Unlock()
+	existing, hasProfile, _ := db.GetLifeProfile(accountID, userID)
+	profile := existing
+	if !hasProfile {
+		profile = store.LifeProfile{WorldKind: "custom", WealthState: "comfortable", Payday: 5, IncomeLevel: "medium"}
+	}
+	changed := false
+	if out := plan.Profile; out != nil {
+		if strings.TrimSpace(out.WorldKind) != "" {
+			profile.WorldKind = strings.TrimSpace(out.WorldKind)
+			changed = true
+		}
+		if len(out.Roles) > 0 {
+			profile.RolesJSON = marshalLifeJSON(out.Roles, profile.RolesJSON)
+			changed = true
+		}
+		if len(out.Resources) > 0 {
+			profile.ResourcesJSON = marshalLifeJSON(out.Resources, profile.ResourcesJSON)
+			changed = true
+		}
+		if len(out.Needs) > 0 {
+			profile.NeedsJSON = marshalLifeJSON(out.Needs, profile.NeedsJSON)
+			changed = true
+		}
+		if strings.TrimSpace(out.RoutineHints) != "" {
+			profile.RoutineHints = truncateRunes(strings.TrimSpace(out.RoutineHints), 80)
+			changed = true
+		}
+	}
+	if profile.WorldKind == "" {
+		profile.WorldKind = "custom"
+		changed = true
+	}
+	if profile.WealthState == "" {
+		profile.WealthState = "comfortable"
+		changed = true
+	}
+	if profile.Payday < 1 || profile.Payday > 31 {
+		profile.Payday = 15
+		changed = true
+	}
+	if profile.IncomeLevel == "" {
+		profile.IncomeLevel = "medium"
+		changed = true
+	}
+	needs := make(map[string]bool)
+	if out := plan.Profile; out != nil {
+		for key, allowed := range out.Needs {
+			needs[key] = allowed
+		}
+	}
+	if len(needs) == 0 && strings.TrimSpace(profile.NeedsJSON) != "" {
+		_ = json.Unmarshal([]byte(profile.NeedsJSON), &needs)
+	}
+	blocks := normalizeLifeSchedule(plan.Schedule, 16, needs)
+	if len(blocks) > 0 {
+		if err := db.ReplaceLifeSchedule(accountID, userID, day, blocks); err != nil {
+			return fmt.Errorf("保存日程失败：%w", err)
+		}
+		changed = true
+	}
+	oldTies, _ := db.ListLifeSocialTies(accountID, userID)
+	ties := mergeLifeSocialTies(oldTies, normalizeLifeSocialTies(plan.SocialTies, now), now)
+	if len(ties) > 0 || len(oldTies) > 0 {
+		if err := db.ReplaceLifeSocialTies(accountID, userID, ties); err != nil {
+			return fmt.Errorf("保存社会关系失败：%w", err)
+		}
+		changed = true
+	}
+	oldFacts, _ := db.ListLifePrivateFacts(accountID, userID)
+	facts := mergeLifePrivateFacts(oldFacts, normalizeLifePrivateFacts(plan.PrivateFacts), normalizeLifeResolved(plan.PrivateResolved), now)
+	if len(facts) > 0 || len(oldFacts) > 0 {
+		if err := db.ReplaceLifePrivateFacts(accountID, userID, facts); err != nil {
+			return fmt.Errorf("保存隐私事实失败：%w", err)
+		}
+		changed = true
+	}
+	if changed {
+		return db.SaveLifeProfile(accountID, userID, profile)
+	}
+	return nil
+}
+
+func normalizeLifeSocialTies(items []lifeSocialTieOutput, now time.Time) []store.LifeSocialTie {
+	var ties []store.LifeSocialTie
+	for _, item := range items {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		closeness := item.Closeness
+		if closeness < 0 {
+			closeness = 0
+		}
+		if closeness > 100 {
+			closeness = 100
+		}
+		ties = append(ties, store.LifeSocialTie{
+			Name: name, Role: strings.TrimSpace(item.Role), Closeness: closeness,
+			Obligation:   truncateRunes(strings.TrimSpace(item.Obligation), 60),
+			ObligationAt: parseLifeObligationAt(item.ObligationAt, now),
+			Visibility:   normalizeLifeVisibility(item.Visibility),
+		})
+		if len(ties) >= 3 {
+			break
+		}
+	}
+	return ties
+}
+
+func parseLifeObligationAt(raw string, now time.Time) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{"2006-01-02 15:04", time.RFC3339} {
+		if at, err := time.ParseInLocation(layout, raw, now.Location()); err == nil {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
+func normalizeLifeResolved(items []string) map[string]bool {
+	resolved := make(map[string]bool)
+	for _, item := range items {
+		if text := strings.TrimSpace(item); text != "" {
+			resolved[text] = true
+		}
+	}
+	return resolved
+}
+
+func normalizeLifePrivateFacts(items []lifePrivateFactOutput) []store.LifePrivateFact {
+	var facts []store.LifePrivateFact
+	for _, item := range items {
+		text := strings.TrimSpace(item.Text)
+		if text == "" {
+			continue
+		}
+		facts = append(facts, store.LifePrivateFact{
+			Text: truncateRunes(text, 80), Visibility: normalizeLifeVisibility(item.Visibility),
+		})
+		if len(facts) >= 5 {
+			break
+		}
+	}
+	return facts
+}
+
+func normalizeLifeVisibility(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "public", "familiar", "close", "secret":
+		return strings.ToLower(strings.TrimSpace(value))
+	default:
+		return "public"
+	}
+}
+
+func marshalLifeJSON(value any, fallback string) string {
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw) == 0 {
+		return fallback
+	}
+	return string(raw)
+}
+
+// normalizeLifeSchedule 只做结构与时间校验：不假设 kind 语义，跨午夜自动拆分，
+// 重叠/非法时间直接丢弃，最多 max 块。
+func normalizeLifeSchedule(items []lifeBlockOutput, max int, needs map[string]bool) []store.LifeBlock {
+	if max <= 0 {
+		max = 16
+	}
+	var blocks []store.LifeBlock
+	for _, item := range items {
+		if item.Need != "" && needs != nil {
+			if allowed, ok := needs[item.Need]; ok && !allowed {
+				continue
+			}
+		}
+		start, err := parseLifeClock(item.Start)
+		if err != nil {
+			continue
+		}
+		end, err := parseLifeClock(item.End)
+		if err != nil || start == end {
+			continue
+		}
+		title := strings.TrimSpace(item.Title)
+		if title == "" {
+			title = strings.TrimSpace(item.Kind)
+		}
+		if title == "" {
+			continue
+		}
+		cost := item.EnergyCost
+		if cost < -20 {
+			cost = -20
+		}
+		if cost > 40 {
+			cost = 40
+		}
+		if end < start {
+			// 23:00–01:00：拆成当天尾段与次日凌晨段。
+			blocks = append(blocks, store.LifeBlock{
+				StartMin: start, EndMin: 24 * 60, Kind: item.Kind, Need: item.Need, Title: title,
+				Location: item.Location, EnergyCost: cost, Visibility: "public",
+			})
+			if end > 0 {
+				blocks = append(blocks, store.LifeBlock{
+					StartMin: 0, EndMin: end, Kind: item.Kind, Need: item.Need, Title: title,
+					Location: item.Location, EnergyCost: cost, Visibility: "public",
+				})
+			}
+			continue
+		}
+		blocks = append(blocks, store.LifeBlock{
+			StartMin: start, EndMin: end, Kind: item.Kind, Need: item.Need, Title: title,
+			Location: item.Location, EnergyCost: cost, Visibility: "public",
+		})
+	}
+	sort.SliceStable(blocks, func(i, j int) bool { return blocks[i].StartMin < blocks[j].StartMin })
+	var out []store.LifeBlock
+	lastEnd := -1
+	for _, block := range blocks {
+		if block.StartMin < lastEnd {
+			continue
+		}
+		block.BlockID = len(out) + 1
+		out = append(out, block)
+		lastEnd = block.EndMin
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
+func parseLifeClock(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	parts := strings.Split(raw, ":")
+	if len(parts) != 2 {
+		return 0, fmt.Errorf("时间格式错误：%s", raw)
+	}
+	hour, err := atoiLife(parts[0])
+	if err != nil || hour < 0 || hour > 24 {
+		return 0, fmt.Errorf("小时错误：%s", raw)
+	}
+	minute, err := atoiLife(parts[1])
+	if err != nil || minute < 0 || minute > 59 {
+		return 0, fmt.Errorf("分钟错误：%s", raw)
+	}
+	if hour == 24 && minute != 0 {
+		return 0, fmt.Errorf("24 点只能写 24:00")
+	}
+	return hour*60 + minute, nil
+}
+
+func atoiLife(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, fmt.Errorf("空数字")
+	}
+	n := 0
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("不是数字：%s", raw)
+		}
+		n = n*10 + int(r-'0')
+		if n > 100000 {
+			return 0, fmt.Errorf("数字过大")
+		}
+	}
+	return n, nil
+}
+
+// mergeLifeSocialTies 保留 7 天内模型漏掉的旧关系，避免一晚抽风就“失忆”；
+// 新关系覆盖同名旧关系，最多保留 3 个。
+func mergeLifeSocialTies(oldTies, newTies []store.LifeSocialTie, now time.Time) []store.LifeSocialTie {
+	seen := make(map[string]bool)
+	var out []store.LifeSocialTie
+	for _, tie := range newTies {
+		key := strings.ToLower(strings.TrimSpace(tie.Name))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		tie.UpdatedAt = now
+		out = append(out, tie)
+	}
+	for _, tie := range oldTies {
+		key := strings.ToLower(strings.TrimSpace(tie.Name))
+		if key == "" || seen[key] {
+			continue
+		}
+		if now.Sub(tie.UpdatedAt) <= 7*24*time.Hour {
+			out = append(out, tie)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	if len(out) > 3 {
+		out = out[:3]
+	}
+	return out
+}
+
+// mergeLifePrivateFacts 保留 7 天内模型漏掉的旧心事；secret 同时最多 1 条，
+// 旧 secret 优先，避免模型每晚不断造新秘密。
+func mergeLifePrivateFacts(oldFacts, newFacts []store.LifePrivateFact, resolved map[string]bool, now time.Time) []store.LifePrivateFact {
+	oldByText := make(map[string]store.LifePrivateFact, len(oldFacts))
+	oldSecret := false
+	for _, fact := range oldFacts {
+		key := strings.TrimSpace(fact.Text)
+		if key != "" && !resolved[key] {
+			oldByText[key] = fact
+			if fact.Visibility == "secret" && !lifeFactExpired(fact.ExpiresDay, now) &&
+				now.Sub(fact.CreatedAt) <= 7*24*time.Hour {
+				oldSecret = true
+			}
+		}
+	}
+	seen := make(map[string]bool)
+	secretCount := 0
+	var out []store.LifePrivateFact
+	add := func(fact store.LifePrivateFact) {
+		key := strings.TrimSpace(fact.Text)
+		if key == "" || seen[key] || lifeFactExpired(fact.ExpiresDay, now) {
+			return
+		}
+		if fact.Visibility == "secret" {
+			if secretCount > 0 || (oldSecret && oldByText[key].Text == "") {
+				return
+			}
+			secretCount++
+		}
+		seen[key] = true
+		out = append(out, fact)
+	}
+	for _, fact := range newFacts {
+		if resolved[strings.TrimSpace(fact.Text)] {
+			continue
+		}
+		if old, ok := oldByText[strings.TrimSpace(fact.Text)]; ok {
+			fact.CreatedAt = old.CreatedAt
+		} else if fact.CreatedAt.IsZero() {
+			fact.CreatedAt = now
+		}
+		// 旧 secret 已存在时，不接受新的 secret 文本。
+		if fact.Visibility == "secret" && oldSecret {
+			continue
+		}
+		add(fact)
+	}
+	for _, fact := range oldFacts {
+		if resolved[strings.TrimSpace(fact.Text)] {
+			continue
+		}
+		if now.Sub(fact.CreatedAt) <= 7*24*time.Hour {
+			add(fact)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > 5 {
+		out = out[:5]
+	}
+	return out
+}
+
+func lifeFactExpired(expiresDay string, now time.Time) bool {
+	expiresDay = strings.TrimSpace(expiresDay)
+	if expiresDay == "" {
+		return false
+	}
+	day, err := time.ParseInLocation("2006-01-02", expiresDay, now.Location())
+	if err != nil {
+		return false
+	}
+	return now.After(day.AddDate(0, 0, 1))
+}

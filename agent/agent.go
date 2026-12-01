@@ -94,6 +94,14 @@ type Agent interface {
 	SetCwd(cwd string)
 }
 
+// HistorySnapshotter exposes the in-memory conversation so the bridge can
+// persist sessions and rebuild the short-term context after /resume or a
+// restart.
+type HistorySnapshotter interface {
+	SnapshotHistory(conversationID string) []ChatMessage
+	RestoreHistory(conversationID string, messages []ChatMessage)
+}
+
 // CleanChatter answers one-off prompts without persona or history. Internal
 // jobs (search summaries) use it to avoid slow role-play turns.
 type CleanChatter interface {

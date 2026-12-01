@@ -8,6 +8,7 @@ import (
 
 var commandOutputHeading = regexp.MustCompile(`(?m)^\s*(?:[-*+]\s*)?(?:\*\*|__)?(?:执行命令|命令输出|执行结果)(?:\*\*|__)?\s*[:：]?\s*$`)
 var shellPromptLine = regexp.MustCompile(`(?m)^\s*\$\s+\S+`)
+var fencedBlockMarker = regexp.MustCompile("(?m)^[ \t]*```")
 var testSuccessClaim = regexp.MustCompile(`(?i)(测试(?:已)?(?:全部)?通过|构建成功|test(s)? passed|build succeeded)`)
 var testFailureClaim = regexp.MustCompile(`(?i)(测试失败|构建失败|test(s)? failed|build failed)`)
 
@@ -130,6 +131,36 @@ func (r ToolExecutionReport) shellStats() ToolStats {
 
 func ValidateToolReply(reply string, report ToolExecutionReport) (string, bool) {
 	return validateExecutionReply(reply, report.shellStats(), commandOutputHeading.MatchString(reply) || shellPromptLine.MatchString(reply), "服务器命令")
+}
+
+// EnsureOpsHeadings 在真实执行过 server_shell、模型又给了“命令块+输出块”却漏写标题时，
+// 按块顺序确定性地补上「执行命令 / 输出结果」；不增删任何内容，也不处理只有单个块的回复。
+func EnsureOpsHeadings(reply string, report ToolExecutionReport) string {
+	if report.ForTool("server_shell").Executed == 0 {
+		return reply
+	}
+	if commandOutputHeading.MatchString(reply) || shellPromptLine.MatchString(reply) {
+		return reply
+	}
+	marks := fencedBlockMarker.FindAllStringIndex(reply, -1)
+	if len(marks) < 4 {
+		return reply
+	}
+	first, second := marks[0][0], marks[2][0]
+	var b strings.Builder
+	b.Grow(len(reply) + 20)
+	b.WriteString(reply[:first])
+	if first > 0 && reply[first-1] != '\n' {
+		b.WriteByte('\n')
+	}
+	b.WriteString("执行命令\n")
+	b.WriteString(reply[first:second])
+	if second > first && reply[second-1] != '\n' {
+		b.WriteByte('\n')
+	}
+	b.WriteString("输出结果\n")
+	b.WriteString(reply[second:])
+	return b.String()
 }
 
 func ValidateTestReply(reply string, report ToolExecutionReport) (string, bool) {

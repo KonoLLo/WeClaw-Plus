@@ -33,20 +33,12 @@ func extractImageSize(text string) (size, rest string) {
 }
 
 // 画一张图 / 帮我生成图片 / 出图
-var drawNounRe = regexp.MustCompile(`(?:帮我|给我|请|麻烦)?(?:画|生成|生|制作|绘制|出|来)(?:一|1|两|2|几)?[张幅个]?图(?:片)?`)
 
 // 画一只戴帽子的橘猫（没有"图"字，但动词开头就是要画）
-var drawVerbLeadRe = regexp.MustCompile(`^(?:帮我|给我|请|麻烦)?(?:画|绘制)(?:一|1|两|2)?[张幅个只头尾]?`)
-
-var drawIndirectRe = regexp.MustCompile(`(?:画|绘制)(?:给我|让我)(?:看看|瞧瞧|看一下|看下)?`)
-var promptParticleRe = regexp.MustCompile(`^(?:吗|呢|啊|呀|吧|嘛|。|！|!)+$`)
 
 // English keeps the whole sentence: "generate an image of a fox" is already a
 // usable prompt once the request wording is stripped.
-var engPoliteRe = regexp.MustCompile(`(?i)^(?:please |can you |could you |hey |i want you to )+`)
 var engNounRe = regexp.MustCompile(`(?i)\b(?:draw|generate|create|make)\b[^.!?\n]{0,40}\b(?:image|picture|pic|illustration|avatar|wallpaper)\b`)
-var engVerbLeadRe = regexp.MustCompile(`(?i)^(?:draw|sketch|illustrate)\s+`)
-var engIndirectRe = regexp.MustCompile(`(?i)^(?:me|us)\s+`)
 
 // detectImageRequest reports whether this message is a drawing request, and
 // returns the prompt with the trigger wording stripped off.
@@ -65,46 +57,7 @@ func detectImageRequest(text string) (prompt string, ok bool) {
 			return strings.TrimSpace(t[len(lp):]), true
 		}
 	}
-	// Long prose is chat, not a prompt.
-	if len([]rune(t)) > 120 {
-		return "", false
-	}
-	if loc := drawNounRe.FindStringIndex(t); loc != nil {
-		if rest := strings.TrimSpace(t[loc[1]:]); rest != "" {
-			return cleanPrompt(rest), true
-		}
-		if before := strings.TrimSpace(t[:loc[0]]); before != "" {
-			return cleanPrompt(before), true
-		}
-		return "", true
-	}
-	if loc := drawIndirectRe.FindStringIndex(t); loc != nil {
-		before := cleanPrompt(t[:loc[0]])
-		after := cleanPrompt(t[loc[1]:])
-		if after != "" && !promptParticleRe.MatchString(after) {
-			return after, true
-		}
-		if before != "" {
-			return before, true
-		}
-		return "", true
-	}
-	eng := strings.TrimSpace(engPoliteRe.ReplaceAllString(t, ""))
-	if engVerbLeadRe.MatchString(eng) {
-		rest := strings.TrimSpace(engIndirectRe.ReplaceAllString(strings.TrimSpace(engVerbLeadRe.ReplaceAllString(eng, "")), ""))
-		if rest != "" {
-			return rest, true
-		}
-		return eng, true
-	}
-	if engNounRe.MatchString(eng) {
-		return eng, true
-	}
-	if loc := drawVerbLeadRe.FindStringIndex(t); loc != nil && loc[0] == 0 {
-		if rest := strings.TrimSpace(t[loc[1]:]); rest != "" {
-			return cleanPrompt(rest), true
-		}
-	}
+	// 命令只认 /图、/img、/image；自然语交给聊天模型。
 	return "", false
 }
 

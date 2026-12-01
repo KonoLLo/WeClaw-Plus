@@ -64,6 +64,10 @@ func StartStorageRetention(ctx context.Context, db *store.DB, manager *storage.M
 		if _, err := retention.PruneBackups(weclawDir()); err != nil {
 			log.Printf("[storage] backup retention failed: %v", err)
 		}
+		deployBackups := filepath.Join(filepath.Dir(weclawDir()), "weclaw-backups")
+		if _, err := retention.PruneDeploymentBackups(deployBackups); err != nil {
+			log.Printf("[storage] deployment backup retention failed: %v", err)
+		}
 		if _, err := retention.CleanupTree(filepath.Join(weclawDir(), "quarantine"), 30*24*time.Hour); err != nil {
 			log.Printf("[storage] quarantine retention failed: %v", err)
 		}

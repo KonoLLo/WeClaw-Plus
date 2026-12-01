@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -50,6 +52,7 @@ type OfficeEditor struct {
 	ready      bool
 	python     string
 	scriptPath string
+	workerHost *officeWorkerHost
 }
 
 var defaultOfficeStorage = struct {
@@ -138,7 +141,15 @@ func NewOfficeEditor(cfg config.OfficeConfig, roots []string) (*OfficeEditor, er
 			cfg.Python = "python3"
 		}
 	}
-	return &OfficeEditor{cfg: cfg, roots: roots, initMu: &sync.Mutex{}, pathLocks: &sync.Map{}}, nil
+	if cfg.Worker == nil {
+		enabled := runtime.GOOS != "windows"
+		cfg.Worker = &enabled
+	}
+	return &OfficeEditor{cfg: cfg, roots: roots, initMu: &sync.Mutex{}, pathLocks: &sync.Map{}, workerHost: newOfficeWorkerHost()}, nil
+}
+
+func (e *OfficeEditor) workerMode() bool {
+	return e.workerHost != nil && e.cfg.Worker != nil && *e.cfg.Worker
 }
 
 func (e *OfficeEditor) ForRoots(roots []string) *OfficeEditor {
@@ -150,7 +161,7 @@ func (e *OfficeEditor) ForRoots(roots []string) *OfficeEditor {
 	return &OfficeEditor{
 		cfg: e.cfg, roots: append([]string(nil), roots...), storage: e.storage, ready: e.ready,
 		initMu: e.initMu, pathLocks: e.pathLocks,
-		python: e.python, scriptPath: e.scriptPath,
+		python: e.python, scriptPath: e.scriptPath, workerHost: e.workerHost,
 	}
 }
 
@@ -280,6 +291,16 @@ func (e *OfficeEditor) OfficeInspect(ctx context.Context, path string) (string, 
 	if info.Size() > int64(e.cfg.MaxFileMB)<<20 {
 		return "", fmt.Errorf("文件超过 %dMB", e.cfg.MaxFileMB)
 	}
+	if e.workerMode() {
+		raw, err := io.ReadAll(io.LimitReader(input, info.Size()+1))
+		if err != nil {
+			return "", err
+		}
+		return e.run(ctx, map[string]any{
+			"action": "inspect", "path": path,
+			"data": base64.StdEncoding.EncodeToString(raw),
+		})
+	}
 	request := map[string]any{"action": "inspect", "path": path}
 	var files []*os.File
 	if runtime.GOOS != "windows" {
@@ -343,6 +364,38 @@ func (e *OfficeEditor) OfficeApplyEdits(ctx context.Context, path, output string
 	lock, _ := e.pathLocks.LoadOrStore(output, &sync.Mutex{})
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
+	if e.workerMode() {
+		inputBytes, err := io.ReadAll(io.LimitReader(input, info.Size()+1))
+		if err != nil {
+			return "", err
+		}
+		raw, err := e.dispatch(ctx, map[string]any{
+			"action": "apply", "path": path, "edits": edits,
+			"data": base64.StdEncoding.EncodeToString(inputBytes),
+		})
+		if err != nil {
+			return "", err
+		}
+		response, err := decodeOfficeResponse(raw)
+		if err != nil {
+			return "", err
+		}
+		if !response.OK {
+			return "", fmt.Errorf("Office 编辑失败：%s", response.Error)
+		}
+		result, err := base64.StdEncoding.DecodeString(response.Data)
+		if err != nil || len(result) == 0 {
+			return "", fmt.Errorf("Office 处理进程没有返回结果文件")
+		}
+		if err := writeOfficeOutput(outputRoot, outputRel, result); err != nil {
+			return "", err
+		}
+		if err := assignOfficeOutput(ctx, output); err != nil {
+			_ = os.Remove(output)
+			return "", err
+		}
+		return "[[office-file:" + output + "]]", nil
+	}
 	if runtime.GOOS == "windows" {
 		if _, err := os.Lstat(output); err == nil {
 			return "", fmt.Errorf("输出文件已存在，请换一个文件名")
@@ -391,40 +444,56 @@ func (e *OfficeEditor) OfficeApplyEdits(ctx context.Context, path, output string
 	return "[[office-file:" + output + "]]", nil
 }
 
-func (e *OfficeEditor) run(ctx context.Context, request map[string]any, files ...*os.File) (string, error) {
-	if err := e.checkQuota(ctx); err != nil {
-		return "", err
+type officeResponse struct {
+	OK     bool   `json:"ok"`
+	Error  string `json:"error"`
+	Result any    `json:"result"`
+	Data   string `json:"data"`
+}
+
+func decodeOfficeResponse(raw []byte) (*officeResponse, error) {
+	var response officeResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return nil, fmt.Errorf("Office 处理进程返回无效：%v", err)
 	}
-	release, err := concurrency.Acquire(ctx)
+	return &response, nil
+}
+
+func writeOfficeOutput(root, rel string, data []byte) error {
+	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
-		return "", fmt.Errorf("系统繁忙，请稍后重试：%w", err)
+		return err
 	}
-	defer release()
-	if err := e.EnsureReady(); err != nil {
+	defer rootHandle.Close()
+	if _, err := rootHandle.Lstat(rel); err == nil {
+		return fmt.Errorf("输出文件已存在，请换一个文件名")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	file, err := rootHandle.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		_ = rootHandle.Remove(rel)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = rootHandle.Remove(rel)
+		return err
+	}
+	return nil
+}
+
+func (e *OfficeEditor) run(ctx context.Context, request map[string]any, files ...*os.File) (string, error) {
+	raw, err := e.dispatch(ctx, request, files...)
+	if err != nil {
 		return "", err
 	}
-	data, _ := json.Marshal(request)
-	runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, e.python, e.scriptPath)
-	cmd.ExtraFiles = files
-	cmd.Stdin = bytes.NewReader(data)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("Office 处理进程执行失败：%v %s", err, strings.TrimSpace(stderr.String()))
-	}
-	if err := e.checkQuota(ctx); err != nil {
+	response, err := decodeOfficeResponse(raw)
+	if err != nil {
 		return "", err
-	}
-	var response struct {
-		OK     bool   `json:"ok"`
-		Error  string `json:"error"`
-		Result any    `json:"result"`
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
-		return "", fmt.Errorf("Office 处理进程返回无效：%v", err)
 	}
 	if !response.OK {
 		return "", fmt.Errorf("Office 编辑失败：%s", response.Error)
@@ -434,4 +503,78 @@ func (e *OfficeEditor) run(ctx context.Context, request map[string]any, files ..
 		return string(data), nil
 	}
 	return "Office 文件已保存。", nil
+}
+
+// dispatch prefers the resident worker and falls back to a one-shot process.
+// Worker transport failures must never surface to the user: the same request
+// is simply replayed against a fresh interpreter.
+func (e *OfficeEditor) dispatch(ctx context.Context, request map[string]any, files ...*os.File) ([]byte, error) {
+	if err := e.checkQuota(ctx); err != nil {
+		return nil, err
+	}
+	release, err := concurrency.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("系统繁忙，请稍后重试：%w", err)
+	}
+	defer release()
+	if err := e.EnsureReady(); err != nil {
+		return nil, err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	var raw []byte
+	if e.workerMode() {
+		worker, err := e.workerHost.acquire(e.python, e.scriptPath)
+		if err != nil {
+			if !errors.Is(err, errOfficeWorkerSkipped) {
+				log.Printf("[office] 常驻 worker 未就绪，改用单次进程：%v", err)
+			}
+		} else {
+			raw, err = worker.run(runCtx, withoutOfficeFDs(request))
+			if err != nil {
+				log.Printf("[office] 常驻 worker 请求失败，改用单次进程：%v", err)
+				e.workerHost.discard(worker)
+				raw = nil
+			}
+		}
+	}
+	if raw == nil {
+		raw, err = e.execProcess(runCtx, request, files)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := e.checkQuota(ctx); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func withoutOfficeFDs(request map[string]any) map[string]any {
+	clean := make(map[string]any, len(request))
+	for key, value := range request {
+		if key == "input_fd" || key == "output_fd" {
+			continue
+		}
+		clean[key] = value
+	}
+	return clean
+}
+
+func (e *OfficeEditor) execProcess(runCtx context.Context, request map[string]any, files []*os.File) ([]byte, error) {
+	data, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(runCtx, e.python, e.scriptPath)
+	cmd.ExtraFiles = files
+	cmd.Stdin = bytes.NewReader(data)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("Office 处理进程执行失败：%v %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
 }

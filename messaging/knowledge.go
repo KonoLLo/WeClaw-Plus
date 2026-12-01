@@ -223,16 +223,11 @@ func chunkKnowledge(content string) []store.KnowledgeChunk {
 
 func (h *Handler) handleKnowledgeCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
 	isCommand := trimmed == "/kb" || strings.HasPrefix(trimmed, "/kb ")
-	isNatural := strings.Contains(trimmed, "存进资料库") || strings.Contains(trimmed, "加入知识库") || strings.Contains(trimmed, "添加到资料库")
-	if !isCommand && !isNatural {
+	if !isCommand {
 		return false
 	}
 	if h.knowledge == nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "知识库尚未启用。", msg.ContextToken, clientID)
-		return true
-	}
-	if isNatural && !isCommand {
-		h.addPendingKnowledgeFile(ctx, client, msg, clientID)
 		return true
 	}
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/kb"))
@@ -300,7 +295,7 @@ func (h *Handler) addPendingKnowledgeFile(ctx context.Context, client *ilink.Cli
 	userID := h.dataUser(msg.FromUserID)
 	pending, ok := h.currentPendingIncomingFile(userID)
 	if !ok {
-		_ = SendTextReply(ctx, client, msg.FromUserID, "先发一个文件，再回复“存进资料库”；也可以直接 /kb add <文字内容>。", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, "先发一个文件，再回复 /kb add；也可以直接 /kb add <文字内容>。", msg.ContextToken, clientID)
 		return
 	}
 	document, err := h.knowledge.AddFile(userID, pending.Path, pending.Name)
