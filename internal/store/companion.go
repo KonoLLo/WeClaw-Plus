@@ -164,7 +164,6 @@ func ensureCompanionSchema(conn *sql.DB) error {
 			created_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS z_event_pool_day ON z_event_pool(account_id, user_id, day, stage)`,
-		`CREATE INDEX IF NOT EXISTS z_event_pool_chain ON z_event_pool(account_id, user_id, chain_id, chain_open)`,
 		`CREATE TABLE IF NOT EXISTS inner_monologue (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			account_id INTEGER NOT NULL,
@@ -300,6 +299,25 @@ func ensureCompanionSchema(conn *sql.DB) error {
 		if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE memory_entries ADD COLUMN %s %s`, column.name, column.definition)); err != nil {
 			return fmt.Errorf("为记忆表添加 %s 失败：%w", column.name, err)
 		}
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"chain_id", "TEXT NOT NULL DEFAULT ''"},
+		{"chain_step", "INTEGER NOT NULL DEFAULT 0"},
+		{"chain_from", "INTEGER NOT NULL DEFAULT 0"},
+		{"chain_open", "INTEGER NOT NULL DEFAULT 1"},
+		{"chain_hint", "TEXT NOT NULL DEFAULT ''"},
+		{"expires_day", "TEXT NOT NULL DEFAULT ''"},
+		{"chain_applied", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if hasColumnDB(conn, "z_event_pool", column.name) {
+			continue
+		}
+		if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE z_event_pool ADD COLUMN %s %s`, column.name, column.definition)); err != nil {
+			return fmt.Errorf("为事件表添加 %s 失败：%w", column.name, err)
+		}
+	}
+	if _, err := conn.Exec(`CREATE INDEX IF NOT EXISTS z_event_pool_chain ON z_event_pool(account_id, user_id, chain_id, chain_open)`); err != nil {
+		return fmt.Errorf("创建事件链表索引失败：%w", err)
 	}
 	for _, column := range []struct{ name, definition string }{
 		{"cold_preview", "TEXT NOT NULL DEFAULT ''"},
