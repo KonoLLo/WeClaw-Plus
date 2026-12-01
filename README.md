@@ -11,7 +11,7 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前开发版本：**1.6.10-dev（未评审、未发布）** · 最新 Release：**v1.5.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前测试版本：**1.6.10-dev（prerelease，未正式评审）** · 稳定 Release：**v1.5.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
 >
 > `main` 分支已包含 OXYZ 陪伴状态与人生底座 P0/P1 开发代码；测试版：[v1.6.10-dev](https://github.com/KonoLLo/WeClaw-Plus/releases/tag/v1.6.10-dev)（prerelease，不覆盖 latest 稳定版）。
 
