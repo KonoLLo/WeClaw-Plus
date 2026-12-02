@@ -2,7 +2,9 @@ package messaging
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,11 +78,101 @@ func TestReflectionFailRetrySchedule(t *testing.T) {
 
 type reflectionFakeAgent struct {
 	fakeAgent
-	reply string
+	reply   string
+	err     error
+	prompts []string
 }
 
-func (f *reflectionFakeAgent) ChatClean(context.Context, string) (string, error) {
-	return f.reply, nil
+func (f *reflectionFakeAgent) ChatClean(_ context.Context, prompt string) (string, error) {
+	f.prompts = append(f.prompts, prompt)
+	return f.reply, f.err
+}
+
+func newReflectionTestManager(t *testing.T, reply string, modelErr error) (*ReflectionManager, *store.DB, string, *reflectionFakeAgent) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	readDB, err := store.OpenReadOnly(filepath.Join(dir, "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { readDB.Close() })
+	memory, err := NewMemoryStoreWithDB(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &reflectionFakeAgent{reply: reply, err: modelErr}
+	m := NewReflectionManager(db, readDB, memory, func(int64) agent.Agent {
+		return ag
+	}, func(int64) string { return "" }, time.Local, 20000)
+	return m, db, "account:1/user:u1", ag
+}
+
+func insertTestHighlight(t *testing.T, db *store.DB, userID string, now time.Time) {
+	t.Helper()
+	if _, err := db.SQL().Exec(`INSERT INTO signal_highlights(account_id, user_id, chain_id, signal, user_text, created_at, consumed)
+		VALUES(1, ?, 'c1', 'heal', '快吃药', ?, 0)`, userID, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReflectionConsumesHighlightsAfterModelSuccess(t *testing.T) {
+	m, db, userID, ag := newReflectionTestManager(t, `{"memories":[]}`, nil)
+	now := time.Now().In(time.Local)
+	insertTestHighlight(t, db, userID, now)
+	window := reflectionWindow{
+		kind:  "day",
+		key:   now.AddDate(0, 0, -1).Format("2006-01-02"),
+		start: now.AddDate(0, 0, -1),
+		end:   now,
+		dueAt: now.Add(-time.Hour),
+	}
+	m.execute(store.ArchiveUser{AccountID: 1, UserID: userID}, window)
+	if len(ag.prompts) != 1 || !strings.Contains(ag.prompts[0], "快吃药") || !strings.Contains(ag.prompts[0], "关键时刻") {
+		t.Fatalf("highlight should be sent to the model: %#v", ag.prompts)
+	}
+	pending, err := db.ListPendingSignalHighlights(1, userID, 10)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("successful empty extraction must consume highlights: %#v err=%v", pending, err)
+	}
+}
+
+func TestReflectionKeepsHighlightsWhenModelFails(t *testing.T) {
+	m, db, userID, _ := newReflectionTestManager(t, "", errors.New("timeout"))
+	now := time.Now().In(time.Local)
+	insertTestHighlight(t, db, userID, now)
+	window := reflectionWindow{
+		kind:  "day",
+		key:   now.AddDate(0, 0, -1).Format("2006-01-02"),
+		start: now.AddDate(0, 0, -1),
+		end:   now,
+		dueAt: now.Add(-time.Hour),
+	}
+	m.execute(store.ArchiveUser{AccountID: 1, UserID: userID}, window)
+	pending, err := db.ListPendingSignalHighlights(1, userID, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("failed extraction must keep highlights pending: %#v err=%v", pending, err)
+	}
+	state, ok, _ := db.GetReflectionState(1, userID, "day", window.key)
+	if !ok || state.Status != "failed" || state.Attempts != 1 {
+		t.Fatalf("reflection state = %+v ok=%v", state, ok)
+	}
+}
+
+func TestReflectionPromptHandlesChainlessHighlight(t *testing.T) {
+	prompt := buildReflectionPrompt("day", "2026-12-02", "聊天摘录", nil, []store.SignalHighlight{
+		{ID: 1, ChainID: "", Signal: "heal", UserText: "别难过了，我陪你"},
+	})
+	if !strings.Contains(prompt, "也可能只是当时的低落") || !strings.Contains(prompt, "别难过了，我陪你") {
+		t.Fatalf("chainless highlight prompt missing context: %s", prompt)
+	}
+	if strings.Contains(prompt, "关于这条链") {
+		t.Fatalf("prompt must not assume a chain exists: %s", prompt)
+	}
 }
 
 func TestReflectionExecuteWritesMemories(t *testing.T) {

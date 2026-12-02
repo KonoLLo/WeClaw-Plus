@@ -23,7 +23,7 @@ const (
 	proactiveAskInterval   = 2 * time.Hour
 )
 
-// StartOXYZProactive 主动消息引擎：默认关闭，开启后每日最多 1 条、静默时段不发。
+// StartOXYZProactive 主动消息引擎：默认开启，对所有启用账号生效；每日最多 1 条、静默时段不发。
 // 消息由角色模型生成（只给理由与状态，不给内容指令），失败进入待发队列。
 func StartOXYZProactive(
 	ctx context.Context,

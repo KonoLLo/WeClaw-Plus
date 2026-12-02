@@ -235,7 +235,7 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 		factory:       factory,
 		saveDefault:   saveDefault,
 		memoryLearn:   newMemoryLearner(),
-		autoSearch:    true,
+		autoSearch:    false,
 	}
 	h.archiveEnabled.Store(true)
 	h.evidenceGate.Store(true)
@@ -486,26 +486,40 @@ func (h *Handler) isKnownAgent(name string) bool {
 	return false
 }
 
-// agentAliases maps short aliases to agent config names.
+// agentAliases maps short aliases to the 17 provider IDs exposed by /setup.
 var agentAliases = map[string]string{
-	"cc":  "claude",
-	"cx":  "codex",
-	"hm":  "hermes",
-	"oc":  "openclaw",
-	"cs":  "cursor",
-	"km":  "kimi",
-	"gm":  "gemini",
-	"ocd": "opencode",
-	"pi":  "pi",
-	"cp":  "copilot",
-	"dr":  "droid",
-	"if":  "iflow",
-	"kr":  "kiro",
-	"qw":  "qwen",
+	"glm":  "zhipu",
+	"ds":   "deepseek",
+	"kimi": "moonshot",
+	"qw":   "qwen",
+	"ark":  "doubao",
+	"mm":   "minimax",
+	"mmi":  "minimax_intl",
+	"hy":   "hunyuan",
+	"xf":   "spark",
+	"step": "stepfun",
+	"qf":   "qianfan",
+	"sf":   "siliconflow",
+	"gpt":  "openai",
+	"gm":   "gemini",
+	"grok": "xai",
+	"cc":   "anthropic",
+	"cs":   "custom",
 }
 
 // resolveAlias returns the full agent name for an alias, or the original name if no alias matches.
 // Checks custom aliases (from config) first, then built-in aliases.
+func agentAliasHints(name string) []string {
+	var hints []string
+	for alias, target := range agentAliases {
+		if target == name && alias != name {
+			hints = append(hints, alias)
+		}
+	}
+	sort.Strings(hints)
+	return hints
+}
+
 func (h *Handler) resolveAlias(name string) string {
 	h.mu.RLock()
 	custom := h.customAliases
@@ -697,7 +711,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	// Generate a clientID for this reply (used to correlate typing → finish)
 	clientID := NewClientID()
 
-	trimmed := normalizeBridgeCommand(strings.TrimSpace(text))
+	trimmed := normalizeV7Command(strings.TrimSpace(text))
 
 	// The monitor normally delivers /stop out of band; this is the fallback for
 	// callers that invoke the handler directly.
@@ -720,6 +734,13 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.handleSetupCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
+	if h.isLegacyBridgeCommand(text) {
+		h.replyUnknownCommand(ctx, client, msg, clientID)
+		return
+	}
+	if h.handleFileCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
 	if h.handleDiskCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
@@ -739,7 +760,10 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.vibe.HandleCommand(ctx, client, msg, trimmed, clientID, h.AccountID(), h.getDefaultAgent()) {
 		return
 	}
-	if h.handleArtifactSendRequest(ctx, client, msg, clientID, text) {
+	if h.handleArtifactSendRequest(ctx, client, msg, clientID, trimmed) {
+		return
+	}
+	if h.handleInboundMediaCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
 
@@ -761,6 +785,8 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 				mode = "all"
 			} else if trimmed == "/help cn" {
 				mode = "cn"
+			} else if trimmed == "/help" && h.AccountPolicy().Admin {
+				mode = "all"
 			}
 			reply := h.buildAccountHelp(mode)
 			if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
@@ -776,6 +802,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}
 
+	if h.handleRoleStatusCommand(ctx, client, msg, trimmed, clientID) {
+		return
+	}
 	if h.handleContextCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
@@ -864,6 +893,10 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 
 	// Route: "/agentname message" or "@agent1 @agent2 message" -> specific agent(s)
 	agentNames, message := h.parseCommand(text)
+	if h.shouldRejectUnknownSlash(trimmed, agentNames) {
+		h.replyUnknownCommand(ctx, client, msg, clientID)
+		return
+	}
 
 	// No command prefix -> send to default agent
 	if len(agentNames) == 0 {
@@ -1378,9 +1411,6 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 	}
 	if len(attachments) == 0 && !strings.HasPrefix(strings.TrimSpace(message), "/") {
 		message = h.attachPendingIncomingFile(userID, info.Type, message)
-		if hint := inboundMediaResendHint(client.BotID(), msg.FromUserID); hint != "" {
-			message = hint + "\n\n" + message
-		}
 	}
 	log.Printf("[handler] dispatching to agent (%s) for %s", info, userID)
 
@@ -1442,7 +1472,13 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		if settings := h.oxyzSettings(); settings.Enabled && len(attachments) == 0 {
 			h.recordDNDBoundary(userID, rawUserMessage)
 			h.ensureOriginFromPersona(userID)
-			if snapshot := h.oxyzSnapshot(userID, rawUserMessage); snapshot != "" {
+			effect := chainTurnEffect{}
+			if settings.ChainSignal {
+				if chatter, ok := ag.(agent.CleanChatter); ok {
+					effect = h.applyChainSignal(taskCtx, userID, rawUserMessage, chatter)
+				}
+			}
+			if snapshot := h.oxyzSnapshotWithEffect(userID, rawUserMessage, effect); snapshot != "" {
 				message = snapshot + "\n\n" + message
 			}
 			if settings.Thought {
@@ -1510,6 +1546,13 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 	}
 
 	reply, _, toolReport = h.finalizeAgentReply(ag, userID, reply, hadBefore, stagedBefore)
+	if len(attachments) > 0 {
+		inboundPaths := make([]string, 0, len(attachments))
+		for _, attachment := range attachments {
+			inboundPaths = append(inboundPaths, attachment.Path)
+		}
+		reply = stripAttachmentPathLines(reply, inboundPaths)
+	}
 
 	if h.EvidenceGateEnabled() && !prefetchedEvidence && isRecallQuery(rawUserMessage) && toolReport.ForTool("recall_chat").Requested == 0 && hasConcreteDetail(reply) {
 		original := reply
@@ -1846,6 +1889,9 @@ func (h *Handler) handleAgentCommand(ctx context.Context, client *ilink.Client, 
 			if name == defaultName {
 				mark = "（当前）"
 			}
+			if hints := agentAliasHints(name); len(hints) > 0 {
+				mark += "（别名：" + strings.Join(hints, "/") + "）"
+			}
 			lines = append(lines, name+mark)
 		}
 		lines = append(lines, "用法：/agent <名称> 切换；@名称 消息 定向发送")
@@ -1871,231 +1917,6 @@ func wechatLines(text string) string {
 		kept = append(kept, line)
 	}
 	return strings.Join(kept, "\n\n")
-}
-
-func buildHelpText() string {
-	return wechatLines(`WeClaw·Plus 常用命令
-
-/help - 常用命令；/help all - 完整命令；/help cn - 中文命令
-
-【会话与助手】
-/new - 开始新会话（旧会话保留）
-/sessions - 查看最近会话与编号
-/resume <编号> - 回到旧会话继续聊
-/status - 查看助手、模型与上下文
-/stop - 停止当前任务
-/compact - 压缩早期对话
-/agent - 查看或切换助手
-/model - 查看、切换、测试模型
-/setup - 配置服务商、密钥与默认模型
-/persona - 查看、设置或清空账号性格
-
-【任务与数据】
-/jobs - 查看、停止、重试后台任务
-/undo - 查看或恢复检查点
-/usage - 查看请求与 Token 估算
-/disk - 查看账号磁盘用量与配额
-/kb - 添加、搜索、删除知识库资料
-/artifacts - 查看、重发、清理产出物
-/mem - 查看或删除长期记忆
-/cron - 管理定时任务
-
-【常用能力】
-/search - 联网搜索与自动搜索开关
-/read - 读取网页并总结
-/voice - 文字转语音；/voice voices 查看音色
-/export word|excel - 导出 Word 或 Excel
-
-【直接说】
-@助手名称 消息 - 定向发送给指定助手
-搜一下… / 读一下链接 - 搜索或阅读网页
-提醒我明天上午9点交报告 - 创建提醒
-记住… - 保存长期记忆
-发给我 / 把产出物发我 - 发送已生成文件`)
-}
-
-func buildAdvancedHelpText() string {
-	return wechatLines(`WeClaw·Plus 完整命令
-
-/help - 常用命令；/help all - 完整命令；/help cn - 中文命令
-
-【助手与会话】
-/agent [名称] - 查看或切换助手
-@名称 消息 - 定向发送；@a @b 消息 - 多助手广播
-/model [名称|编号] - 查看或切换模型
-/model test - 检测候选模型是否可用
-/setup - 配置本账号的服务商、密钥和默认模型
-/setup cancel - 退出配置流程
-/persona [内容] - 查看、设置或清空账号性格
-/status - 查看助手、模型和上下文
-/compact - 压缩早期对话
-/new - 开始新会话（旧会话保留）
-/sessions - 查看最近会话与编号
-/resume <编号> - 回到旧会话继续聊
-/stop - 停止当前任务
-/cd [路径] - 切换助手工作目录（旧命令，仅 ACP/CLI 助手有效）
-
-【任务与检查点】
-/jobs - 查看最近任务
-/jobs <编号> - 查看任务详情
-/jobs retry <编号> - 安全重试失败任务
-/jobs stop <编号> - 停止指定任务
-/usage - 查看今日/7天/30天请求与 Token 估算
-/disk - 查看账号磁盘用量与配额
-/disk quota <账号编号> <MB> - 管理员调整配额（0 恢复默认）
-/undo - 撤销最近一次文件改动
-/undo list - 列出检查点
-/undo <编号> - 恢复到指定检查点
-/undo create <名称> - 手动创建检查点
-
-【知识库与产出物】
-/kb add - 添加文件或文字
-/kb search <关键词> - 全文搜索
-/kb list - 查看资料
-/kb delete <编号> - 删除资料
-/artifacts - 查看最近产出物
-/artifacts <编号> - 重新发送
-/artifacts clean - 清理过期记录
-
-【Vibe】
-/vibe <需求> - 生成方案，确认后自动执行并回传 ZIP
-/vibe confirm - 确认方案或继续暂停任务
-/vibe reorder 2,1,3 - 调整步骤顺序
-/vibe status - 查看当前任务
-/vibe retry - 重试失败或暂停步骤
-/vibe log - 查看项目日志摘要
-/vibe pause - 暂停当前项目，保留进度
-/vibe stop - 终止当前项目，保留项目文件
-/vibe projects - 列出项目并标记当前项目
-/vibe switch <项目ID> - 切换到另一个已暂停、终止或完成的项目
-/vibe keep <项目ID> - 置顶项目
-/vibe clean - 清理过期项目
-
-【搜索与阅读】
-/search <关键词> - 联网搜索
-/search on|off - 开关自动联网
-/search list - 查看搜索源
-/search source <编号或名称> - 切换搜索源
-/search time day|week|month|year|off - 限制时间范围
-/read <链接> - 读取网页并总结
-
-【生成与导出】
-/image <描述> - 生成图片
-/video <描述> - 生成视频
-/voice <文字> - 文字转语音
-/voice voices - 查看音色
-/export word|excel [内容] - 导出 Word 或 Excel
-
-【定时与记忆】
-/cron list|add|delete|enable|disable - 管理定时任务
-/mem add <内容> - 保存长期记忆
-/mem [页码] - 查看记忆
-/mem forget <编号或关键词> - 删除记忆
-/mem reflect - 查看日/周/月复盘状态；/mem reflect retry - 重试失败复盘
-/archive - 原话档案统计；/archive on|off - 开关归档
-/archive forget <关键词> - 删除匹配原话（需确认）；/archive purge - 清空本人原话（需确认）`)
-}
-
-func buildChineseHelpText() string {
-	return wechatLines(`WeClaw·Plus 中文命令
-
-/帮助 - 常用命令；/帮助 all - 完整命令；/帮助 cn - 中文命令
-
-【会话与助手】
-/新会话 - 开始新会话（旧会话保留）
-/会话 - 查看最近会话与编号
-/回到 <编号> - 回到旧会话继续聊
-/状态 - 查看助手、模型与上下文
-/停止 - 停止当前任务
-/压缩 - 压缩早期对话
-/助手 [名称] - 查看或切换助手
-@名称 消息 - 定向发送；@a @b 消息 - 多助手广播
-/模型 [名称|编号] - 查看或切换模型
-/模型 test - 检测候选模型是否可用
-/配置 - 配置本账号的服务商、密钥和默认模型
-/配置 cancel - 退出配置流程
-/性格 [内容] - 查看、设置或清空账号性格（也可用 /人设）
-/目录 [路径] - 切换助手工作目录（旧命令，仅 ACP/CLI 助手有效）
-
-【任务与检查点】
-/任务 - 查看最近任务
-/任务 <编号> - 查看任务详情
-/任务 retry <编号> - 安全重试失败任务
-/任务 stop <编号> - 停止指定任务
-/用量 - 查看今日/7天/30天请求与 Token 估算
-/磁盘 - 查看账号磁盘用量与配额
-/磁盘 quota <账号编号> <MB> - 管理员调整配额（0 恢复默认）
-/撤销 - 撤销最近一次文件改动
-/撤销 list - 列出检查点
-/撤销 <编号> - 恢复到指定检查点
-/撤销 create <名称> - 手动创建检查点
-
-【知识库与产出物】
-/资料 add - 添加文件或文字
-/资料 search <关键词> - 全文搜索
-/资料 list - 查看资料
-/资料 delete <编号> - 删除资料
-/产物 - 查看最近产出物
-/产物 <编号> - 重新发送
-/产物 clean - 清理过期记录
-
-【项目】
-/项目 <需求> - 生成方案，确认后自动执行并回传 ZIP
-/项目 confirm - 确认方案或继续暂停任务
-/项目 reorder 2,1,3 - 调整步骤顺序
-/项目 status - 查看当前任务
-/项目 retry - 重试失败或暂停步骤
-/项目 log - 查看项目日志摘要
-/项目 pause - 暂停当前项目，保留进度
-/项目 stop - 终止当前项目，保留项目文件
-/项目 projects - 列出项目并标记当前项目
-/项目 switch <项目ID> - 切换到另一个已暂停、终止或完成的项目
-/项目 keep <项目ID> - 置顶项目
-/项目 clean - 清理过期项目
-
-【搜索与阅读】
-/搜索 <关键词> - 联网搜索（也可用 /搜）
-/搜索 on|off - 开关自动联网
-/搜索 list - 查看搜索源
-/搜索 source <编号或名称> - 切换搜索源（也可用 /搜源）
-/搜索 time day|week|month|year|off - 限制时间范围
-/读 <链接> - 读取网页并总结
-
-【生成与导出】
-/图 <描述> - 生成图片（也可用 /画）
-/视频 <描述> - 生成视频
-/语音 <文字> - 文字转语音（也可用 /说）
-/音色 - 查看音色
-/导出 word|excel [内容] - 导出 Word 或 Excel
-
-【定时与记忆】
-/提醒 明天9点 交报告 - 一句话提醒（/提醒 每天下午5点 写日报 可重复）
-/定时 list|add|delete|enable|disable - 管理定时任务
-/记住 <内容> - 保存长期记忆
-/记忆 [页码] - 查看记忆
-/忘记 <编号或关键词> - 删除记忆
-/记忆 复盘 - 查看日/周/月复盘状态
-/归档 - 查看原话档案与占用；/归档 on|off - 开关
-/归档 forget <关键词> / 归档 purge - 删除原话（需确认）`)
-}
-
-func buildAccountsHelpText(chinese bool) string {
-	if chinese {
-		return wechatLines(`【账号管理（仅绑定管理员）】
-/账号 - 查看账号列表
-/账号 add - 扫码添加新账号
-/账号 cancel - 取消扫码
-/账号 list - 列出账号
-/账号 show <编号> - 查看账号功能详情
-/账号 feature <编号> <image|video|vibe|all> <on|off> - 修改普通账号功能权限`)
-	}
-	return wechatLines(`【账号管理（仅绑定管理员）】
-/accounts - 查看账号列表
-/accounts add - 扫码添加新账号
-/accounts cancel - 取消扫码
-/accounts list - 列出账号
-/accounts show <编号> - 查看账号功能详情
-/accounts feature <编号> <image|video|vibe|all> <on|off> - 修改普通账号功能权限`)
 }
 
 func buildHermesHelpText() string {

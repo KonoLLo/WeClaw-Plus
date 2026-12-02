@@ -303,7 +303,6 @@ func (d *DB) GetAccountSettings(accountID int64) (AccountSettings, error) {
 		&imageEnabled, &videoEnabled, &vibeEnabled, &item.Persona, &personaSet, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		item.AccountID = accountID
-		item.AutoSearch = true
 		account, ok, accountErr := d.GetAccount(accountID)
 		if accountErr != nil {
 			return AccountSettings{}, accountErr
@@ -342,7 +341,7 @@ func (d *DB) accountFeatureDefaults(accountID int64) (image, video, vibe int) {
 func (d *DB) SetAccountDefaultAgent(accountID int64, name string) error {
 	image, video, vibe := d.accountFeatureDefaults(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, ?, 1, '', ?, ?, ?, ?)
+		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, ?, 0, '', ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET default_agent=CASE WHEN excluded.default_agent<>'' THEN excluded.default_agent ELSE account_settings.default_agent END,
 		updated_at=excluded.updated_at`, accountID, strings.TrimSpace(name), image, video, vibe, unixTime(time.Now().UTC()))
 	if err != nil {
@@ -365,7 +364,7 @@ func (d *DB) SetAccountAutoSearch(accountID int64, enabled bool) error {
 
 func (d *DB) SetAccountFeatures(accountID int64, image, video, vibe bool) error {
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, '', 1, '', ?, ?, ?, ?)
+		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, '', 0, '', ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET image_enabled=excluded.image_enabled,
 		video_enabled=excluded.video_enabled, vibe_enabled=excluded.vibe_enabled, updated_at=excluded.updated_at`,
 		accountID, boolInt(image), boolInt(video), boolInt(vibe), unixTime(time.Now().UTC()))
@@ -383,7 +382,7 @@ func (d *DB) SetAccountPersona(accountID int64, persona string) error {
 	image, video, vibe := d.accountFeatureDefaults(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
 		image_enabled, video_enabled, vibe_enabled, persona, persona_set, updated_at)
-		VALUES(?, '', 1, '', ?, ?, ?, ?, 1, ?)
+		VALUES(?, '', 0, '', ?, ?, ?, ?, 1, ?)
 		ON CONFLICT(account_id) DO UPDATE SET persona=excluded.persona, persona_set=1, updated_at=excluded.updated_at`,
 		accountID, image, video, vibe, persona, unixTime(time.Now().UTC()))
 	if err != nil {

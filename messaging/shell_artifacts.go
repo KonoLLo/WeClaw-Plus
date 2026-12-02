@@ -10,34 +10,27 @@ import (
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
-func isArtifactSendRequest(text string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" || strings.ContainsAny(text, "?？") {
+// isArtifactSendCommand only accepts explicit slash commands; natural language
+// must never trigger a file resend.
+func isArtifactSendCommand(text string) bool {
+	switch strings.TrimSpace(text) {
+	case "/send", "/发我":
+		return true
+	default:
 		return false
 	}
-	lower := strings.ToLower(text)
-	if strings.HasPrefix(lower, "怎么") || strings.HasPrefix(lower, "如何") || strings.HasPrefix(lower, "为什么") {
-		return false
-	}
-	for _, phrase := range []string{"发给我", "发送给我", "发文件", "发送文件", "把文件发", "把产出物发", "把生成的文件发"} {
-		if strings.Contains(lower, phrase) {
-			return true
-		}
-	}
-	return false
 }
 
-// handleArtifactSendRequest resends registered shell artifacts, but only when
-// the message actually asks for files. Any other text must fall through to the
-// model; otherwise a stray message would dump the whole registration list.
+// handleArtifactSendRequest resends registered shell artifacts for /send.
 func (h *Handler) handleArtifactSendRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID, text string) bool {
-	if !isArtifactSendRequest(text) {
+	if !isArtifactSendCommand(text) {
 		return false
 	}
 	userID := h.dataUser(msg.FromUserID)
 	artifacts := agent.TakeShellArtifacts(userID)
 	if len(artifacts) == 0 {
-		return false
+		_ = SendTextReply(ctx, client, msg.FromUserID, "没有可发送的产出物。", msg.ContextToken, clientID)
+		return true
 	}
 
 	var sent []string

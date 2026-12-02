@@ -2,11 +2,37 @@
 
 本文是 [README](README.md) 的进阶文档，详细说明各功能的配置、命令、边界与排障。项目全称为 **WeClaw·Plus**，GitHub 仓库 slug 为 `WeClaw-Plus`，安装后的命令仍为 `weclaw`。
 
-本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.5.1**。
+本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.6.2**。
+
+## v7 命令表（1.6.2 起）
+
+1.6.2 起对外命令统一为 v7；旧命令已移除，不再保留兼容别名。
+
+| 中文 | 英文 | 作用 |
+| --- | --- | --- |
+| `/新会话` | `/new` | 开始新会话 |
+| `/继续会话` | `/cont` | 查看并继续旧会话 |
+| `/人设`、`/设置人设`、`/重置人设` | `/char`、`/setchar`、`/delchar` | 查看/修改/清空人设 |
+| `/状态` | `/stat` | 角色状态：活动、心情/体力、关系 |
+| `/记忆`、`/记住`、`/忘记` | `/mem`、`/note`、`/forget` | 长期记忆 |
+| `/停止` | `/stop` | 停止当前任务 |
+| `/帮助` | `/help` | 中/英文菜单 |
+| `/换模型`、`/模型测试` | `/mod`、`/mod t` | 切换/测试模型 |
+| `/换声音`、`/语音` | `/voice`、`/say` | 音色列表、文字转语音 |
+| `/配置服务商` | `/setup` | 配置服务商与模型 |
+| `/搜索`、`/阅读` | `/web`、`/read` | 联网搜索、读取网页 |
+| `/画图`、`/视频` | `/img`、`/vid` | 生图、生视频 |
+| `/提醒`、`/发我`、`/发图` | `/rem`、`/send`、`/resend` | 提醒、发送产物、重发入站图片 |
+| `/复盘`、`/搜索源` | `/rev`、`/src` | 复盘状态、搜索源 |
+| `/项目` | `/vibe` | Vibe 长任务 |
+| `/任务`、`/文件`、`/账号` | `/job`、`/file`、`/acct` | 管理员：任务、文件、账号 |
+| `/用量`、`/磁盘`、`/助手`、`/目录`、`/关系`、`/诊断` | `/usage`、`/disk`、`/agent`、`/dir`、`/relation`、`/diag` | 管理员运维与诊断 |
+
+服务商短别名：`/gm` Gemini、`/glm` 智谱、`/ds` DeepSeek、`/kimi` Kimi、`/qw` 通义千问、`/ark` 豆包、`/mm` MiniMax、`/mmi` MiniMax 国际、`/hy` 混元、`/xf` 星火、`/step` 阶跃、`/qf` 千帆、`/sf` 硅基流动、`/gpt` OpenAI、`/grok` xAI、`/cc` Anthropic、`/cs` 自定义。
 
 **这是个人定制 fork，不是上游官方版本。**
 - 升级只用 `weclaw upgrade`：它已改为从本仓库的最新 Release 下载，不会切回官方版。不要执行上游一键安装脚本，也不要手动下载官方二进制覆盖。
-- 预编译 Release 只提供 Linux/Windows/macOS 的 `WeClaw-Plus_*` 裸二进制及逐文件 SHA256，不再提供完整包、旧名别名或汇总校验文件。
+- 预编译 Release 只提供 Linux/Windows 的 `WeClaw-Plus_*` 裸二进制及逐文件 SHA256，不提供 macOS 包，也不再提供完整包、旧名别名或汇总校验文件。
 - 仓库里的 `service/weclaw.service` 已包含 `start -f`，可直接用于 systemd。
 
 ## 这版改了什么
@@ -48,11 +74,11 @@
 ### 用发行版（Linux）
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
-weclaw version    # 应显示 1.5.1
+weclaw version    # 应显示 1.6.2
 weclaw login      # 微信扫码
 weclaw start -f   # 前台试跑
 ```
@@ -78,7 +104,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.1" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.2" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -186,7 +212,7 @@ docker run --rm --env-file /etc/weclaw.env -v ~/.weclaw:/root/.weclaw -v weclaw-
 | `/persona <描述>` | 设置性格，例如 `/persona 说话简洁，像朋友，不要每句都夸我` |
 | `/persona clear` | 清空性格，恢复模型默认风格 |
 
-1 号账号继续沿用原有配置中的人设；后续新绑定账号默认性格为空，不再继承 1 号或其他账号的 `system_prompt`。性格按账号保存，修改后下一条消息生效。
+1 号账号首次启动会把原有配置里的 `system_prompt` 迁入账号级人设；之后所有账号（含 1 号）的人设都只从账号设置读取，未设置时默认为空。性格按账号保存，对同一账号的所有服务商生效，修改后下一条消息生效。
 
 ### 后台任务
 
@@ -312,15 +338,15 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 
 ### 联网搜索
 
-- 普通聊天先做一次轻量判断，需要外部事实（新闻、价格、天气、赛事、政策等）才搜索：生成 1-3 个检索词 → 去重合并结果 → 并发读前几页正文 → 提炼成 ≤700 字资料注入作答。闲聊、创作不触发。
-- `/search on` / `/search off` 即时开关并回传“智能搜索已开启/已关闭”；状态写回 `config.json` 的 `search.disable_auto`，重启后保持。`/search list` 里也会显示当前状态。
+- 智能搜索默认关闭。`/search on` 开启后，普通聊天会先做一次轻量判断，需要外部事实（新闻、价格、天气、赛事、政策等）才搜索：生成 1-3 个检索词 → 去重合并结果 → 并发读前几页正文 → 提炼成 ≤700 字资料注入作答。闲聊、创作不触发。
+- `/search on` / `/search off` 即时开关并回传“智能搜索已开启/已关闭”；多账号模式写回账号设置，单账号模式写回 `config.json` 的 `search.disable_auto`，重启后保持。`/search list` 里也会显示当前状态。
 - 自动联网最多读 6 页、`/search` 最多 4 页，每页约 2400 字；Tavily 直接返回服务端抓好的正文（不受反爬影响），其他源由本机抓取。只抓公网 http/https，内网和 PDF/图片跳过；抓不到就退回搜索片段。
 - 自建 SearXNG：WeClaw 侧不计次，适合替代有月度额度的商业搜索 API；实际能否稳定搜到中文结果取决于实例配置的上游引擎和网络。配置见下方“自建 SearXNG”。
 - `/search time day|week|month|year|off` 限制发布时间，默认不限，选择随 `~/.weclaw/search.json` 持久化。SearXNG 只有天/周/月/年四档，没有“三天”；且不支持时间过滤的引擎会被整家跳过（例如 `brave`、`bing`）。默认不限是为了让 `合并` 真正合并两路结果。
 - `合并` 源：同时查自建 SearXNG 和内置 DuckDuckGo，按链接去重后交替排列；一路失败自动用另一路。开了时间过滤时只查 SearXNG（DuckDuckGo 没法按时间过滤，混进来会带回旧内容）。
 - 联网问题通常多等十几秒，最长约 30 秒封顶；闲聊速度不变。
 - 结果只给中文摘要（`/search` ≈400 字、自动 ≈700 字），不拼 URL（微信机器人文本里链接不可点）。
-- 搜索源选择持久化在 `~/.weclaw/search.json`；`search.provider` 只是首次默认。智能搜索开关在 `config.json` 的 `search.disable_auto`。
+- 搜索源选择持久化在 `~/.weclaw/search.json`；`search.provider` 只是首次默认。智能搜索开关默认关闭；多账号模式存账号设置，单账号模式存 `config.json` 的 `search.disable_auto`（显式 `false` 才开启）。
 
 ### 自建 SearXNG
 
@@ -724,7 +750,7 @@ weclaw upgrade
 ```
 
 - 升级前确认当前启动环境仍注入 `WECLAW_API_TOKEN`；新版缺少 Token 会拒绝启动，systemd 可能反复重启。
-- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.5.1 或更新版本，之后内置升级器恢复正常。
+- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.6.2 或更新版本，之后内置升级器恢复正常。
 - 从本仓库最新 Release（<https://github.com/KonoLLo/WeClaw-Plus/releases/latest>）下载对应平台的二进制并原地替换；会先比较版本号，本地比 Release 新时不动。
 - Linux + systemd：检测到 `weclaw` 服务在跑会自动 `systemctl restart weclaw`；前台或其他方式启动的，升级后自己重启。
 - Windows：在解压目录运行 `WeClaw-Plus_windows_amd64.exe upgrade`，完成后关闭机器人窗口、重新双击即可。
@@ -734,7 +760,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.1" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.2" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -748,11 +774,11 @@ sudo install -m 0755 weclaw /usr/local/bin/weclaw
 
 ## 陪伴状态与人生底座（开发中）
 
-> `main` 的 `1.6.10-dev` 开发代码；是否发布以 Release 为准。以下开关默认开，显式 `false` 才关。
+> 当前正式版 **1.6.2**。以下开关默认开，显式 `false` 才关。
 
 ### OXYZ 状态层
 
-- `oxyz.enabled`：总开关；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。
+- `oxyz.enabled`：总开关；未配置时默认开启，显式 `false` 才关闭；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。主动消息对所有活跃账号生效，不再只限管理员。
 - `snapshot_max_runes`：软目标，默认 300；`snapshot_hard_max_runes`：硬上限，默认 480。O/Z/Y/纠错为 hard 段，不因生活事实被挤掉。
 - 时间提示按 4h 或时间词触发；当前生活时段随快照注入。
 - `heartbeat` 是独立运维检查，不是陪伴主动消息；正常只回 `HEARTBEAT_OK`，异常才发直白中文。

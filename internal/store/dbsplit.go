@@ -36,6 +36,7 @@ var splitMemoryTables = []string{
 	"relation_state", "reflection_state", "user_activity", "kb_documents",
 	"agent_origin", "agent_origin_history", "y_psyche_state", "z_world_state",
 	"z_event_pool", "inner_monologue", "memory_traits",
+	"y_impulse_state", "signal_highlights",
 }
 
 var splitLogsTables = []string{

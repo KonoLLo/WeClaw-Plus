@@ -76,9 +76,9 @@ func TestParseCommand_NoPrefix(t *testing.T) {
 
 func TestParseCommand_SlashWithAgent(t *testing.T) {
 	h := newTestHandler()
-	names, msg := h.parseCommand("/claude explain this code")
-	if len(names) != 1 || names[0] != "claude" {
-		t.Errorf("expected [claude], got %v", names)
+	names, msg := h.parseCommand("/gemini explain this code")
+	if len(names) != 1 || names[0] != "gemini" {
+		t.Errorf("expected [gemini], got %v", names)
 	}
 	if msg != "explain this code" {
 		t.Errorf("expected 'explain this code', got %q", msg)
@@ -87,9 +87,9 @@ func TestParseCommand_SlashWithAgent(t *testing.T) {
 
 func TestParseCommand_AtPrefix(t *testing.T) {
 	h := newTestHandler()
-	names, msg := h.parseCommand("@claude explain this code")
-	if len(names) != 1 || names[0] != "claude" {
-		t.Errorf("expected [claude], got %v", names)
+	names, msg := h.parseCommand("@gemini explain this code")
+	if len(names) != 1 || names[0] != "gemini" {
+		t.Errorf("expected [gemini], got %v", names)
 	}
 	if msg != "explain this code" {
 		t.Errorf("expected 'explain this code', got %q", msg)
@@ -98,9 +98,9 @@ func TestParseCommand_AtPrefix(t *testing.T) {
 
 func TestParseCommand_MultiAgent(t *testing.T) {
 	h := newTestHandler()
-	names, msg := h.parseCommand("@cc @cx hello")
-	if len(names) != 2 || names[0] != "claude" || names[1] != "codex" {
-		t.Errorf("expected [claude codex], got %v", names)
+	names, msg := h.parseCommand("@gm @glm hello")
+	if len(names) != 2 || names[0] != "gemini" || names[1] != "zhipu" {
+		t.Errorf("expected [gemini zhipu], got %v", names)
 	}
 	if msg != "hello" {
 		t.Errorf("expected 'hello', got %q", msg)
@@ -109,9 +109,9 @@ func TestParseCommand_MultiAgent(t *testing.T) {
 
 func TestParseCommand_MultiAgentDedup(t *testing.T) {
 	h := newTestHandler()
-	names, msg := h.parseCommand("@cc @cc hello")
-	if len(names) != 1 || names[0] != "claude" {
-		t.Errorf("expected [claude] (deduped), got %v", names)
+	names, msg := h.parseCommand("@gm @gm hello")
+	if len(names) != 1 || names[0] != "gemini" {
+		t.Errorf("expected [gemini] (deduped), got %v", names)
 	}
 	if msg != "hello" {
 		t.Errorf("expected 'hello', got %q", msg)
@@ -120,9 +120,9 @@ func TestParseCommand_MultiAgentDedup(t *testing.T) {
 
 func TestParseCommand_SwitchOnly(t *testing.T) {
 	h := newTestHandler()
-	names, msg := h.parseCommand("/claude")
-	if len(names) != 1 || names[0] != "claude" {
-		t.Errorf("expected [claude], got %v", names)
+	names, msg := h.parseCommand("/gemini")
+	if len(names) != 1 || names[0] != "gemini" {
+		t.Errorf("expected [gemini], got %v", names)
 	}
 	if msg != "" {
 		t.Errorf("expected empty message, got %q", msg)
@@ -131,9 +131,9 @@ func TestParseCommand_SwitchOnly(t *testing.T) {
 
 func TestParseCommand_Alias(t *testing.T) {
 	h := newTestHandler()
-	names, msg := h.parseCommand("/cc write a function")
-	if len(names) != 1 || names[0] != "claude" {
-		t.Errorf("expected [claude] from /cc alias, got %v", names)
+	names, msg := h.parseCommand("/gm write a function")
+	if len(names) != 1 || names[0] != "gemini" {
+		t.Errorf("expected [gemini] from /gm alias, got %v", names)
 	}
 	if msg != "write a function" {
 		t.Errorf("expected 'write a function', got %q", msg)
@@ -144,9 +144,10 @@ func TestParseCommand_BuiltinProviderAliases(t *testing.T) {
 	h := newTestHandler()
 	cases := map[string]string{
 		"/gm 你好":  "gemini",
-		"/glm 你好": "glm",
+		"/glm 你好": "zhipu",
+		"/ds 你好":  "deepseek",
 		"@gm 你好":  "gemini",
-		"@cc 你好":  "claude",
+		"@cs 你好":  "custom",
 	}
 	for input, want := range cases {
 		names, msg := h.parseCommand(input)
@@ -161,10 +162,10 @@ func TestParseCommand_BuiltinProviderAliases(t *testing.T) {
 
 func TestParseCommand_CustomAlias(t *testing.T) {
 	h := newTestHandler()
-	h.customAliases = map[string]string{"ai": "claude", "c": "claude"}
+	h.customAliases = map[string]string{"ai": "gemini", "g": "gemini"}
 	names, msg := h.parseCommand("/ai hello")
-	if len(names) != 1 || names[0] != "claude" {
-		t.Errorf("expected [claude] from custom alias, got %v", names)
+	if len(names) != 1 || names[0] != "gemini" {
+		t.Errorf("expected [gemini] from custom alias, got %v", names)
 	}
 	if msg != "hello" {
 		t.Errorf("expected 'hello', got %q", msg)
@@ -174,13 +175,15 @@ func TestParseCommand_CustomAlias(t *testing.T) {
 func TestResolveAlias(t *testing.T) {
 	h := newTestHandler()
 	tests := map[string]string{
-		"cc":  "claude",
-		"cx":  "codex",
-		"oc":  "openclaw",
-		"cs":  "cursor",
-		"km":  "kimi",
-		"gm":  "gemini",
-		"ocd": "opencode",
+		"gm":   "gemini",
+		"glm":  "zhipu",
+		"ds":   "deepseek",
+		"kimi": "moonshot",
+		"qw":   "qwen",
+		"sf":   "siliconflow",
+		"gpt":  "openai",
+		"cc":   "anthropic",
+		"cs":   "custom",
 	}
 	for alias, want := range tests {
 		got := h.resolveAlias(alias)
@@ -240,68 +243,95 @@ func TestDefaultAgentLazyCreationAndRefresh(t *testing.T) {
 	}
 }
 
-func TestBuildHelpText(t *testing.T) {
-	text := buildHelpText()
+func TestHelpRegistryHidesDisabledFeatures(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetAccountPolicy(AccountPolicy{})
+	text := h.buildAccountHelp("all")
 	if text == "" {
-		t.Error("help text is empty")
+		t.Fatal("help text is empty")
 	}
-	for _, cmd := range []string{"/help cn", "/new", "/stop", "/jobs", "/undo", "/kb", "/artifacts", "/status", "/model", "/agent", "/mem", "/cron", "/search", "/read", "/voice", "/export"} {
-		if !strings.Contains(text, cmd) {
-			t.Errorf("help text should mention %s", cmd)
-		}
-	}
-	for _, hidden := range []string{"/vibe", "/image", "/video", "/accounts", "/cd", "/ws"} {
+	for _, hidden := range []string{"/vibe", "/img", "/vid", "/acct", "/file", "/job", "/diag"} {
 		if strings.Contains(text, hidden) {
-			t.Errorf("default-permission help should hide %s", hidden)
+			t.Errorf("disabled feature/admin command should be hidden: %s", hidden)
 		}
 	}
-	for _, alias := range []string{"/帮助", "/项目", "/模型", "/图", "/视频", "/账号", "/目录"} {
-		if strings.Contains(text, alias) {
-			t.Errorf("canonical help should not show Chinese alias %s", alias)
+	for _, shown := range []string{"/new", "/stat", "/mem", "/note", "/forget", "/mod", "/web", "/read", "/say", "/rem", "/send", "/resend", "/rev", "/src"} {
+		if !strings.Contains(text, shown) {
+			t.Errorf("ordinary help should mention %s", shown)
 		}
 	}
-	if !strings.Contains(text, "WeClaw·Plus 常用命令") {
-		t.Error("help text should use the customized product name")
+	if strings.Contains(text, "未开启") {
+		t.Error("disabled commands should be hidden, not marked as disabled")
 	}
 	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
 		t.Error("help text must separate every line with a blank line for WeChat")
 	}
 }
 
-func TestBuildAdvancedHelpText(t *testing.T) {
-	text := buildAdvancedHelpText()
-	for _, cmd := range []string{"/search", "/read", "/image", "/video", "/voice", "/export", "/kb search", "/artifacts", "/vibe confirm", "/vibe pause", "/vibe switch", "/model test", "/disk quota", "/cd"} {
-		if !strings.Contains(text, cmd) {
-			t.Errorf("advanced help should mention %s", cmd)
+func TestHelpRegistryShowsEnabledFeatures(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetAccountPolicy(AccountPolicy{Image: true, Video: true, Vibe: true})
+	text := h.buildAccountHelp("all")
+	for _, shown := range []string{"/vibe", "/img", "/vid"} {
+		if !strings.Contains(text, shown) {
+			t.Errorf("enabled feature command should be shown: %s", shown)
 		}
 	}
-	for _, alias := range []string{"/帮助", "/项目", "/模型", "/图", "/视频", "/账号", "/目录"} {
-		if strings.Contains(text, alias) {
-			t.Errorf("advanced help should not show Chinese alias %s", alias)
+	for _, hidden := range []string{"/acct", "/file", "/job", "/diag"} {
+		if strings.Contains(text, hidden) {
+			t.Errorf("admin command should stay hidden for ordinary accounts: %s", hidden)
 		}
-	}
-	if strings.Contains(text, "/ws") {
-		t.Error("removed workspace command must not appear in advanced help")
-	}
-	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
-		t.Error("advanced help must separate every line with a blank line for WeChat")
 	}
 }
 
-func TestBuildChineseHelpText(t *testing.T) {
-	text := buildChineseHelpText()
-	for _, cmd := range []string{"/帮助", "/新会话", "/状态", "/停止", "/任务", "/撤销", "/助手", "/模型", "/配置", "/性格", "/资料", "/产物", "/项目 confirm", "/项目 pause", "/项目 switch", "/搜索", "/读", "/图", "/视频", "/语音", "/音色", "/导出", "/记忆", "/定时", "/目录"} {
-		if !strings.Contains(text, cmd) {
-			t.Errorf("Chinese help should mention %s", cmd)
+func TestHelpRegistryAdminSeesAll(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetAccountPolicy(AccountPolicy{Admin: true})
+	text := h.buildAccountHelp("all")
+	for _, shown := range []string{"/vibe", "/img", "/vid", "/acct", "/file", "/job", "/disk", "/relation", "/diag"} {
+		if !strings.Contains(text, shown) {
+			t.Errorf("admin help should mention %s", shown)
 		}
 	}
-	for _, canonical := range []string{"/status", "/model", "/agent", "/vibe", "/image", "/video", "/kb", "/artifacts"} {
-		if strings.Contains(text, canonical) {
-			t.Errorf("Chinese help should not show canonical command %s", canonical)
+}
+
+func TestHelpRegistryChineseFiltersPolicy(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetAccountPolicy(AccountPolicy{})
+	text := h.buildAccountHelp("cn")
+	for _, hidden := range []string{"/项目", "/画图", "/视频", "/账号", "/文件", "/诊断"} {
+		if strings.Contains(text, hidden) {
+			t.Errorf("disabled feature/admin command should be hidden in Chinese help: %s", hidden)
+		}
+	}
+	for _, shown := range []string{"/新会话", "/状态", "/记住", "/记忆", "/忘记", "/换模型", "/语音", "/发我", "/发图", "/复盘", "/搜索源"} {
+		if !strings.Contains(text, shown) {
+			t.Errorf("Chinese help should mention %s", shown)
 		}
 	}
 	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
 		t.Error("Chinese help must separate every line with a blank line for WeChat")
+	}
+}
+
+func TestUnknownSlashCommandDetection(t *testing.T) {
+	h := newTestHandler()
+	h.agents["claude"] = &fakeAgent{}
+	if !h.shouldRejectUnknownSlash("/nope", nil) {
+		t.Error("unknown slash without an agent token should be rejected")
+	}
+	if !h.shouldRejectUnknownSlash("/nope hi", []string{"nope"}) {
+		t.Error("unknown slash agent token should be rejected")
+	}
+	if h.shouldRejectUnknownSlash("/claude hi", []string{"claude"}) {
+		t.Error("known agent route must not be rejected")
+	}
+	if h.shouldRejectUnknownSlash("hello", nil) {
+		t.Error("plain chat must not be treated as an unknown command")
+	}
+	h.defaultName = "hermes"
+	if h.shouldRejectUnknownSlash("/nope", nil) {
+		t.Error("Hermes native slash commands must pass through")
 	}
 }
 

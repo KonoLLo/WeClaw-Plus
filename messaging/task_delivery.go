@@ -111,6 +111,7 @@ func (h *Handler) deliverChatTaskResult(ctx context.Context, client *ilink.Clien
 			attachments = append(attachments, path)
 		}
 	}
+	reply = rewriteReplyWithAttachmentResults(reply, attachments, nil)
 	if err := deliverTaskResult(ctx, h.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
 		Text: reply, Attachments: attachments, ImageURLs: ExtractImageURLs(reply),
 	}); err != nil {

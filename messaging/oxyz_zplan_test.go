@@ -78,6 +78,31 @@ func newZPlanHandler(t *testing.T) (*store.DB, string) {
 	return db, userID
 }
 
+func TestRunZPlanBackfillSavesLifeWithoutDuplicateEvents(t *testing.T) {
+	db, userID := newZPlanHandler(t)
+	now := time.Date(2026, 12, 1, 19, 0, 0, 0, time.Local)
+	today := now.Format("2006-01-02")
+	reply := `{"activity":"上班","physical_energy":70,"events":[{"kind":"work","seed":"项目要评审","trigger":"评审被推迟","detail":"会议室里主管临时改期","weight":3}],
+		"profile":{"world_kind":"deep_sea","roles":["鲸鱼娘"],"resources":{"currency":"贝壳"},"needs":{"sleep":true},"routine_hints":"白天巡游"},
+		"schedule":[{"start":"09:00","end":"12:00","kind":"值班","need":"work","title":"灯塔值班","location":"灯塔","energy_cost":10}]}`
+	if err := runZPlanBackfill(db, zPlanStub{reply: reply}, 1, userID, now, today, rand.New(rand.NewSource(3))); err != nil {
+		t.Fatal(err)
+	}
+	profile, ok, err := db.GetLifeProfile(1, userID)
+	if err != nil || !ok || profile.WorldKind != "deep_sea" {
+		t.Fatalf("profile=%#v ok=%v err=%v", profile, ok, err)
+	}
+	blocks, err := db.ListLifeSchedule(1, userID, today)
+	if err != nil || len(blocks) != 2 || blocks[0].Title != "灯塔值班" || blocks[1].EndMin != 24*60 {
+		t.Fatalf("blocks=%#v err=%v", blocks, err)
+	}
+	assertEveningTitle(t, blocks[1].Title, profile)
+	events, err := db.ListZEventsSince(1, userID, today)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("backfill must not insert Z events: %#v err=%v", events, err)
+	}
+}
+
 func TestRunZPlanSamplingInvariants(t *testing.T) {
 	db, userID := newZPlanHandler(t)
 	now := time.Date(2026, 12, 1, 4, 10, 0, 0, time.Local)

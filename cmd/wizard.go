@@ -127,7 +127,7 @@ func runKeyWizard(reader *bufio.Reader, cfg *config.Config) error {
 			APIKey:         geminiKey,
 			Model:          "gemini-3.5-flash-lite",
 			Models:         []string{"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"},
-			MaxHistory:     20,
+			MaxHistory:     15,
 			TimeoutSeconds: 300,
 		}
 	}
@@ -138,7 +138,7 @@ func runKeyWizard(reader *bufio.Reader, cfg *config.Config) error {
 			APIKey:         zhipuKey,
 			Model:          "glm-4.5-flash",
 			Models:         []string{"glm-4.5-flash", "glm-4-flash-250414", "glm-4.1v-thinking-flash"},
-			MaxHistory:     20,
+			MaxHistory:     15,
 			TimeoutSeconds: 300,
 		}
 	}

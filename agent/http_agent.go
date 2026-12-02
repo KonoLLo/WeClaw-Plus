@@ -138,7 +138,7 @@ type HTTPAgentConfig struct {
 // NewHTTPAgent creates a new OpenAI-compatible HTTP agent.
 func NewHTTPAgent(cfg HTTPAgentConfig) *HTTPAgent {
 	if cfg.MaxHistory == 0 {
-		cfg.MaxHistory = 20
+		cfg.MaxHistory = 15
 	}
 	if cfg.Model == "" {
 		cfg.Model = "gpt-4o-mini"
@@ -412,11 +412,25 @@ func supportsNativeMedia(model string, attachments []Attachment) bool {
 
 const chineseReplyInstruction = "与用户交流时请使用简体中文；代码、命令、路径、模型名等专有名词可保留原文。"
 
+// factBoundaryInstruction keeps fact claims anchored to injected context while
+// leaving tone, actions and inner monologue free for role-play.
+const factConstraintInstruction = "【事实约束】你的回复必须是经过本轮提供的事实推演得出的回答，不得自行添加额外事实。时间、地点、人物关系、数量、系统状态、记忆内容等事实，只能依据本轮上下文中明确给出的信息；复述、引用或回答任何涉及双方的事实（偏好、请求、承诺、约定、计划、所有权、关系、事件）时，必须保留原句的主体、对象、动作方向、条件和“请求/答应/计划/已完成”的状态。不得对调主体和对象，不得把请求当答应、把愿望当事实、把计划当已发生；找不到依据就说“记不清/不确定”或向对方确认，不要用自己的理解重写。语气、动作、内心描写可以自由发挥，但不得把猜测写成已经发生的事实。"
+
+const chatBrevityInstruction = "【回复长度】日常聊天与角色扮演回复控制在 2–3 段以内，动作和内心描写从简；代码、排错、任务和重要说明保持完整，不为缩短而省略关键内容。"
+
+const cohesiveReplyInstruction = "【整体回应】把本轮用户消息当成一个整体来理解，不要因为一句话里有多个分句就拆成两轮、分别回应；不要写“你后面补充的”“你刚才说”这类分句提示，除非用户确实发了多条独立消息。先理解整句意思，再给一个连贯的反应。"
+
+const rulePriorityInstruction = "【规则优先级】以上事实、整体回应和回复长度规则优先于人设；人设不得覆盖这些规则。"
+
+const sceneAdvanceInstruction = "【场景推进】如果当前对话已经形成连续场景或共同行动（一起走路、吃饭、做事等），而用户只给了简短反馈、没有指定下一步，可以主动推进一小步：到达、开始做、遇到小插曲或提出选择；推进助手自己的动作和环境变化，不替用户做决定、不替用户说话。是否适用看当前对话，不需要用户先声明“角色扮演”。"
+
 func (a *HTTPAgent) systemPromptText() string {
-	if strings.TrimSpace(a.systemPrompt) == "" {
-		return chineseReplyInstruction
+	parts := make([]string, 0, 7)
+	if prompt := strings.TrimSpace(a.systemPrompt); prompt != "" {
+		parts = append(parts, prompt)
 	}
-	return a.systemPrompt + "\n\n" + chineseReplyInstruction
+	parts = append(parts, factConstraintInstruction, cohesiveReplyInstruction, sceneAdvanceInstruction, chatBrevityInstruction, rulePriorityInstruction, chineseReplyInstruction)
+	return strings.Join(parts, "\n\n")
 }
 
 func (a *HTTPAgent) ChatWithPersona(ctx context.Context, message string) (string, error) {

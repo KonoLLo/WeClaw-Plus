@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -53,7 +54,9 @@ func (d *DB) SaveAgentOrigin(accountID int64, userID string, origin AgentOrigin,
 	}
 	defer tx.Rollback()
 	var version int64
-	_ = tx.QueryRow(`SELECT version FROM agent_origin WHERE account_id=? AND user_id=?`, accountID, userID).Scan(&version)
+	var oldWorld string
+	_ = tx.QueryRow(`SELECT version, world_dict FROM agent_origin WHERE account_id=? AND user_id=?`,
+		accountID, userID).Scan(&version, &oldWorld)
 	version++
 	blob, _ := json.Marshal(origin)
 	if _, err := tx.Exec(`INSERT INTO agent_origin_history(account_id, user_id, snapshot, reason, created_at)
@@ -73,7 +76,33 @@ func (d *DB) SaveAgentOrigin(accountID int64, userID string, origin AgentOrigin,
 	if err != nil {
 		return err
 	}
+	// 世界观/特征变化后，旧日历可能不再适用：清空 calendar 与缺失计数，
+	// 让后续 z_plan 重新尝试，避免 __none__ 永久锁死。
+	if strings.TrimSpace(oldWorld) != "" && worldDictChanged(oldWorld, origin.WorldDict) {
+		if _, err := tx.Exec(`UPDATE life_profile SET calendar_json='' WHERE account_id=? AND user_id=?`,
+			accountID, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM oxyz_job_state
+			WHERE account_id=? AND user_id=? AND kind='calendar_missing'`,
+			accountID, userID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+func worldDictChanged(oldRaw, newRaw string) bool {
+	oldRaw = strings.TrimSpace(oldRaw)
+	newRaw = strings.TrimSpace(newRaw)
+	if oldRaw == newRaw {
+		return false
+	}
+	var oldMap, newMap map[string]any
+	if json.Unmarshal([]byte(oldRaw), &oldMap) != nil || json.Unmarshal([]byte(newRaw), &newMap) != nil {
+		return true
+	}
+	return !reflect.DeepEqual(oldMap, newMap)
 }
 
 func (d *DB) UpdateAgentEvolvedTraits(accountID int64, userID, traits string) error {
@@ -203,6 +232,25 @@ func (d *DB) InsertZEvents(accountID int64, userID string, events []ZEvent) erro
 		}
 	}
 	return tx.Commit()
+}
+
+// ZEventTitleAtChainStep returns the title of an event in the same chain at
+// the given step, regardless of day, so a later node can name its cause.
+func (d *DB) ZEventTitleAtChainStep(accountID int64, userID, chainID string, step int) (string, bool, error) {
+	if strings.TrimSpace(chainID) == "" || step < 0 {
+		return "", false, nil
+	}
+	var title string
+	err := d.memDB().QueryRow(`SELECT title FROM z_event_pool
+		WHERE account_id=? AND user_id=? AND chain_id=? AND chain_step=?
+		ORDER BY id DESC LIMIT 1`, accountID, userID, chainID, step).Scan(&title)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(title), title != "", nil
 }
 
 func (d *DB) ListZEvents(accountID int64, userID, day string, stages ...string) ([]ZEvent, error) {
@@ -340,6 +388,24 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
+// SecretUnlockAt returns the last time a secret was unlocked for this user.
+func (d *DB) SecretUnlockAt(accountID int64, userID string) time.Time {
+	var updated int64
+	_ = d.memDB().QueryRow(`SELECT updated_at FROM oxyz_job_state
+		WHERE account_id=? AND user_id=? AND kind='secret_unlock' AND period_key='last'`,
+		accountID, userID).Scan(&updated)
+	return fromUnix(updated)
+}
+
+// CountOXYZJobsSince counts job rows of one kind updated at or after the cutoff.
+func (d *DB) CountOXYZJobsSince(accountID int64, userID, kind string, since time.Time) (int, error) {
+	var count int
+	err := d.memDB().QueryRow(`SELECT COUNT(*) FROM oxyz_job_state
+		WHERE account_id=? AND user_id=? AND kind=? AND updated_at>=?`,
+		accountID, userID, kind, since.Unix()).Scan(&count)
+	return count, err
+}
+
 func (d *DB) OXYZJobDone(accountID int64, userID, kind, periodKey string) bool {
 	var status string
 	err := d.memDB().QueryRow(`SELECT status FROM oxyz_job_state
@@ -349,10 +415,14 @@ func (d *DB) OXYZJobDone(accountID int64, userID, kind, periodKey string) bool {
 }
 
 func (d *DB) MarkOXYZJob(accountID int64, userID, kind, periodKey, status string) error {
+	return d.MarkOXYZJobAt(accountID, userID, kind, periodKey, status, time.Now())
+}
+
+func (d *DB) MarkOXYZJobAt(accountID int64, userID, kind, periodKey, status string, at time.Time) error {
 	_, err := d.memDB().Exec(`INSERT INTO oxyz_job_state(account_id, user_id, kind, period_key, status, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, user_id, kind, period_key) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at`,
-		accountID, userID, kind, periodKey, status, time.Now().Unix())
+		accountID, userID, kind, periodKey, status, at.Unix())
 	return err
 }
 
@@ -420,12 +490,13 @@ type OpenEventChain struct {
 	ID         string
 	Step       int
 	Title      string
+	Kind       string
 	Hint       string
 	ExpiresDay string
 }
 
 func (d *DB) ListOpenEventChains(accountID int64, userID, today string, now time.Time) ([]OpenEventChain, error) {
-	rows, err := d.memDB().Query(`SELECT chain_id, chain_step, title, chain_hint, expires_day
+	rows, err := d.memDB().Query(`SELECT chain_id, chain_step, title, kind, chain_hint, expires_day
 		FROM z_event_pool WHERE account_id=? AND user_id=? AND chain_id<>'' AND chain_open=1
 		AND expires_day>=? AND (activate_at=0 OR activate_at<=?) ORDER BY id DESC`,
 		accountID, userID, today, now.Unix())
@@ -437,7 +508,7 @@ func (d *DB) ListOpenEventChains(accountID int64, userID, today string, now time
 	var chains []OpenEventChain
 	for rows.Next() {
 		var chain OpenEventChain
-		if err := rows.Scan(&chain.ID, &chain.Step, &chain.Title, &chain.Hint, &chain.ExpiresDay); err != nil {
+		if err := rows.Scan(&chain.ID, &chain.Step, &chain.Title, &chain.Kind, &chain.Hint, &chain.ExpiresDay); err != nil {
 			return nil, err
 		}
 		if seen[chain.ID] {
@@ -457,6 +528,236 @@ func (d *DB) CloseEventChain(accountID int64, userID, chainID string) error {
 	_, err := d.memDB().Exec(`UPDATE z_event_pool SET chain_open=0
 		WHERE account_id=? AND user_id=? AND chain_id=? AND chain_open=1`, accountID, userID, chainID)
 	return err
+}
+
+// SignalHighlight 是 heal/close/hurt 的原始事实，只供夜间模型提取记忆，
+// 不直接写入 memory_entries，也不携带任何结论。
+type SignalHighlight struct {
+	ID        int64
+	ChainID   string
+	Signal    string
+	UserText  string
+	CreatedAt time.Time
+}
+
+type ImpulseState struct {
+	Valence float64
+	Energy  int
+}
+
+// GetActiveImpulse 返回尚未过期的短期心情/体力偏移；过期行视为 0，无需清理。
+func (d *DB) GetActiveImpulse(accountID int64, userID string, now time.Time) (ImpulseState, bool, error) {
+	var state ImpulseState
+	err := d.memDB().QueryRow(`SELECT valence, energy FROM y_impulse_state
+		WHERE account_id=? AND user_id=? AND until>?`, accountID, userID, now.Unix()).Scan(&state.Valence, &state.Energy)
+	if err == sql.ErrNoRows {
+		return ImpulseState{}, false, nil
+	}
+	if err != nil {
+		return ImpulseState{}, false, err
+	}
+	return state, true, nil
+}
+
+func upsertImpulseTx(tx *sql.Tx, accountID int64, userID string, valence float64, energy int, until, now time.Time, reason string) error {
+	_, err := tx.Exec(`INSERT INTO y_impulse_state(account_id, user_id, valence, energy, until, reason, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, user_id) DO UPDATE SET valence=excluded.valence, energy=excluded.energy,
+			until=excluded.until, reason=excluded.reason, updated_at=excluded.updated_at`,
+		accountID, userID, valence, energy, until.Unix(), reason, now.Unix())
+	return err
+}
+
+func insertSignalHighlightTx(tx *sql.Tx, accountID int64, userID, chainID, signal, userText string, now time.Time) error {
+	_, err := tx.Exec(`INSERT INTO signal_highlights(account_id, user_id, chain_id, signal, user_text, created_at, consumed)
+		VALUES(?, ?, ?, ?, ?, ?, 0)`, accountID, userID, chainID, signal, truncateStoreRunes(userText, 200), now.Unix())
+	return err
+}
+
+func truncateStoreRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// CloseEventChainWithSignal closes an open chain, applies the one-time positive
+// state feedback, writes the 90-minute impulse and records the highlight in
+// one transaction. A repeated heal cannot stack because the chain can close
+// only once. unlockSecret lowers one secret private fact to familiar, still
+// subject to the ordinary relation-stage gate.
+func (d *DB) CloseEventChainWithSignal(accountID int64, userID, chainID, signal, userText string, impulse float64, impulseEnergy int, until, now time.Time, unlockSecret bool) (bool, error) {
+	if chainID == "" {
+		return false, nil
+	}
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE z_event_pool SET chain_open=0
+		WHERE account_id=? AND user_id=? AND chain_id=? AND chain_open=1`, accountID, userID, chainID)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE z_world_state SET physical_energy = MIN(100, physical_energy + 10)
+		WHERE account_id=? AND user_id=?`, accountID, userID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE y_psyche_state SET valence = MIN(1.0, MAX(-1.0, valence + 0.05)), last_update=?
+		WHERE account_id=? AND user_id=?`, now.Unix(), accountID, userID); err != nil {
+		return false, err
+	}
+	if err := upsertImpulseTx(tx, accountID, userID, impulse, impulseEnergy, until, now, signal); err != nil {
+		return false, err
+	}
+	if err := insertSignalHighlightTx(tx, accountID, userID, chainID, signal, userText, now); err != nil {
+		return false, err
+	}
+	if unlockSecret {
+		res, err := tx.Exec(`UPDATE life_private_facts SET visibility='familiar'
+			WHERE id = (SELECT id FROM life_private_facts
+				WHERE account_id=? AND user_id=? AND visibility='secret' ORDER BY id LIMIT 1)
+			AND account_id=? AND user_id=?`, accountID, userID, accountID, userID)
+		if err != nil {
+			return false, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			if _, err := tx.Exec(`INSERT INTO oxyz_job_state(account_id, user_id, kind, period_key, status, updated_at)
+				VALUES(?, ?, 'secret_unlock', 'last', 'done', ?)
+				ON CONFLICT(account_id, user_id, kind, period_key) DO UPDATE SET
+					status=excluded.status, updated_at=excluded.updated_at`,
+				accountID, userID, now.Unix()); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ApplyChainHurtSignal applies the negative valence feedback, impulse and
+// highlight atomically. jobKey is the 30-minute cooldown bucket; the marker is
+// inserted in the same transaction so a failed write cannot consume it.
+func (d *DB) ApplyChainHurtSignal(accountID int64, userID, chainID, signal, userText, jobKey string, impulse float64, until, now time.Time) (applied bool, cooldown bool, err error) {
+	if chainID == "" {
+		return false, false, nil
+	}
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+	if jobKey != "" {
+		res, err := tx.Exec(`INSERT OR IGNORE INTO oxyz_job_state(account_id, user_id, kind, period_key, status, updated_at)
+			VALUES(?, ?, 'chain_hurt', ?, 'done', ?)`, accountID, userID, jobKey, now.Unix())
+		if err != nil {
+			return false, false, err
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return false, true, nil
+		}
+	}
+	res, err := tx.Exec(`UPDATE y_psyche_state
+		SET valence = MIN(1.0, MAX(-1.0, valence - 0.1)), last_update=?
+		WHERE account_id=? AND user_id=?`, now.Unix(), accountID, userID)
+	if err != nil {
+		return false, false, err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return false, false, nil
+	}
+	if err := upsertImpulseTx(tx, accountID, userID, impulse, 0, until, now, signal); err != nil {
+		return false, false, err
+	}
+	if err := insertSignalHighlightTx(tx, accountID, userID, chainID, signal, userText, now); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}
+
+// ApplyBaselineSignal records a comfort/hurt signal when no event chain exists.
+// It only writes the short-lived impulse and a highlight; base Y is untouched.
+func (d *DB) ApplyBaselineSignal(accountID int64, userID, signal, userText string, impulse float64, impulseEnergy int, until, now time.Time) (bool, error) {
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := upsertImpulseTx(tx, accountID, userID, impulse, impulseEnergy, until, now, signal); err != nil {
+		return false, err
+	}
+	if err := insertSignalHighlightTx(tx, accountID, userID, "", signal, userText, now); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (d *DB) ListPendingSignalHighlights(accountID int64, userID string, limit int) ([]SignalHighlight, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := d.memDB().Query(`SELECT id, chain_id, signal, user_text, created_at
+		FROM signal_highlights WHERE account_id=? AND user_id=? AND consumed=0
+		ORDER BY id LIMIT ?`, accountID, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SignalHighlight
+	for rows.Next() {
+		var item SignalHighlight
+		var created int64
+		if err := rows.Scan(&item.ID, &item.ChainID, &item.Signal, &item.UserText, &created); err != nil {
+			return nil, err
+		}
+		item.CreatedAt = fromUnix(created)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) MarkSignalHighlightsConsumed(accountID int64, userID string, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, accountID, userID)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	_, err := d.memDB().Exec(`UPDATE signal_highlights SET consumed=1
+		WHERE account_id=? AND user_id=? AND id IN (`+placeholders(len(ids))+`)`, args...)
+	return err
+}
+
+// PurgeStaleSignalHighlights removes stale highlights: pending ones after a
+// short retention, consumed ones after a longer audit retention.
+func (d *DB) PurgeStaleSignalHighlights(accountID int64, userID string, pendingBefore, consumedBefore time.Time) (int64, error) {
+	res, err := d.memDB().Exec(`DELETE FROM signal_highlights
+		WHERE account_id=? AND user_id=?
+		AND ((consumed=0 AND created_at<?) OR (consumed=1 AND created_at<?))`,
+		accountID, userID, pendingBefore.Unix(), consumedBefore.Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // ApplyChainImpact 只在事件第一次激活时扣一次 Z 体力/Y valence；防重复。

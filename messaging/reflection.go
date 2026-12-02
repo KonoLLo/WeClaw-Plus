@@ -20,6 +20,9 @@ const (
 	reflectionRetry2   = 30 * time.Minute
 	reflectionRetry3   = 60 * time.Minute
 	reflectionMaxTries = 3
+
+	signalHighlightRetention         = 30 * 24 * time.Hour
+	signalHighlightConsumedRetention = 180 * 24 * time.Hour
 )
 
 type reflectionWindow struct {
@@ -153,12 +156,31 @@ func (m *ReflectionManager) runDue(user store.ArchiveUser, window reflectionWind
 }
 
 func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWindow) {
+	if window.kind == "day" {
+		now := time.Now().In(m.loc)
+		pendingCutoff := now.Add(-signalHighlightRetention)
+		consumedCutoff := now.Add(-signalHighlightConsumedRetention)
+		if purged, err := m.db.PurgeStaleSignalHighlights(user.AccountID, user.UserID, pendingCutoff, consumedCutoff); err != nil {
+			log.Printf("[reflection] purge stale highlights failed for %s: %v", user.UserID, err)
+		} else if purged > 0 {
+			log.Printf("[reflection] purged %d stale highlight(s) for %s", purged, user.UserID)
+		}
+	}
 	lines, err := m.readDB.ArchiveLinesSince(user.AccountID, user.UserID, window.start, window.end, reflectionMaxLines)
 	if err != nil {
 		m.fail(user, window, "读取原话失败："+err.Error(), time.Now().In(m.loc))
 		return
 	}
-	if len(lines) == 0 {
+	// 高光只在日复盘消费；模型失败时保持 consumed=0，第二天继续重试。
+	var highlights []store.SignalHighlight
+	if window.kind == "day" {
+		if pending, err := m.db.ListPendingSignalHighlights(user.AccountID, user.UserID, 10); err == nil {
+			highlights = pending
+		} else {
+			log.Printf("[reflection] read highlights failed for %s: %v", user.UserID, err)
+		}
+	}
+	if len(lines) == 0 && len(highlights) == 0 {
 		_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
 		return
 	}
@@ -173,7 +195,11 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 	if m.memory != nil {
 		existing = m.memory.List(user.UserID)
 	}
-	prompt := buildReflectionPrompt(window.kind, window.key, formatReflectionTranscript(lines), existing)
+	transcript := formatReflectionTranscript(lines)
+	if transcript == "" {
+		transcript = "（当天没有聊天记录）"
+	}
+	prompt := buildReflectionPrompt(window.kind, window.key, transcript, existing, highlights)
 	if agent.EstimateTokens(prompt) > m.budget {
 		m.fail(user, window, fmt.Sprintf("复盘预算不足（>%d tokens）", m.budget), time.Now().In(m.loc))
 		return
@@ -201,8 +227,17 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 			_ = m.db.SetMemoryEmotionTag(user.AccountID, user.UserID, entry.ID, tag)
 		}
 	}
+	if len(highlights) > 0 {
+		ids := make([]int64, 0, len(highlights))
+		for _, item := range highlights {
+			ids = append(ids, item.ID)
+		}
+		if err := m.db.MarkSignalHighlightsConsumed(user.AccountID, user.UserID, ids); err != nil {
+			log.Printf("[reflection] mark highlights consumed failed for %s: %v", user.UserID, err)
+		}
+	}
 	_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
-	log.Printf("[reflection] %s %s for %s: %d line(s), %d memory item(s)", window.kind, window.key, user.UserID, len(lines), saved)
+	log.Printf("[reflection] %s %s for %s: %d line(s), %d highlight(s), %d memory item(s)", window.kind, window.key, user.UserID, len(lines), len(highlights), saved)
 }
 
 func (m *ReflectionManager) fail(user store.ArchiveUser, window reflectionWindow, reason string, now time.Time) {
@@ -230,7 +265,7 @@ func (m *ReflectionManager) fail(user store.ArchiveUser, window reflectionWindow
 			botID = m.botFor(user.AccountID)
 		}
 		if botID != "" && rawUser != "" {
-			text := fmt.Sprintf("记忆复盘连续失败 %d 次（%s %s）：%s\n\n回复 /mem reflect retry 重试。", attempts, window.kind, window.key, reason)
+			text := fmt.Sprintf("记忆复盘连续失败 %d 次（%s %s）：%s\n\n回复 /复盘 retry 重试。", attempts, window.kind, window.key, reason)
 			if err := EnqueuePendingNotification(botID, rawUser, text); err != nil {
 				log.Printf("[reflection] enqueue notice failed: %v", err)
 			}
@@ -290,8 +325,19 @@ func formatReflectionTranscript(lines []store.ArchiveHit) string {
 	return b.String()
 }
 
-func buildReflectionPrompt(kind, periodKey, transcript string, existing []MemoryEntry) string {
+func buildReflectionPrompt(kind, periodKey, transcript string, existing []MemoryEntry, highlights []store.SignalHighlight) string {
 	label := map[string]string{"day": "当天", "week": "这一周", "month": "这个月"}[kind]
+	highlightSection := ""
+	if len(highlights) > 0 {
+		var b strings.Builder
+		b.WriteString("\n关键时刻（用户在你状态不好时的关心/解决，或攻击/冷落；可能发生在某条事件链上，也可能只是当时的低落）：\n")
+		for _, item := range highlights {
+			fmt.Fprintf(&b, "- [%d] %s %s：%s\n", item.ID, item.CreatedAt.In(time.Local).Format("01-02 15:04"),
+				item.Signal, truncateRecallSnippet(item.UserText))
+		}
+		b.WriteString("- 这些片段只在确实形成值得长期记住的关系事实时才写入 memories（如用户在你难受时的固定照顾方式）；普通的单句安慰仍按 event 处理，不要写“她很感动/她被治愈”这类系统结论。\n")
+		highlightSection = b.String()
+	}
 	return fmt.Sprintf(`你是长期记忆整理器。下面是用户与助手在%s（%s）的聊天摘录。请提炼 1-3 条值得长期记住的记忆。
 
 规则：
@@ -301,12 +347,12 @@ func buildReflectionPrompt(kind, periodKey, transcript string, existing []Memory
 - 每条给一个 emotion_tag（委屈/开心/愤怒/平静/焦虑/难过，选最贴近的）。
 - 输出 JSON：{"memories":[{"text":"…","emotion_tag":"平静","category":"profile|work|note","layer":"profile|fact|event","basis":"explicit|behavior|inferred","confidence":0.6,"occurrences":1,"replaces_id":0}]}
 - 没有值得记的就输出 {"memories":[]}；只输出 JSON，不要解释。
-
+%s
 已有记忆：
 %s
 
 聊天摘录：
-%s`, label, periodKey, formatMemoryForExtraction(existing), transcript)
+%s`, label, periodKey, highlightSection, formatMemoryForExtraction(existing), transcript)
 }
 
 // SetReflectionManager wires the scheduler into the handler for /mem reflect.
@@ -365,7 +411,7 @@ func (h *Handler) handleReflectCommand(ctx context.Context, client *ilink.Client
 			}
 			b.WriteString("\n")
 		}
-		b.WriteString("失败任务可回复 /mem reflect retry 重置。")
+		b.WriteString("失败任务可回复 /复盘 retry 重置。")
 		reply = b.String()
 	case "retry", "重试":
 		if h.usage == nil {
@@ -379,7 +425,7 @@ func (h *Handler) handleReflectCommand(ctx context.Context, client *ilink.Client
 		}
 		reply = fmt.Sprintf("已重置 %d 条失败任务，下一轮复盘会自动重试。", count)
 	default:
-		reply = "用法：/mem reflect status 查看状态；/mem reflect retry 重置失败任务。"
+		reply = "用法：/复盘 查看状态；/复盘 retry 重置失败任务。"
 	}
 	h.sendBridgeText(ctx, client, msg, reply, clientID)
 	return true

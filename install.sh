@@ -7,7 +7,8 @@ INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 case "$OS" in
-  darwin|linux) ;;
+  darwin) echo "macOS prebuilt releases are no longer provided. Build from source instead." >&2; exit 1 ;;
+  linux) ;;
   *) echo "Unsupported OS: $OS" >&2; exit 1 ;;
 esac
 
@@ -83,11 +84,6 @@ echo "Previous binary (if any) kept at ${BACKUP}"
 $RUN ls -1t "${INSTALL_DIR}/.${BINARY}.bak."* 2>/dev/null | tail -n +4 | while IFS= read -r old; do
   $RUN rm -f -- "$old"
 done
-
-if [ "$OS" = "darwin" ]; then
-  xattr -d com.apple.quarantine "$DEST" 2>/dev/null || true
-  xattr -d com.apple.provenance "$DEST" 2>/dev/null || true
-fi
 
 echo ""
 echo "weclaw ${VERSION} installed to ${DEST}"

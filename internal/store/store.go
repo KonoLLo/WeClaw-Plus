@@ -341,7 +341,7 @@ func migrate(conn *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS account_settings (
 			account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
 			default_agent TEXT NOT NULL DEFAULT '',
-			auto_search INTEGER NOT NULL DEFAULT 1 CHECK (auto_search IN (0, 1)),
+			auto_search INTEGER NOT NULL DEFAULT 0 CHECK (auto_search IN (0, 1)),
 			search_provider TEXT NOT NULL DEFAULT '',
 			image_enabled INTEGER NOT NULL DEFAULT 0 CHECK (image_enabled IN (0, 1)),
 			video_enabled INTEGER NOT NULL DEFAULT 0 CHECK (video_enabled IN (0, 1)),

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
@@ -290,14 +291,14 @@ func (h *Handler) saveSetupKey(ctx context.Context, client *ilink.Client, msg il
 			}
 			items = append(items, fmt.Sprintf("%d. %s", i+1, name))
 		}
-		lines = append(lines, "", "自动读到这些模型，回复编号选用：", strings.Join(items, "\n"))
+		lines = append(lines, "", "自动读到这些模型，回复编号或名称选用（可一次输入多个）：", strings.Join(items, "\n"))
 		if len(models) > len(shown) {
 			lines = append(lines, fmt.Sprintf("（还有 %d 个没列出，直接输入模型名也能添加）", len(models)-len(shown)))
 		}
 	} else if modelsErr != nil {
-		lines = append(lines, "", fmt.Sprintf("这个服务商没有公开模型列表（%s）。", modelsErr.Error()), "直接回复模型名称添加，例如 glm-4.5-flash；免费模型也可能查不到，同样手输。")
+		lines = append(lines, "", fmt.Sprintf("这个服务商没有公开模型列表（%s）。", modelsErr.Error()), "直接回复模型名称添加，多个用逗号或换行分隔，例如 glm-4.5-flash, glm-4.7-flash；免费模型也可能查不到，同样手输。")
 	} else {
-		lines = append(lines, "", "模型列表是空的，直接回复模型名称添加。")
+		lines = append(lines, "", "模型列表是空的，直接回复模型名称添加，多个用逗号或换行分隔。")
 	}
 	lines = append(lines, "", setupCancelHint)
 	h.sendSetup(ctx, client, msg, strings.Join(lines, "\n"), clientID)
@@ -313,37 +314,74 @@ func (h *Handler) listSetupModels(ctx context.Context, setup *AccountSetup, entr
 	return provider.ListModels(listCtx, entry.Protocol, modelsURL, apiKey)
 }
 
+type setupModelChoice struct {
+	id      string
+	display string
+	source  string
+}
+
+func parseSetupModelChoices(text string, models []provider.Model) ([]setupModelChoice, []string) {
+	fields := strings.FieldsFunc(strings.TrimSpace(text), func(r rune) bool {
+		return unicode.IsSpace(r) || r == ',' || r == '，' || r == ';' || r == '；'
+	})
+	choices := make([]setupModelChoice, 0, len(fields))
+	invalid := make([]string, 0)
+	seen := make(map[string]struct{}, len(fields))
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			continue
+		}
+		if index, err := strconv.Atoi(field); err == nil {
+			if index < 1 || index > len(models) {
+				invalid = append(invalid, field)
+				continue
+			}
+			model := models[index-1]
+			if _, ok := seen[model.ID]; ok {
+				continue
+			}
+			seen[model.ID] = struct{}{}
+			choices = append(choices, setupModelChoice{id: model.ID, display: model.DisplayName, source: "discovered"})
+			continue
+		}
+		if len([]rune(field)) > 120 {
+			invalid = append(invalid, field)
+			continue
+		}
+		if _, ok := seen[field]; ok {
+			continue
+		}
+		seen[field] = struct{}{}
+		choices = append(choices, setupModelChoice{id: field, display: field, source: "manual"})
+	}
+	return choices, invalid
+}
+
 func (h *Handler) finishSetup(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, userID string, setup *AccountSetup, draft *setupDraft, text, clientID string) {
-	chosen := strings.TrimSpace(text)
-	source := "manual"
-	display := ""
-	if index, err := strconv.Atoi(chosen); err == nil && index >= 1 && index <= len(draft.models) {
-		model := draft.models[index-1]
-		chosen = model.ID
-		display = model.DisplayName
-		source = "discovered"
-	}
-	if chosen == "" {
-		h.sendSetup(ctx, client, msg, "回复模型编号或直接输入模型名称；/setup cancel 退出。", clientID)
-		return
-	}
-	if strings.HasPrefix(chosen, "/") {
+	chosenText := strings.TrimSpace(text)
+	if strings.HasPrefix(chosenText, "/") {
 		h.setupDrafts.Delete(userID)
 		h.sendSetup(ctx, client, msg, "已退出配置流程，密钥已保存但还没选择默认模型。", clientID)
 		return
 	}
-	if len(chosen) > 120 || strings.ContainsAny(chosen, " \t\r\n") {
-		h.sendSetup(ctx, client, msg, "模型名称看起来不对（不能含空格，长度 120 以内）。重新回复，或 /setup cancel。", clientID)
+	choices, invalid := parseSetupModelChoices(chosenText, draft.models)
+	if len(choices) == 0 {
+		reply := "回复模型编号或直接输入模型名称；多个用逗号或换行分隔。"
+		if len(invalid) > 0 {
+			reply += "\n\n这些没识别：" + strings.Join(invalid, "、")
+		}
+		h.sendSetup(ctx, client, msg, reply+"; /setup cancel 退出。", clientID)
 		return
 	}
-	if display == "" {
-		display = chosen
+	for _, choice := range choices {
+		if _, err := setup.DB.AddAccountModel(setup.AccountID, draft.providerID, choice.id, choice.display, choice.source); err != nil {
+			h.sendSetup(ctx, client, msg, "保存模型 "+choice.id+" 失败："+err.Error(), clientID)
+			return
+		}
 	}
-	if _, err := setup.DB.AddAccountModel(setup.AccountID, draft.providerID, chosen, display, source); err != nil {
-		h.sendSetup(ctx, client, msg, "保存模型失败："+err.Error(), clientID)
-		return
-	}
-	if err := setup.DB.SetAccountModelSelection(setup.AccountID, draft.providerID, chosen); err != nil {
+	first := choices[0]
+	if err := setup.DB.SetAccountModelSelection(setup.AccountID, draft.providerID, first.id); err != nil {
 		h.sendSetup(ctx, client, msg, "设置默认模型失败："+err.Error(), clientID)
 		return
 	}
@@ -353,12 +391,21 @@ func (h *Handler) finishSetup(ctx context.Context, client *ilink.Client, msg ili
 	}
 	h.SetDefaultName(draft.providerID)
 	h.notifySetupChanged(setup)
+
+	entryName := draft.providerID
+	if entry, ok := setup.Catalog.Lookup(draft.providerID); ok {
+		entryName = entry.DisplayName
+	}
+	summary := fmt.Sprintf("配置完成。\n\n服务商：%s\n\n已添加模型：%d 个\n\n默认模型：%s", entryName, len(choices), first.id)
+	if len(invalid) > 0 {
+		summary += "\n\n没识别、已跳过：" + strings.Join(invalid, "、")
+	}
 	if h.oxyzSettings().Enabled && h.usage != nil {
 		if _, ok, _ := h.usage.GetAgentOrigin(setup.AccountID, userID); !ok {
 			draft.step = setupStepOrigin
 			draft.models = nil
 			h.saveSetupDraft(userID, draft)
-			h.sendSetup(ctx, client, msg, `配置完成。
+			h.sendSetup(ctx, client, msg, summary+`
 
 最后花 10 秒告诉我她是谁：种族/性格/称呼/雷区/底线，比如“鲸鱼娘，嘴硬心软，怕缺水，绝不提分手”。
 
@@ -367,11 +414,7 @@ func (h *Handler) finishSetup(ctx context.Context, client *ilink.Client, msg ili
 		}
 	}
 	h.setupDrafts.Delete(userID)
-	entryName := draft.providerID
-	if entry, ok := setup.Catalog.Lookup(draft.providerID); ok {
-		entryName = entry.DisplayName
-	}
-	h.sendSetup(ctx, client, msg, fmt.Sprintf("配置完成。\n\n服务商：%s\n\n默认模型：%s\n\n现在直接发消息就会用这个模型；/model 只能在已配置的服务商之间切换。", entryName, chosen), clientID)
+	h.sendSetup(ctx, client, msg, summary+"\n\n现在直接发消息就会用这个模型；/换模型 只能在已配置的服务商之间切换。", clientID)
 }
 
 func (h *Handler) notifySetupChanged(setup *AccountSetup) {

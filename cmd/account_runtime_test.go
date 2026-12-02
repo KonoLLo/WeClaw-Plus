@@ -29,17 +29,83 @@ func newRuntimeTestManager(t *testing.T) (*runtimeManager, *store.DB, *vault.Vau
 	return mgr, db, secretVault
 }
 
-func TestLegacyAccountPersonaFallbackCanBeCleared(t *testing.T) {
+func TestLegacyAccountPersonaComesFromAccountSettingsOnly(t *testing.T) {
 	mgr, db, _ := newRuntimeTestManager(t)
 	mgr.services.cfg.DefaultAgent = "gemini"
-	if got := effectiveAccountPersona(mgr.services, legacyDefaultAccountID); got != "legacy persona" {
-		t.Fatalf("legacy persona=%q", got)
+	if got := effectiveAccountPersona(mgr.services, legacyDefaultAccountID); got != "" {
+		t.Fatalf("config prompt must not leak into persona: %q", got)
+	}
+	if err := db.SetAccountPersona(legacyDefaultAccountID, "account persona"); err != nil {
+		t.Fatal(err)
+	}
+	if got := effectiveAccountPersona(mgr.services, legacyDefaultAccountID); got != "account persona" {
+		t.Fatalf("account persona=%q", got)
 	}
 	if err := db.SetAccountPersona(legacyDefaultAccountID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := effectiveAccountPersona(mgr.services, legacyDefaultAccountID); got != "" {
-		t.Fatalf("cleared legacy persona=%q", got)
+		t.Fatalf("cleared persona=%q", got)
+	}
+}
+
+func TestMigrateLegacyPersonaSeedsOnce(t *testing.T) {
+	mgr, db, _ := newRuntimeTestManager(t)
+	mgr.services.cfg.DefaultAgent = "gemini"
+	migrateLegacyPersona(db, mgr.services.cfg, legacyDefaultAccountID)
+	settings, err := db.GetAccountSettings(legacyDefaultAccountID)
+	if err != nil || !settings.PersonaSet || settings.Persona != "legacy persona" {
+		t.Fatalf("migrated persona=%#v err=%v", settings, err)
+	}
+	if err := db.SetAccountPersona(legacyDefaultAccountID, ""); err != nil {
+		t.Fatal(err)
+	}
+	migrateLegacyPersona(db, mgr.services.cfg, legacyDefaultAccountID)
+	settings, err = db.GetAccountSettings(legacyDefaultAccountID)
+	if err != nil || !settings.PersonaSet || settings.Persona != "" {
+		t.Fatalf("cleared persona must not be re-seeded: %#v err=%v", settings, err)
+	}
+}
+
+func TestLegacyProviderPersonaComesFromAccountSettingsOnly(t *testing.T) {
+	mgr, db, secretVault := newRuntimeTestManager(t)
+	account, ok, err := db.GetAccount(legacyDefaultAccountID)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	material, err := secretVault.Encrypt(account.ID, "custom", "custom-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAccountSecret(account.ID, "custom", material); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpsertAccountProvider(account.ID, "custom", "https://example.invalid/v1/chat/completions", provider.ProtocolOpenAI, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddAccountModel(account.ID, "custom", "free-model", "Free", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAccountModelSelection(account.ID, "custom", "free-model"); err != nil {
+		t.Fatal(err)
+	}
+	resolved, ok := mgr.accountAgentConfig(account, "custom")
+	if !ok {
+		t.Fatal("configured legacy provider should resolve")
+	}
+	if resolved.SystemPrompt != "" {
+		t.Fatalf("config gemini prompt leaked into custom provider: %q", resolved.SystemPrompt)
+	}
+	if err := db.SetAccountPersona(account.ID, "账号人设"); err != nil {
+		t.Fatal(err)
+	}
+	resolved, ok = mgr.accountAgentConfig(account, "custom")
+	if !ok || resolved.SystemPrompt != "账号人设" {
+		t.Fatalf("account persona not applied to custom provider: %#v ok=%v", resolved, ok)
+	}
+	metas := accountAgentMetas(mgr.services, account)
+	if len(metas) != 1 || metas[0].Name != "custom" || metas[0].Model != "free-model" {
+		t.Fatalf("metas=%#v", metas)
 	}
 }
 

@@ -256,9 +256,6 @@ func runInteractiveAccountSetup(cmd *cobra.Command, accountID int64) error {
 		if err := services.db.SetAccountDefaultAgent(accountID, chosen.ID); err != nil {
 			return err
 		}
-		if err := services.db.SetAccountAutoSearch(accountID, true); err != nil {
-			return err
-		}
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "服务商 %s 已配置完成；Key 指纹：%s\n", chosen.DisplayName, services.vault.FingerprintDisplay(secret.Fingerprint))
 	return nil

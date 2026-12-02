@@ -122,7 +122,7 @@ func (h *Handler) HandleUrgentMessage(ctx context.Context, client *ilink.Client,
 	if msg.FromUserID == "" || !h.isAllowed(msg.FromUserID) {
 		return
 	}
-	if !strings.EqualFold(normalizeBridgeCommand(extractText(msg)), "/stop") {
+	if !strings.EqualFold(normalizeV7Command(extractText(msg)), "/stop") {
 		return
 	}
 	h.handleStopCommand(ctx, client, msg, "")

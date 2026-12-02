@@ -362,16 +362,6 @@ func latestInboundMedia(botID, conversationID string, maxAge time.Duration) (quo
 
 const inboundMediaResendWindow = 2 * time.Hour
 
-// inboundMediaResendHint tells the model where the user's latest media lives so
-// a later "send that image back" can emit a real path instead of guessing.
-func inboundMediaResendHint(botID, conversationID string) string {
-	record, ok := latestInboundMedia(botID, conversationID, inboundMediaResendWindow)
-	if !ok {
-		return ""
-	}
-	return fmt.Sprintf("（系统记录：用户最近发送的媒体保存在 %s。若用户要求重新发送该媒体，请先用你本来的语气正常回复一句，再在单独一行原样输出该绝对路径；不要只输出路径。）", record.MediaPath)
-}
-
 func quoteIDsForMessage(msg ilink.WeixinMessage) []string {
 	ids := make([]string, 0, len(msg.ItemList)+1)
 	if msg.MessageID != 0 {

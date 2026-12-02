@@ -54,7 +54,7 @@ func (h *Handler) AccountPolicy() AccountPolicy {
 
 func (h *Handler) blockedFeature(text string) string {
 	policy := h.AccountPolicy()
-	trimmed := normalizeBridgeCommand(text)
+	trimmed := normalizeV7Command(text)
 	command, _ := splitBridgeCommand(trimmed)
 	if strings.EqualFold(command, "/vibe") && !policy.CanVibe() {
 		return "Vibe"
@@ -69,5 +69,5 @@ func (h *Handler) blockedFeature(text string) string {
 }
 
 func (h *Handler) replyDisabledFeature(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, feature, clientID string) {
-	_ = SendTextReply(ctx, client, msg.FromUserID, feature+"功能未开启，请联系管理员开启。", msg.ContextToken, clientID)
+	_ = SendTextReply(ctx, client, msg.FromUserID, feature+featureDisabledReply, msg.ContextToken, clientID)
 }

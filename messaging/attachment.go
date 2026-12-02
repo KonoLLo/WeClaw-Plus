@@ -23,6 +23,33 @@ func DefaultAttachmentWorkspace() string {
 	return filepath.Join(home, ".weclaw", "workspace")
 }
 
+// stripAttachmentPathLines removes standalone lines that echo inbound
+// attachment paths. The model must never turn a user's own upload into a
+// reply attachment.
+func stripAttachmentPathLines(text string, paths []string) string {
+	if len(paths) == 0 {
+		return text
+	}
+	blocked := make(map[string]struct{}, len(paths)*2)
+	for _, path := range paths {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
+		}
+		blocked[path] = struct{}{}
+		blocked[filepath.Base(path)] = struct{}{}
+	}
+	lines := strings.Split(text, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if _, ok := blocked[strings.TrimSpace(line)]; ok {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
 func extractLocalAttachmentPaths(text string) []string {
 	var paths []string
 	seen := make(map[string]struct{})

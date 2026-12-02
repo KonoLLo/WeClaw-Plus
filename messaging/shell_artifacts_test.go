@@ -2,36 +2,61 @@ package messaging
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
-func TestIsArtifactSendRequest(t *testing.T) {
-	for _, text := range []string{"发给我", "把文件发给我", "把刚才的产出物发送给我", "发文件给我", "发送文件"} {
-		if !isArtifactSendRequest(text) {
-			t.Fatalf("send intent not recognized: %q", text)
+func TestIsArtifactSendCommand(t *testing.T) {
+	for _, text := range []string{"/send", "/发我", " /send "} {
+		if !isArtifactSendCommand(text) {
+			t.Fatalf("slash send command not recognized: %q", text)
 		}
 	}
-	for _, text := range []string{"怎么发给我？", "如何发送文件", "为什么发给我？", "写一份文档", "/mod", "/model", "/status", "/help"} {
-		if isArtifactSendRequest(text) {
-			t.Fatalf("non-command text recognized as send intent: %q", text)
+	for _, text := range []string{"发给我", "把文件发给我", "把刚才的产出物发送给我", "写一份文档", "/mod", "/model", "/status", "/help"} {
+		if isArtifactSendCommand(text) {
+			t.Fatalf("natural language must not be a send command: %q", text)
 		}
 	}
 }
 
 func TestHandleArtifactSendRequestWithoutArtifacts(t *testing.T) {
+	got := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request ilink.SendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err == nil && len(request.Msg.ItemList) > 0 && request.Msg.ItemList[0].TextItem != nil {
+			got <- request.Msg.ItemList[0].TextItem.Text
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ret":0}`)
+	}))
+	defer server.Close()
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "token", ILinkBotID: "bot", BaseURL: server.URL})
 	h := NewHandler(nil, nil)
-	if h.handleArtifactSendRequest(context.Background(), nil, ilink.WeixinMessage{FromUserID: "no-artifacts"}, "client", "发给我") {
-		t.Fatal("request without artifacts should fall through to the model")
+	msg := ilink.WeixinMessage{FromUserID: "no-artifacts", ContextToken: "ctx"}
+	if !h.handleArtifactSendRequest(context.Background(), client, msg, "client", "/send") {
+		t.Fatal("explicit /send must be handled even without artifacts")
+	}
+	select {
+	case text := <-got:
+		if !strings.Contains(text, "没有可发送的产出物") {
+			t.Fatalf("unexpected empty-artifact reply: %q", text)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("empty-artifact reply was not sent")
 	}
 }
 
-func TestArtifactSendRequiresExplicitIntent(t *testing.T) {
+func TestArtifactSendRequiresSlashCommand(t *testing.T) {
 	h := NewHandler(nil, nil)
 	msg := ilink.WeixinMessage{FromUserID: "artifact-intent-user"}
 	work := t.TempDir()
@@ -42,8 +67,10 @@ func TestArtifactSendRequiresExplicitIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if h.handleArtifactSendRequest(context.Background(), nil, msg, "client", "/mod") {
-		t.Fatal("a stray command must not trigger artifact resend")
+	for _, text := range []string{"发给我", "/mod"} {
+		if h.handleArtifactSendRequest(context.Background(), nil, msg, "client", text) {
+			t.Fatalf("non-send command must not trigger artifact resend: %q", text)
+		}
 	}
 	artifacts := agent.TakeShellArtifacts("artifact-intent-user")
 	if len(artifacts) != 1 {

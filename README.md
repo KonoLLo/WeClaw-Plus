@@ -5,15 +5,15 @@
 [![License](https://img.shields.io/github/license/KonoLLo/WeClaw-Plus)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/KonoLLo/WeClaw-Plus)](https://github.com/KonoLLo/WeClaw-Plus/releases)
 [![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go)](go.mod)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)](#系统要求)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)](#系统要求)
 
 > **个人定制版声明**：本仓库是个人维护的增强版，基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 二次开发，**不是上游官方版本**。请使用本仓库的 Release 和 `weclaw upgrade` 升级，不要用手动下载的官方二进制覆盖。
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前测试版本：**1.6.10-dev（prerelease，未正式评审）** · 稳定 Release：**v1.5.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前版本：**1.6.2** · 最新 Release：**v1.6.2** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
 >
-> `main` 分支已包含 OXYZ 陪伴状态与人生底座 P0/P1 开发代码；测试版：[v1.6.10-dev](https://github.com/KonoLLo/WeClaw-Plus/releases/tag/v1.6.10-dev)（prerelease，不覆盖 latest 稳定版）。
+> 1.6.2 已包含 OXYZ 陪伴状态、人生底座、v7 中英双语命令系统与 `/setup` 多模型配置。
 
 ## 简介
 
@@ -32,12 +32,12 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 
 | 方向 | 能力 |
 | --- | --- |
-| 消息与模型 | 文本、图片、语音、视频理解；引用消息；连续消息合并；`/model` 模型切换；`/agent` 助手切换 |
-| 搜索与阅读 | 自动判断是否需要联网；多检索词、读网页正文；DuckDuckGo / Tavily / Brave / SearXNG 可切换；本机运维问题优先交给模型实际执行命令 |
-| 文件与 Office | Word/Excel 原文件编辑，保留样式、表格和公式；`/export` 生成 DOCX/XLSX；不支持 PDF |
+| 消息与模型 | 文本、图片、语音、视频理解；引用消息；连续消息合并；`/换模型` 模型切换；`/助手` 助手切换 |
+| 搜索与阅读 | 自动判断是否需要联网（默认关闭，`/搜索 on` 开启）；多检索词、读网页正文；DuckDuckGo / Tavily / Brave / SearXNG 可切换；本机运维问题优先交给模型实际执行命令 |
+| 文件与 Office | Word/Excel 原文件编辑，保留样式、表格和公式；`/文件 export` 生成 DOCX/XLSX；不支持 PDF |
 | 内容生成 | 生图、生视频、文字转语音；多档尺寸和中文音色 |
 | 长期能力 | 长期记忆、SQLite FTS5 知识库、产出物文件库、会话检查点 |
-| 陪伴与生活 | OXYZ 状态快照、关系阶段、日程/身体/财富/社会关系/隐私、事件链与固定公历节日（人生底座为开发中功能） |
+| 陪伴与生活 | OXYZ 状态快照、关系阶段、日程/身体/财富/社会关系/隐私、事件链与固定公历节日 |
 | 自动化 | 自然语言定时提醒、后台任务中心、Vibe 自动项目流程；每用户同时只运行一个 Vibe 项目，可暂停后切换 |
 | 多账号 | 独立服务商 Key、模型、性格、记忆、配额和 Linux UID；管理员统一分配功能权限 |
 | 运维 | 受控 `server_shell`、危险命令二次确认、磁盘配额、自动清理、systemd/Docker 部署、健康检查与升级回滚 |
@@ -45,7 +45,7 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 
 ## 系统要求
 
-- Linux、Windows 或 macOS。
+- Linux 或 Windows。不提供 macOS 预编译包；macOS 用户如有需要可自行从源码构建（不保证验收）。
 - 源码构建需要 Go 1.25+。
 - 一个微信 iLink 机器人账号。
 - 至少一个 AI Agent：OpenAI/Anthropic 兼容 HTTP 接口，或 ACP/CLI Agent。
@@ -58,8 +58,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.5.1/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -77,7 +77,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 
 ### 安装脚本
 
-Linux/macOS：
+Linux：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.sh | sh
@@ -96,7 +96,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.5.1" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.2" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -118,23 +118,30 @@ weclaw start -f   # 前台运行，便于查看日志
 /setup
 ```
 
-`/help` 只显示普通账号默认权限内可用的命令；`/help all` 显示完整英文命令；`/help cn` 显示完整中文命令形式。
+`/帮助` 显示中文菜单；`/help` 显示英文菜单；管理员显示完整菜单。
 
-## 常用命令
+## 常用命令（v7）
 
-| 命令 | 作用 |
-| --- | --- |
-| `/help`、`/help all`、`/help cn` | 分层帮助 |
-| `/new`、`/stop` | 新会话、停止当前任务 |
-| `/status`、`/model`、`/agent` | 查看状态、切换模型、切换助手 |
-| `/setup`、`/persona` | 配置服务商/密钥、设置账号性格 |
-| `/search`、`/read` | 联网搜索、读取网页 |
-| `/kb`、`/mem`、`/artifacts` | 知识库、长期记忆、产出物 |
-| `/jobs`、`/undo` | 后台任务与检查点 |
-| `/cron` | 定时任务 |
-| `/export word\|excel` | 导出 Word/Excel |
-| `/vibe` | 自动项目流程；自动创建 DEVLOG；支持 `pause`、`stop`、`switch` |
-| `/accounts` | 管理员账号与功能权限管理 |
+| 中文 | 英文 | 作用 |
+| --- | --- | --- |
+| `/新会话` | `/new` | 开始新会话 |
+| `/继续会话` | `/cont` | 查看并继续旧会话 |
+| `/人设`、`/设置人设` | `/char`、`/setchar` | 查看、修改人设 |
+| `/状态` | `/stat` | 查看她当前在做什么、心情/体力、关系状态 |
+| `/记忆`、`/记住`、`/忘记` | `/mem`、`/note`、`/forget` | 长期记忆 |
+| `/停止` | `/stop` | 停止当前任务 |
+| `/帮助` | `/help` | 命令菜单 |
+| `/换模型`、`/模型测试` | `/mod`、`/mod t` | 切换/测试模型 |
+| `/配置服务商` | `/setup` | 配置服务商与模型 |
+| `/搜索`、`/阅读` | `/web`、`/read` | 联网搜索、读取网页 |
+| `/画图`、`/视频`、`/语音` | `/img`、`/vid`、`/say` | 生图、生视频、文字转语音 |
+| `/提醒`、`/发我`、`/发图` | `/rem`、`/send`、`/resend` | 提醒、发送产物、重发入站图片 |
+| `/复盘`、`/搜索源` | `/rev`、`/src` | 复盘状态、搜索源 |
+| `/项目` | `/vibe` | Vibe 长任务 |
+| `/任务`、`/文件`、`/账号` | `/job`、`/file`、`/acct` | 管理员：任务、文件、账号 |
+| `/诊断` | `/diag` | 管理员：技术状态与上下文预算 |
+
+旧命令已移除，不再保留兼容别名。
 
 完整命令、配置项和边界说明见 [进阶操作指南](ADVANCED.md)。
 
@@ -155,7 +162,7 @@ Release 只提供 `WeClaw-Plus` 裸二进制及必需的逐文件 `.sha256` 校�
 
 | 资产 | 用途 |
 | --- | --- |
-| `WeClaw-Plus_<goos>_<goarch>` | Linux/macOS 裸二进制 |
+| `WeClaw-Plus_<goos>_<goarch>` | Linux 裸二进制 |
 | `WeClaw-Plus_windows_<goarch>.exe` | Windows 裸二进制 |
 | 同名 `.sha256` | 升级器和安装脚本的完整性校验 |
 
@@ -167,7 +174,7 @@ weclaw upgrade
 
 升级器从本仓库最新 Release 下载，先比较版本，再校验 SHA256、备份二进制和数据库；systemd 模式下自动重启，失败自动恢复旧版本。
 
-> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.5.1 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
+> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.6.2 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
 
 发行包由 GitHub Actions 自动构建并发布，命名规则与旧升级通道兼容。
 
@@ -184,7 +191,7 @@ weclaw upgrade
 ├── messaging/      # 微信消息处理、命令、任务、知识库、Vibe、Office
 ├── service/        # systemd 示例
 ├── .github/        # CI 与 Release 工作流
-├── install.sh      # Linux/macOS 安装脚本
+├── install.sh      # Linux 安装脚本
 ├── install.ps1     # Windows 安装脚本
 ├── ADVANCED.md     # 进阶操作指南
 ├── CHANGELOG.md    # 版本更新记录
@@ -211,7 +218,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o w
 仓库自带两套工作流：
 
 - `.github/workflows/ci.yml`：分支推送或 Pull Request 时运行 `go build`、`go test`、`go vet`，并生成预发布构建。
-- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Linux/Windows/macOS 的 amd64/arm64 裸二进制，为每个文件生成 `.sha256`，并创建 GitHub Release。
+- `.github/workflows/release.yml`：推送 `v*` 标签时构建 Linux/Windows 的 amd64/arm64 裸二进制，为每个文件生成 `.sha256`，并创建 GitHub Release。
 
 Fork 后启用 Actions：
 
@@ -223,14 +230,14 @@ Fork 后启用 Actions：
 触发发布：
 
 ```bash
-git tag -a v1.5.1 -m "WeClaw·Plus 1.5.1"
-git push origin v1.5.1
+git tag -a v1.6.2 -m "WeClaw·Plus 1.6.2"
+git push origin v1.6.2
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流（目标标签必须已存在）：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.5.1
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.6.2
 ```
 
 排障：

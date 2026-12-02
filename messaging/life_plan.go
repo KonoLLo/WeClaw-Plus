@@ -3,12 +3,15 @@ package messaging
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
+
+const secretUnlockCooldown = 7 * 24 * time.Hour
 
 // saveLifePlan 把同一次 z_plan 输出里的 profile/schedule 落到生活表；
 // 失败只记日志，不影响原有 z_plan 的状态与事件。
@@ -25,6 +28,7 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 		profile = store.LifeProfile{WorldKind: "custom", WealthState: "comfortable", Payday: 5, IncomeLevel: "medium"}
 	}
 	changed := false
+	planCalendar := []lifeHolidayOutput(nil)
 	if out := plan.Profile; out != nil {
 		if strings.TrimSpace(out.WorldKind) != "" {
 			profile.WorldKind = strings.TrimSpace(out.WorldKind)
@@ -40,6 +44,11 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 		}
 		if len(out.Needs) > 0 {
 			profile.NeedsJSON = marshalLifeJSON(out.Needs, profile.NeedsJSON)
+			changed = true
+		}
+		planCalendar = normalizeLifeCalendar(out.Calendar)
+		if len(planCalendar) > 0 && lifeCalendarEmpty(profile.CalendarJSON) {
+			profile.CalendarJSON = marshalLifeJSON(planCalendar, profile.CalendarJSON)
 			changed = true
 		}
 		if strings.TrimSpace(out.RoutineHints) != "" {
@@ -63,6 +72,14 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 		profile.IncomeLevel = "medium"
 		changed = true
 	}
+	knownWorld := hasProfile || (plan.Profile != nil && strings.TrimSpace(plan.Profile.WorldKind) != "")
+	if knownWorld && profile.WorldKind != "modern_human" && lifeCalendarEmpty(profile.CalendarJSON) && len(planCalendar) == 0 {
+		_ = db.MarkOXYZJobAt(accountID, userID, "calendar_missing", day, "missing", now)
+		if count, err := db.CountOXYZJobsSince(accountID, userID, "calendar_missing", now.AddDate(0, 0, -2)); err == nil && count >= 3 {
+			profile.CalendarJSON = lifeCalendarNone
+			changed = true
+		}
+	}
 	needs := make(map[string]bool)
 	if out := plan.Profile; out != nil {
 		for key, allowed := range out.Needs {
@@ -72,7 +89,8 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 	if len(needs) == 0 && strings.TrimSpace(profile.NeedsJSON) != "" {
 		_ = json.Unmarshal([]byte(profile.NeedsJSON), &needs)
 	}
-	blocks := normalizeLifeSchedule(plan.Schedule, 16, needs)
+	blocks := ensureLifeEveningCoverage(normalizeLifeSchedule(plan.Schedule, 16, needs),
+		fmt.Sprintf("%d:%s:%s", accountID, userID, day), profile)
 	if len(blocks) > 0 {
 		if err := db.ReplaceLifeSchedule(accountID, userID, day, blocks); err != nil {
 			return fmt.Errorf("保存日程失败：%w", err)
@@ -88,7 +106,11 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 		changed = true
 	}
 	oldFacts, _ := db.ListLifePrivateFacts(accountID, userID)
-	facts := mergeLifePrivateFacts(oldFacts, normalizeLifePrivateFacts(plan.PrivateFacts), normalizeLifeResolved(plan.PrivateResolved), now)
+	newFacts := normalizeLifePrivateFacts(plan.PrivateFacts)
+	if unlockAt := db.SecretUnlockAt(accountID, userID); !unlockAt.IsZero() && now.Sub(unlockAt) < secretUnlockCooldown {
+		newFacts = dropNewSecretFacts(newFacts)
+	}
+	facts := mergeLifePrivateFacts(oldFacts, newFacts, normalizeLifeResolved(plan.PrivateResolved), now)
 	if len(facts) > 0 || len(oldFacts) > 0 {
 		if err := db.ReplaceLifePrivateFacts(accountID, userID, facts); err != nil {
 			return fmt.Errorf("保存隐私事实失败：%w", err)
@@ -149,6 +171,43 @@ func normalizeLifeResolved(items []string) map[string]bool {
 		}
 	}
 	return resolved
+}
+
+func lifeCalendarEmpty(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true
+	}
+	if raw == lifeCalendarNone {
+		return false
+	}
+	var items []lifeHolidayOutput
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return true
+	}
+	return len(items) == 0
+}
+
+func normalizeLifeCalendar(items []lifeHolidayOutput) []lifeHolidayOutput {
+	seen := make(map[string]bool)
+	var out []lifeHolidayOutput
+	for _, item := range items {
+		date := strings.TrimSpace(item.Date)
+		name := truncateRunes(strings.TrimSpace(item.Name), 20)
+		if date == "" || name == "" || seen[date] {
+			continue
+		}
+		parsed, err := time.Parse("01-02", date)
+		if err != nil || parsed.Format("01-02") != date {
+			continue
+		}
+		seen[date] = true
+		out = append(out, lifeHolidayOutput{Date: date, Name: name})
+		if len(out) >= 3 {
+			break
+		}
+	}
+	return out
 }
 
 func normalizeLifePrivateFacts(items []lifePrivateFactOutput) []store.LifePrivateFact {
@@ -256,6 +315,64 @@ func normalizeLifeSchedule(items []lifeBlockOutput, max int, needs map[string]bo
 	return out
 }
 
+const lifeEveningStartMin = 18 * 60
+
+// ensureLifeEveningCoverage fills uncovered time after 18:00 with a neutral
+// evening block. Models frequently stop the schedule at the end of work,
+// which made the snapshot fall back to a stale "在家" after 18:00.
+func ensureLifeEveningCoverage(blocks []store.LifeBlock, seed string, profile store.LifeProfile) []store.LifeBlock {
+	if len(blocks) == 0 {
+		return blocks
+	}
+	sorted := append([]store.LifeBlock(nil), blocks...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].StartMin < sorted[j].StartMin })
+	out := make([]store.LifeBlock, 0, len(sorted)+2)
+	cursor := lifeEveningStartMin
+	addFree := func(start, end int) {
+		if start >= end {
+			return
+		}
+		out = append(out, store.LifeBlock{
+			StartMin: start, EndMin: end, Kind: "life",
+			Title: eveningFallbackTitle(seed, start, profile), Visibility: "public",
+		})
+	}
+	for _, block := range sorted {
+		if block.EndMin <= lifeEveningStartMin {
+			out = append(out, block)
+			continue
+		}
+		if block.StartMin > cursor {
+			addFree(cursor, block.StartMin)
+		}
+		out = append(out, block)
+		if block.EndMin > cursor {
+			cursor = block.EndMin
+		}
+	}
+	addFree(cursor, 24*60)
+	for i := range out {
+		out[i].BlockID = i + 1
+	}
+	return out
+}
+
+func eveningFallbackTitles(profile store.LifeProfile) []string {
+	if strings.EqualFold(strings.TrimSpace(profile.WorldKind), "modern_human") {
+		return []string{"自由活动", "吃晚饭", "洗漱", "看剧", "散步", "收拾房间"}
+	}
+	return []string{"自由活动", "休息", "收拾东西", "发会儿呆"}
+}
+
+// eveningFallbackTitle 用账号/用户/日期/时间段做稳定散列：
+// 同一天同一段不闪烁，不同日期又能换词，避免每晚都是“自由活动”。
+func eveningFallbackTitle(seed string, startMin int, profile store.LifeProfile) string {
+	pool := eveningFallbackTitles(profile)
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(fmt.Sprintf("%s:%d", seed, startMin)))
+	return pool[int(hash.Sum32())%len(pool)]
+}
+
 func parseLifeClock(raw string) (int, error) {
 	raw = strings.TrimSpace(raw)
 	parts := strings.Split(raw, ":")
@@ -324,6 +441,19 @@ func mergeLifeSocialTies(oldTies, newTies []store.LifeSocialTie, now time.Time) 
 	return out
 }
 
+// dropNewSecretFacts 在刚解锁心事的冷却期内直接丢弃模型新造的 secret；
+// 旧的 secret 由 mergeLifePrivateFacts 从 oldFacts 保留，不在这里删。
+func dropNewSecretFacts(facts []store.LifePrivateFact) []store.LifePrivateFact {
+	out := facts[:0]
+	for _, fact := range facts {
+		if fact.Visibility == "secret" {
+			continue
+		}
+		out = append(out, fact)
+	}
+	return out
+}
+
 // mergeLifePrivateFacts 保留 7 天内模型漏掉的旧心事；secret 同时最多 1 条，
 // 旧 secret 优先，避免模型每晚不断造新秘密。
 func mergeLifePrivateFacts(oldFacts, newFacts []store.LifePrivateFact, resolved map[string]bool, now time.Time) []store.LifePrivateFact {
@@ -362,6 +492,10 @@ func mergeLifePrivateFacts(oldFacts, newFacts []store.LifePrivateFact, resolved 
 		}
 		if old, ok := oldByText[strings.TrimSpace(fact.Text)]; ok {
 			fact.CreatedAt = old.CreatedAt
+			// 已解锁的心事不能被模型下一晚重新标回 secret。
+			if old.Visibility != "secret" && fact.Visibility == "secret" {
+				fact.Visibility = old.Visibility
+			}
 		} else if fact.CreatedAt.IsZero() {
 			fact.CreatedAt = now
 		}

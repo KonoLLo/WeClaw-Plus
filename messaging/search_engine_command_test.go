@@ -134,7 +134,7 @@ func TestSearchEngineListAndSwitch(t *testing.T) {
 	h := newFakeSearchHandler()
 
 	list := h.handleSearchEngineCommand("/search list")
-	for _, want := range []string{"1) DuckDuckGo  ←当前", "2) Tavily（不可用：没配 api_key）", "/search source <编号>"} {
+	for _, want := range []string{"1) DuckDuckGo  ←当前", "2) Tavily（不可用：没配 api_key）", "/搜索源 <编号>"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("list missing %q:\n%s", want, list)
 		}

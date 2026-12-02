@@ -47,8 +47,9 @@ type LifeConfig struct {
 	MaxScheduleBlock int   `json:"max_schedule_blocks,omitempty"`
 }
 
-// OXYZConfig controls the companion (O/X/Y/Z) state layer. Everything is off
-// unless Enabled; the sub-switches default to true when Enabled.
+// OXYZConfig controls the companion (O/X/Y/Z) state layer. It is on when
+// Enabled is absent; an explicit false disables it. Sub-switches default to
+// true when enabled.
 type OXYZConfig struct {
 	Enabled              *bool `json:"enabled,omitempty"`
 	Thought              *bool `json:"thought,omitempty"`                 // <thought>/<reply> 标签
@@ -56,10 +57,16 @@ type OXYZConfig struct {
 	Retell               *bool `json:"retell,omitempty"`                  // 夜间记忆重述（Enabled 时默认开）
 	Proactive            *bool `json:"proactive,omitempty"`               // 主动消息（Enabled 时默认开）
 	Expand               *bool `json:"expand,omitempty"`                  // 模糊指代检索扩写（Enabled 时默认开）
+	ChainSignal          *bool `json:"chain_signal,omitempty"`            // 用户文本反向联动（Enabled 时默认开）
 	CrisisMode           *bool `json:"crisis_mode,omitempty"`             // 危机安抚前缀（未实现）
 	LegalGuard           *bool `json:"legal_guard,omitempty"`             // 法律红线（未实现）
 	SnapshotMaxRunes     int   `json:"snapshot_max_runes,omitempty"`      // 软目标，默认 300
 	SnapshotHardMaxRunes int   `json:"snapshot_hard_max_runes,omitempty"` // 硬上限，默认 480；超出才压缩软事实
+}
+
+// EnabledOrDefault keeps OXYZ on unless the config explicitly turns it off.
+func (c OXYZConfig) EnabledOrDefault() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 // StorageConfig switches between the single-file database and the three-file
@@ -165,9 +172,14 @@ type SearchConfig struct {
 	BraveKey    string `json:"brave_api_key,omitempty"`
 	SearXNGURL  string `json:"searxng_url,omitempty"`
 	SearXNGAuth string `json:"searxng_auth,omitempty"` // optional Authorization header value
-	DisableAuto bool   `json:"disable_auto,omitempty"` // true = never search before a normal reply
+	DisableAuto *bool  `json:"disable_auto,omitempty"` // nil/true = off; only an explicit false enables auto search
 	Endpoint    string `json:"endpoint,omitempty"`
 	MaxResults  int    `json:"max_results,omitempty"`
+}
+
+// AutoSearchEnabled keeps auto search off unless the config explicitly opts in.
+func (c SearchConfig) AutoSearchEnabled() bool {
+	return c.DisableAuto != nil && !*c.DisableAuto
 }
 
 // ImageConfig configures the text-to-image generator used by /图 and the

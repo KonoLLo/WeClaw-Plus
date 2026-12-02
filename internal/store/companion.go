@@ -132,6 +132,27 @@ func ensureCompanionSchema(conn *sql.DB) error {
 			last_update INTEGER NOT NULL,
 			PRIMARY KEY (account_id, user_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS y_impulse_state (
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			valence REAL NOT NULL DEFAULT 0,
+			energy INTEGER NOT NULL DEFAULT 0,
+			until INTEGER NOT NULL DEFAULT 0,
+			reason TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (account_id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS signal_highlights (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			chain_id TEXT NOT NULL DEFAULT '',
+			signal TEXT NOT NULL,
+			user_text TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0,1))
+		)`,
+		`CREATE INDEX IF NOT EXISTS signal_highlights_pending ON signal_highlights(account_id, user_id, consumed, id)`,
 		`CREATE TABLE IF NOT EXISTS z_world_state (
 			account_id INTEGER NOT NULL,
 			user_id TEXT NOT NULL,
@@ -318,6 +339,16 @@ func ensureCompanionSchema(conn *sql.DB) error {
 	}
 	if _, err := conn.Exec(`CREATE INDEX IF NOT EXISTS z_event_pool_chain ON z_event_pool(account_id, user_id, chain_id, chain_open)`); err != nil {
 		return fmt.Errorf("创建事件链表索引失败：%w", err)
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"energy", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if hasColumnDB(conn, "y_impulse_state", column.name) {
+			continue
+		}
+		if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE y_impulse_state ADD COLUMN %s %s`, column.name, column.definition)); err != nil {
+			return fmt.Errorf("为短期心情表添加 %s 失败：%w", column.name, err)
+		}
 	}
 	for _, column := range []struct{ name, definition string }{
 		{"cold_preview", "TEXT NOT NULL DEFAULT ''"},

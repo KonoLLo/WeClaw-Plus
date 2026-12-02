@@ -751,6 +751,78 @@ func TestHolidayFactDoesNotDuplicateDramaText(t *testing.T) {
 	}
 }
 
+func TestAgentOriginWorldChangeUnlocksCalendar(t *testing.T) {
+	h, db, userID := newSnapshotHandler(t)
+	_ = h
+	if err := db.SaveLifeProfile(1, userID, store.LifeProfile{
+		WorldKind: "deep_sea", CalendarJSON: lifeCalendarNone,
+		WealthState: "comfortable", Payday: 5, IncomeLevel: "medium",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkOXYZJob(1, userID, "calendar_missing", "2026-12-02", "missing"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveAgentOrigin(1, userID, store.AgentOrigin{
+		BaseTags: `{"base":"高冷"}`, WorldDict: `{"race":"猫娘","traits":["陆生"]}`, AbsoluteAnchors: `[]`,
+	}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	profile, _, _ := db.GetLifeProfile(1, userID)
+	if profile.CalendarJSON != "" {
+		t.Fatalf("world change must clear calendar: %s", profile.CalendarJSON)
+	}
+	count, err := db.CountOXYZJobsSince(1, userID, "calendar_missing", time.Time{})
+	if err != nil || count != 0 {
+		t.Fatalf("world change must clear missing count: count=%d err=%v", count, err)
+	}
+}
+
+func TestAgentOriginSameWorldKeepsCalendarLock(t *testing.T) {
+	h, db, userID := newSnapshotHandler(t)
+	_ = h
+	if err := db.SaveLifeProfile(1, userID, store.LifeProfile{
+		WorldKind: "deep_sea", CalendarJSON: lifeCalendarNone,
+		WealthState: "comfortable", Payday: 5, IncomeLevel: "medium",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkOXYZJob(1, userID, "calendar_missing", "2026-12-02", "missing"); err != nil {
+		t.Fatal(err)
+	}
+	// 字段顺序变化不算世界观变化。
+	if err := db.SaveAgentOrigin(1, userID, store.AgentOrigin{
+		BaseTags: `{"base":"高冷"}`, WorldDict: `{"weakness":"缺水","race":"鲸鱼娘"}`, AbsoluteAnchors: `[]`,
+	}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	profile, _, _ := db.GetLifeProfile(1, userID)
+	if profile.CalendarJSON != lifeCalendarNone {
+		t.Fatalf("same world must keep calendar lock: %s", profile.CalendarJSON)
+	}
+	count, err := db.CountOXYZJobsSince(1, userID, "calendar_missing", time.Time{})
+	if err != nil || count != 1 {
+		t.Fatalf("same world must keep missing count: count=%d err=%v", count, err)
+	}
+}
+
+func TestCustomWorldHolidayFromCalendar(t *testing.T) {
+	profile := store.LifeProfile{
+		WorldKind:    "deep_sea",
+		CalendarJSON: `[{"date":"12-25","name":"鲸歌节"}]`,
+	}
+	if got := lifeHolidayFor(profile, time.Date(2026, 12, 25, 9, 0, 0, 0, time.Local)); got != "鲸歌节" {
+		t.Fatalf("custom holiday = %q, want 鲸歌节", got)
+	}
+	if got := lifeHolidayFor(profile, time.Date(2026, 12, 24, 9, 0, 0, 0, time.Local)); got != "" {
+		t.Fatalf("non-holiday = %q, want empty", got)
+	}
+	profile.CalendarJSON = "not-json"
+	if got := lifeHolidayFor(profile, time.Date(2026, 12, 25, 9, 0, 0, 0, time.Local)); got != "" {
+		t.Fatalf("invalid calendar = %q, want empty", got)
+	}
+}
+
 func TestFixedHolidayNewYearKey(t *testing.T) {
 	if got := fixedLifeHoliday(time.Date(2026, 1, 1, 9, 0, 0, 0, time.Local)); got != "元旦" {
 		t.Fatalf("01-01 = %q, want 元旦", got)
@@ -834,5 +906,67 @@ func TestCloseEventChainIsScoped(t *testing.T) {
 	}
 	if chains, _ := db.ListOpenEventChains(1, "account:1/user:close-b", day, time.Now()); len(chains) != 1 {
 		t.Fatalf("other user chain touched: %+v", chains)
+	}
+}
+
+func TestLifeSnapshotSuppressesNegativeDrama(t *testing.T) {
+	h, db := newLifeHandler(t)
+	userID := "account:1/user:suppress-u1"
+	saveLifeProfile(t, db, userID, "comfortable")
+	now := time.Date(2026, 12, 2, 19, 30, 0, 0, time.Local)
+	day := now.Format("2006-01-02")
+	if err := db.ReplaceLifeSchedule(1, userID, day, []store.LifeBlock{
+		{BlockID: 1, StartMin: 8 * 60, EndMin: 18 * 60, Kind: "work", Title: "值班"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveLifeState(1, userID, store.LifeState{
+		Fatigue: 85, Hydration: 80, Health: 100, LastTick: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if line := h.lifeSnapshotLineWithSuppress(1, userID, now, true); strings.Contains(line, "眼睛发酸") {
+		t.Fatalf("negative drama should be suppressed: %q", line)
+	}
+	if line := h.lifeSnapshotLine(1, userID, now); !strings.Contains(line, "眼睛发酸") {
+		t.Fatalf("normal snapshot should keep fatigue drama: %q", line)
+	}
+}
+
+func TestOXYZSnapshotSuppressesNegativeDramaOnComfort(t *testing.T) {
+	h, db, userID := newSnapshotHandler(t)
+	h.SetLifeConfig(config.LifeConfig{Enabled: boolPointer(true)})
+	saveLifeProfile(t, db, userID, "comfortable")
+	if err := db.SaveLifeState(1, userID, store.LifeState{
+		Fatigue: 85, Hydration: 80, Health: 100, LastTick: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap := h.oxyzSnapshotWithEffect(userID, "别硬撑了", chainTurnEffect{suppressNegativeDrama: true})
+	if strings.Contains(snap, "眼睛发酸") {
+		t.Fatalf("comfort turn leaked negative drama: %s", snap)
+	}
+	snap = h.oxyzSnapshotWithEffect(userID, "别硬撑了", chainTurnEffect{})
+	if !strings.Contains(snap, "眼睛发酸") {
+		t.Fatalf("normal turn should keep fatigue drama: %s", snap)
+	}
+}
+
+func TestLifeSnapshotCoversEveningGap(t *testing.T) {
+	h, db := newLifeHandler(t)
+	userID := "account:1/user:evening-u2"
+	saveLifeProfile(t, db, userID, "comfortable")
+	now := time.Date(2026, 12, 2, 19, 30, 0, 0, time.Local)
+	day := now.Format("2006-01-02")
+	if err := db.ReplaceLifeSchedule(1, userID, day, []store.LifeBlock{
+		{BlockID: 1, StartMin: 8 * 60, EndMin: 18 * 60, Kind: "work", Title: "值班"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	profile, _, _ := db.GetLifeProfile(1, userID)
+	expected := eveningFallbackTitle("1:"+userID+":"+day, 18*60, profile)
+	line := h.lifeSnapshotLine(1, userID, now)
+	if !strings.Contains(line, "19:30 "+expected) || strings.Contains(line, "在家") {
+		t.Fatalf("evening snapshot should use the stable fallback %q: %q", expected, line)
 	}
 }

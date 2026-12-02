@@ -11,6 +11,81 @@ import (
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
+func TestOXYZSnapshotIncludesChainCause(t *testing.T) {
+	h, db, userID := newSnapshotHandler(t)
+	h.SetOXYZConfig(config.OXYZConfig{Enabled: boolPointer(true), SnapshotMaxRunes: 500, SnapshotHardMaxRunes: 600})
+	now := time.Now().In(h.timeLocation())
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	today := now.Format("2006-01-02")
+	if err := db.InsertZEvents(1, userID, []store.ZEvent{
+		{Day: yesterday, Title: "淋了冷雨", Stage: "trigger", ChainID: "c1", ChainStep: 0, ChainOpen: true},
+		{Day: today, Title: "嗓子疼", Stage: "trigger", ChainID: "c1", ChainStep: 1, ChainOpen: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap := h.oxyzSnapshot(userID, "今天有点难受")
+	if !strings.Contains(snap, "嗓子疼（因为淋了冷雨）") {
+		t.Fatalf("snapshot missing chain cause: %s", snap)
+	}
+}
+
+func TestOXYZSnapshotSuppressesTriggerButKeepsWeakState(t *testing.T) {
+	h, db, userID := newSnapshotHandler(t)
+	h.SetOXYZConfig(config.OXYZConfig{Enabled: boolPointer(true), SnapshotMaxRunes: 500, SnapshotHardMaxRunes: 600})
+	today := time.Now().In(h.timeLocation()).Format("2006-01-02")
+	if err := db.InsertZEvents(1, userID, []store.ZEvent{
+		{Day: today, Title: "嗓子疼", Stage: "trigger", Kind: "health", ChainID: "c1", ChainStep: 0, ChainOpen: true, ExpiresDay: today},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap := h.oxyzSnapshotWithEffect(userID, "快吃药", chainTurnEffect{
+		suppressChain: true,
+		stateFact:     "Z:身体状态不佳",
+	})
+	if strings.Contains(snap, "嗓子疼") {
+		t.Fatalf("suppressed trigger leaked: %s", snap)
+	}
+	if !strings.Contains(snap, "身体状态不佳") {
+		t.Fatalf("weak state fact missing: %s", snap)
+	}
+}
+
+func TestOXYZSnapshotAppliesImpulseOnlyWhenChainSignalOn(t *testing.T) {
+	h, db, userID := newSnapshotHandler(t)
+	now := time.Now().In(h.timeLocation())
+	if err := db.SaveYState(1, userID, store.YState{Valence: 0.1, Energy: 60}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL().Exec(`INSERT INTO y_impulse_state(account_id, user_id, valence, energy, until, reason, updated_at)
+		VALUES(?, ?, ?, 15, ?, 'heal', ?)`, 1, userID, 0.08, now.Add(time.Hour).Unix(), now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	h.SetOXYZConfig(config.OXYZConfig{Enabled: boolPointer(true), ChainSignal: &on})
+	if snap := h.oxyzSnapshot(userID, "在吗"); !strings.Contains(snap, "心情0.2") || !strings.Contains(snap, "能量75") {
+		t.Fatalf("active impulse should raise displayed mood and energy: %s", snap)
+	}
+	off := false
+	h.SetOXYZConfig(config.OXYZConfig{Enabled: boolPointer(true), ChainSignal: &off})
+	if snap := h.oxyzSnapshot(userID, "在吗"); !strings.Contains(snap, "心情0.1") || !strings.Contains(snap, "能量60") || strings.Contains(snap, "心情0.2") {
+		t.Fatalf("chain_signal=false must ignore existing impulse: %s", snap)
+	}
+}
+
+func TestOXYZDefaultsFullyOnUnlessExplicitlyDisabled(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetOXYZConfig(config.OXYZConfig{})
+	settings := h.oxyzSettings()
+	if !settings.Enabled || !settings.Thought || !settings.ConsistencyCheck || !settings.Retell || !settings.Proactive || !settings.Expand || !settings.ChainSignal {
+		t.Fatalf("OXYZ defaults=%#v", settings)
+	}
+	off := false
+	h.SetOXYZConfig(config.OXYZConfig{Enabled: &off})
+	if h.oxyzSettings().Enabled {
+		t.Fatal("explicit enabled=false must disable OXYZ")
+	}
+}
+
 func newSnapshotHandler(t *testing.T) (*Handler, *store.DB, string) {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "weclaw.db"))

@@ -237,6 +237,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		if err := syncAccountsWithStore(appStore, accounts); err != nil {
 			log.Printf("Warning: failed to sync account registry: %v", err)
 		}
+		migrateLegacyPersona(appStore, cfg, legacyDefaultAccountID)
 		if runtime.GOOS != "windows" {
 			registered, err := appStore.ListAccounts()
 			if err != nil {
@@ -342,9 +343,10 @@ func runStart(cmd *cobra.Command, args []string) error {
 		webSearch = ws
 		handler.SetWebSearch(ws)
 	}
-	handler.SetAutoSearch(!cfg.Search.DisableAuto)
+	handler.SetAutoSearch(cfg.Search.AutoSearchEnabled())
 	handler.SetAutoSearchSaver(func(on bool) error {
-		return saveCfg(func() { cfg.Search.DisableAuto = !on })
+		disabled := !on
+		return saveCfg(func() { cfg.Search.DisableAuto = &disabled })
 	})
 	var tts *agent.TTS
 	if value := newTTS(); value != nil {
@@ -356,6 +358,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 			// Keep the account namespace consistent even when migration fails:
 			// falling back to the raw user ID made every scoped write fail.
 			log.Printf("Warning: failed to migrate user namespaces: %v", err)
+		}
+		if err := appStore.MigrateAutoSearchDefaultOff(); err != nil {
+			log.Printf("Warning: failed to turn auto search off for existing accounts: %v", err)
 		}
 		handler.SetAccountID(legacyDefaultAccountID)
 		log.Printf("[account] main handler stores conversation state under account %d", legacyDefaultAccountID)
@@ -461,13 +466,12 @@ func runStart(cmd *cobra.Command, args []string) error {
 					budget = 20000
 				}
 				log.Printf("[reflection] scheduler started (day/week/month, budget=%d tokens)", budget)
-				if cfg.OXYZ.Enabled != nil && *cfg.OXYZ.Enabled {
+				if cfg.OXYZ.EnabledOrDefault() {
 					retellOn := cfg.OXYZ.Retell == nil || *cfg.OXYZ.Retell
 					go messaging.StartOXYZNightly(ctx, appStore, agentFor, location, retellOn)
 					log.Printf("[oxyz] nightly scheduler started (retell=%v)", retellOn)
 				}
-				if cfg.OXYZ.Enabled != nil && *cfg.OXYZ.Enabled && (cfg.OXYZ.Proactive == nil || *cfg.OXYZ.Proactive) {
-					adminAccountID := legacyDefaultAccountID
+				if cfg.OXYZ.EnabledOrDefault() && (cfg.OXYZ.Proactive == nil || *cfg.OXYZ.Proactive) {
 					sendProactive := func(accountID int64, userID, text string) error {
 						client := accountRuntimes.AccountClients()[accountID]
 						if client == nil {
@@ -475,9 +479,13 @@ func runStart(cmd *cobra.Command, args []string) error {
 						}
 						return messaging.SendTextReply(ctx, client, userID, text, "", messaging.NewClientID())
 					}
+					allowProactive := func(id int64) bool {
+						account, ok, err := appStore.GetAccount(id)
+						return err == nil && ok && account.Status == "active"
+					}
 					go messaging.StartOXYZProactive(ctx, appStore, agentFor, botFor, sendProactive,
-						func(id int64) bool { return id == adminAccountID }, location)
-					log.Printf("[oxyz] proactive engine started (admin account only)")
+						allowProactive, location)
+					log.Printf("[oxyz] proactive engine started (all active accounts)")
 				}
 				messaging.StartDiskAlert(ctx, appStore, func() []messaging.DiskAlertTarget {
 					targets := make([]messaging.DiskAlertTarget, 0, len(accounts))
@@ -559,18 +567,19 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}
 
 	var metas []messaging.AgentMeta
+	if runtimeServices.db != nil {
+		metas = accountAgentMetas(runtimeServices, legacyAccount)
+	} else {
+		for name, agCfg := range cfg.Agents {
+			command := agCfg.Command
+			if agCfg.Type == "http" {
+				command = agCfg.Endpoint
+			}
+			metas = append(metas, messaging.AgentMeta{Name: name, Type: agCfg.Type, Command: command, Model: agCfg.Model})
+		}
+	}
 	workDirs := make(map[string]string, len(cfg.Agents))
 	for name, agCfg := range cfg.Agents {
-		command := agCfg.Command
-		if agCfg.Type == "http" {
-			command = agCfg.Endpoint
-		}
-		metas = append(metas, messaging.AgentMeta{
-			Name:    name,
-			Type:    agCfg.Type,
-			Command: command,
-			Model:   agCfg.Model,
-		})
 		if agCfg.Cwd != "" {
 			workDirs[name] = agCfg.Cwd
 		}
@@ -654,9 +663,17 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}
 
 	// Start default agent initialization in background so monitors can start immediately.
-	// Capture the configured name now so later config mutations do not register the
-	// started agent under the wrong key.
-	initialDefaultAgent := cfg.DefaultAgent
+	// Capture both names now so later config mutations do not register the started
+	// agent under the wrong key.
+	configDefaultAgent := cfg.DefaultAgent
+	initialDefaultAgent := configDefaultAgent
+	if appStore != nil {
+		if settings, err := appStore.GetAccountSettings(legacyDefaultAccountID); err == nil {
+			if name := strings.TrimSpace(settings.DefaultAgent); name != "" {
+				initialDefaultAgent = name
+			}
+		}
+	}
 	go func() {
 		if initialDefaultAgent == "" {
 			log.Println("No default agent configured, staying in echo mode")
@@ -664,6 +681,11 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 		log.Printf("Initializing default agent %q in background...", initialDefaultAgent)
 		ag, err := handler.GetAgent(ctx, initialDefaultAgent)
+		if (err != nil || ag == nil) && initialDefaultAgent != configDefaultAgent && configDefaultAgent != "" {
+			log.Printf("Default agent %q unavailable, falling back to config %q", initialDefaultAgent, configDefaultAgent)
+			initialDefaultAgent = configDefaultAgent
+			ag, err = handler.GetAgent(ctx, initialDefaultAgent)
+		}
 		if err != nil || ag == nil {
 			log.Printf("Failed to initialize default agent %q, staying in echo mode", initialDefaultAgent)
 		} else {

@@ -55,7 +55,7 @@ func (h *Handler) handleSearchEngineCommand(text string) string {
 	}
 	arg, ok := parseSearchEngineArgs(text)
 	if !ok {
-		return "用法：/search list 查看，/search source <编号> 切换，/search on|off 开关智能搜索，/search time 限制时间范围"
+		return "用法：/搜索源 查看，/搜索源 <编号> 切换，/搜索 on|off 开关智能搜索，/搜索 time 限制时间范围"
 	}
 	switch strings.ToLower(arg) {
 	case "on", "开", "开启":
@@ -89,10 +89,10 @@ func (h *Handler) handleSearchEngineCommand(text string) string {
 			}
 			lines = append(lines, line)
 		}
-		lines = append(lines, "用 /search source <编号> 或 /search source <名称> 切换")
-		lines = append(lines, "智能搜索（回复前自动联网）："+h.autoSearchLabel()+"，用 /search on 或 /search off 切换")
+		lines = append(lines, "用 /搜索源 <编号> 或 /搜索源 <名称> 切换")
+		lines = append(lines, "智能搜索（回复前自动联网）："+h.autoSearchLabel()+"，用 /搜索 on 或 /搜索 off 切换")
 		if tr, ok := h.webSearch.(searchTimeRanger); ok {
-			lines = append(lines, "搜索结果时间："+searchTimeRangeLabel(tr.TimeRange())+"，用 /search time day|week|month|year|off 切换（仅 SearXNG）")
+			lines = append(lines, "搜索结果时间："+searchTimeRangeLabel(tr.TimeRange())+"，用 /搜索 time day|week|month|year|off 切换（仅 SearXNG）")
 		}
 		return modJoin(lines)
 	}

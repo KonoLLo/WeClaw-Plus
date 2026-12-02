@@ -2,68 +2,53 @@ package messaging
 
 import "testing"
 
-func TestNormalizeBridgeCommand(t *testing.T) {
+func TestLegacyBridgeCommandGate(t *testing.T) {
+	h := newTestHandler()
+	h.agents["gemini"] = &fakeAgent{}
+	for _, text := range []string{"/model", "/persona", "/status", "/jobs", "/cron", "/kb", "/artifacts", "/undo", "/export", "/search", "/image", "/video", "/cd", "/accounts", "/mem add", "/图", "/资料"} {
+		if !h.isLegacyBridgeCommand(text) {
+			t.Errorf("legacy command should be rejected: %s", text)
+		}
+	}
+	for _, text := range []string{"/mod", "/stat", "/mem", "/mem 2", "/gm", "/glm", "/help", "/文件", "/任务"} {
+		if h.isLegacyBridgeCommand(text) {
+			t.Errorf("v7 command should pass: %s", text)
+		}
+	}
+}
+
+func TestNormalizeV7Command(t *testing.T) {
 	tests := map[string]string{
-		"/帮助":                       "/help",
-		"/帮助 all":                   "/help all",
-		"/帮助 cn":                    "/help cn",
-		"/新会话":                      "/new",
-		"/停止":                       "/stop",
-		"/状态":                       "/status",
-		"/状态 compact":               "/compact",
-		"/模型":                       "/model",
-		"/性格":                       "/persona",
-		"/人设 说话简洁":                  "/persona 说话简洁",
-		"/配置":                       "/setup",
-		"/配置 cancel":                "/setup cancel",
-		"/账号":                       "/accounts",
-		"/模型 test":                  "/model test",
-		"/模型 gemini-3.5-flash-lite": "/model gemini-3.5-flash-lite",
-		"/项目 status":                "/vibe status",
-		"/记忆 add 我喜欢茶":              "/记住 我喜欢茶",
-		"/记忆 forget 3":              "/忘记 3",
-		"/记忆 复盘":                    "/mem reflect",
-		"/记忆 复盘 retry":              "/mem reflect retry",
-		"/归档":                       "/archive",
-		"/归档 forget 咖啡":             "/archive forget 咖啡",
-		"/会话":                       "/sessions",
-		"/回到 3f2a1b":                "/resume 3f2a1b",
-		"/定时 list":                  "/cron list",
-		"/助手 gemini":                "/agent gemini",
-		"/目录 /tmp":                  "/cd /tmp",
-		"/搜索 今天天气":                  "/search 今天天气",
-		"/搜索 on":                    "/search on",
-		"/搜索 time week":             "/search time week",
-		"/搜索 source tavily":         "/search source tavily",
-		"/读 https://example.com":    "/read https://example.com",
-		"/画 一只猫":                    "/图 一只猫",
-		"/视频 海边日落":                  "/video 海边日落",
-		"/语音 你好":                    "/语音 你好",
-		"/语音 voices":                "/音色",
-		"/导出 word 你好":               "/导出 word 你好",
-		"/产物":                       "/artifacts",
-		"/任务 list":                  "/jobs list",
-		"/撤销 list":                  "/undo list",
-		"/资料 search 服务器":            "/kb search 服务器",
-		"/context":                  "/context",
-		// Removed legacy commands must stay untouched instead of aliasing.
-		"/clear":     "/clear",
-		"/info":      "/info",
-		"/cwd /tmp":  "/cwd /tmp",
-		"/mod":       "/mod",
-		"/mod-t":     "/mod-t",
-		"/word 你好":   "/word 你好",
-		"/excel a|b": "/excel a|b",
-		"/s 天气":      "/s 天气",
-		"/se on":     "/se on",
-		"/memory 3":  "/memory 3",
-		"/gm":        "/gm",
-		"@gemini 你好": "@gemini 你好",
-		"普通消息":       "普通消息",
+		"/新会话":          "/new",
+		"/继续会话":         "/sessions",
+		"/继续会话 2":       "/resume 2",
+		"/人设":           "/persona",
+		"/设置人设 温柔":      "/persona 温柔",
+		"/重置人设":         "/persona clear",
+		"/状态":           "/role",
+		"/记住 咖啡":        "/mem add 咖啡",
+		"/忘记 2":         "/mem forget 2",
+		"/换模型":          "/model",
+		"/mod t":        "/model test",
+		"/模型测试":         "/model test",
+		"/换声音":          "/音色",
+		"/语音 你好":        "/voice 你好",
+		"/搜索 天气":        "/search 天气",
+		"/阅读 https://x": "/read https://x",
+		"/画图 猫":         "/image 猫",
+		"/视频 海":         "/video 海",
+		"/提醒 9点 喝水":     "/提醒 9点 喝水",
+		"/发我":           "/send",
+		"/发图":           "/resend",
+		"/复盘 retry":     "/mem reflect retry",
+		"/搜索源 2":        "/search source 2",
+		"/任务 定时 list":   "/cron list",
+		"/目录 /tmp":      "/cd /tmp",
+		"/诊断":           "/status",
 	}
 	for input, want := range tests {
-		if got := normalizeBridgeCommand(input); got != want {
-			t.Errorf("normalizeBridgeCommand(%q) = %q, want %q", input, got, want)
+		if got := normalizeV7Command(input); got != want {
+			t.Errorf("normalizeV7Command(%q) = %q, want %q", input, got, want)
 		}
 	}
 }

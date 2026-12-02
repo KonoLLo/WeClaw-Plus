@@ -49,6 +49,26 @@ func TestSetupDraftStateIdentifiesSecretsAndContendedAccess(t *testing.T) {
 	h.setupMu.Unlock()
 }
 
+func TestParseSetupModelChoicesMultiple(t *testing.T) {
+	models := []provider.Model{
+		{ID: "glm-4.7-flash", DisplayName: "GLM 4.7"},
+		{ID: "glm-4.5-flash", DisplayName: "GLM 4.5"},
+	}
+	choices, invalid := parseSetupModelChoices("1, manual-model，glm-4.7-flash\n999", models)
+	if len(choices) != 2 {
+		t.Fatalf("choices = %+v", choices)
+	}
+	if choices[0].id != "glm-4.7-flash" || choices[0].source != "discovered" {
+		t.Fatalf("first choice = %+v", choices[0])
+	}
+	if choices[1].id != "manual-model" || choices[1].source != "manual" {
+		t.Fatalf("second choice = %+v", choices[1])
+	}
+	if len(invalid) != 1 || invalid[0] != "999" {
+		t.Fatalf("invalid = %v", invalid)
+	}
+}
+
 func TestMatchSetupProvider(t *testing.T) {
 	catalog := provider.Default()
 	entries := catalog.List()

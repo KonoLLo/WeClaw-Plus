@@ -1,6 +1,24 @@
 package agent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestSystemPromptTextIncludesFactBoundary(t *testing.T) {
+	withPersona := (&HTTPAgent{systemPrompt: "鲸鱼娘"}).systemPromptText()
+	for _, want := range []string{"鲸鱼娘", "【事实约束】", "【整体回应】", "【场景推进】", "【回复长度】", "【规则优先级】", "简体中文"} {
+		if !strings.Contains(withPersona, want) {
+			t.Fatalf("system prompt missing %q: %s", want, withPersona)
+		}
+	}
+	withoutPersona := (&HTTPAgent{}).systemPromptText()
+	for _, want := range []string{"【事实约束】", "【整体回应】", "【场景推进】", "【回复长度】", "【规则优先级】", "简体中文"} {
+		if !strings.Contains(withoutPersona, want) {
+			t.Fatalf("empty persona prompt missing %q: %s", want, withoutPersona)
+		}
+	}
+}
 
 func TestApplySystemPromptReplacesEachRound(t *testing.T) {
 	ag := &HTTPAgent{}

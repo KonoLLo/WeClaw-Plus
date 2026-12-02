@@ -57,6 +57,9 @@ func TestAccountFeatureDefaults(t *testing.T) {
 	if !settings.ImageEnabled || !settings.VideoEnabled || !settings.VibeEnabled {
 		t.Fatalf("admin defaults=%#v", settings)
 	}
+	if settings.AutoSearch {
+		t.Fatalf("auto search must default off: %#v", settings)
+	}
 	if _, err := db.RegisterAccount("bot-admin", "wx-admin", "Admin", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +71,7 @@ func TestAccountFeatureDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settings.ImageEnabled || settings.VideoEnabled || settings.VibeEnabled || settings.Persona != "" || settings.PersonaSet {
+	if settings.ImageEnabled || settings.VideoEnabled || settings.VibeEnabled || settings.AutoSearch || settings.Persona != "" || settings.PersonaSet {
 		t.Fatalf("new ordinary account defaults=%#v", settings)
 	}
 	settings.ImageEnabled = true

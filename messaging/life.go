@@ -60,7 +60,7 @@ const (
 
 // advanceLife 在消息到达时把生活状态推进到 now；离线不惩罚，查不到日程就
 // 用 routine_hints/自由活动兜底，任何错误都退回“没有生活事实”，不阻塞聊天。
-func (h *Handler) advanceLife(accountID int64, userID string, now time.Time) lifeSnapshot {
+func (h *Handler) advanceLife(accountID int64, userID string, now time.Time, suppressNegative bool) lifeSnapshot {
 	if h == nil || h.usage == nil || !h.lifeSettings().Enabled {
 		return lifeSnapshot{}
 	}
@@ -85,6 +85,7 @@ func (h *Handler) advanceLife(accountID int64, userID string, now time.Time) lif
 	if err != nil {
 		return lifeSnapshot{Profile: profile, State: state}
 	}
+	blocks = ensureLifeEveningCoverage(blocks, fmt.Sprintf("%d:%s:%s", accountID, userID, day), profile)
 	var prevBlocks []store.LifeBlock
 	if !state.LastTick.IsZero() {
 		lastDay := state.LastTick.Format("2006-01-02")
@@ -132,7 +133,7 @@ func (h *Handler) advanceLife(accountID int64, userID string, now time.Time) lif
 		state.CurrentBlockTitle = block.Title
 	}
 	social := h.lifeSocialView(accountID, userID, now)
-	drama := h.lifePickDrama(accountID, userID, profile, state, block, haveBlock, social, now)
+	drama := h.lifePickDrama(accountID, userID, profile, state, block, haveBlock, social, now, suppressNegative)
 	if drama.Score > 10 {
 		if state.DramaCooldowns == nil {
 			state.DramaCooldowns = make(map[string]time.Time)
@@ -398,7 +399,7 @@ func lifeDramaCooldownFor(kind string) time.Duration {
 	}
 }
 
-func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.LifeProfile, state store.LifeState, block store.LifeBlock, haveBlock bool, social lifeSocialView, now time.Time) lifeDrama {
+func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.LifeProfile, state store.LifeState, block store.LifeBlock, haveBlock bool, social lifeSocialView, now time.Time, suppressNegative bool) lifeDrama {
 	base := "自由活动"
 	if haveBlock && strings.TrimSpace(block.Title) != "" {
 		base = block.Title
@@ -407,26 +408,29 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 	best := lifeDrama{Kind: "block", Text: baseText, Score: 10}
 
 	candidates := make([]lifeDrama, 0, 2)
-	if profile.WealthState == "broke" && daysUntilPayday(now, profile.Payday) <= 1 {
-		candidates = append(candidates, lifeDrama{Kind: "broke", Text: baseText + "，钱包见底，买东西前犹豫了很久", Score: 50})
+	if !suppressNegative {
+		if profile.WealthState == "broke" && daysUntilPayday(now, profile.Payday) <= 1 {
+			candidates = append(candidates, lifeDrama{Kind: "broke", Text: baseText + "，钱包见底，买东西前犹豫了很久", Score: 50})
+		}
+		if profile.WealthState == "tight" {
+			candidates = append(candidates, lifeDrama{Kind: "tight", Text: baseText + "，花钱前会多看一眼", Score: 25})
+		}
+		if state.Fatigue >= 80 {
+			candidates = append(candidates, lifeDrama{Kind: "fatigue", Text: baseText + "，眼睛发酸，走路有点飘", Score: 40})
+		}
+		if social.Obligation != "" {
+			candidates = append(candidates, lifeDrama{Kind: "social", Text: baseText + "，" + social.Obligation, Score: 30})
+		}
+		if social.Secret {
+			candidates = append(candidates, lifeDrama{Kind: "secret", Text: baseText + "，心里压着一件没说过的事", Score: 20})
+		}
 	}
-	if profile.WealthState == "tight" {
-		candidates = append(candidates, lifeDrama{Kind: "tight", Text: baseText + "，花钱前会多看一眼", Score: 25})
+	// private 可能是中性日常，也可能是刚解锁的心事；不随负面戏剧一起压制。
+	if social.PrivateText != "" {
+		candidates = append(candidates, lifeDrama{Kind: "private", Text: baseText + "，" + social.PrivateText, Score: 15})
 	}
 	if profile.WealthState == "rich" {
 		candidates = append(candidates, lifeDrama{Kind: "rich", Text: baseText + "，刚发了工资，走路都轻快", Score: 25})
-	}
-	if state.Fatigue >= 80 {
-		candidates = append(candidates, lifeDrama{Kind: "fatigue", Text: baseText + "，眼睛发酸，走路有点飘", Score: 40})
-	}
-	if social.Obligation != "" {
-		candidates = append(candidates, lifeDrama{Kind: "social", Text: baseText + "，" + social.Obligation, Score: 30})
-	}
-	if social.Secret {
-		candidates = append(candidates, lifeDrama{Kind: "secret", Text: baseText + "，心里压着一件没说过的事", Score: 20})
-	}
-	if social.PrivateText != "" {
-		candidates = append(candidates, lifeDrama{Kind: "private", Text: baseText + "，" + social.PrivateText, Score: 15})
 	}
 	if holiday := lifeHolidayFor(profile, now); holiday != "" {
 		candidates = append(candidates, lifeDrama{Kind: "holiday", Text: baseText + "，今天是" + holiday, Score: lifeHolidayScore(profile, state, social, holiday)})
@@ -447,7 +451,11 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 
 // lifeSnapshotLine 返回唯一一条“最有戏”的生活事实；它不调用模型，也不往用户记忆写。
 func (h *Handler) lifeSnapshotLine(accountID int64, userID string, now time.Time) string {
-	snap := h.advanceLife(accountID, userID, now)
+	return h.lifeSnapshotLineWithSuppress(accountID, userID, now, false)
+}
+
+func (h *Handler) lifeSnapshotLineWithSuppress(accountID int64, userID string, now time.Time, suppressNegative bool) string {
+	snap := h.advanceLife(accountID, userID, now, suppressNegative)
 	if snap.Drama.Text == "" {
 		return ""
 	}

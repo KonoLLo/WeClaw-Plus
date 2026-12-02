@@ -307,9 +307,6 @@ func accountAgentConfigFor(services accountRuntimeServices, account store.Accoun
 		StateKey: fmt.Sprintf("account-%d-provider-%s", account.ID, selected)}
 	if legacy, ok := services.cfg.Agents[selected]; ok {
 		copyLegacyAgentLimits(&cfg, legacy)
-		if account.ID == legacyDefaultAccountID {
-			cfg.SystemPrompt = legacy.SystemPrompt
-		}
 	}
 	if persona, set := accountPersona(services, account.ID); set {
 		cfg.SystemPrompt = persona
@@ -332,9 +329,46 @@ func effectiveAccountPersona(services accountRuntimeServices, accountID int64) s
 	if persona, set := accountPersona(services, accountID); set {
 		return persona
 	}
-	if accountID == legacyDefaultAccountID && services.cfg != nil {
-		if legacy, ok := services.cfg.Agents[services.cfg.DefaultAgent]; ok {
-			return legacy.SystemPrompt
+	return ""
+}
+
+// migrateLegacyPersona seeds account 1's account-level persona from the old
+// config system prompt once. persona_set keeps a later /persona clear from
+// being re-seeded on restart.
+func migrateLegacyPersona(db *store.DB, cfg *config.Config, accountID int64) {
+	if db == nil {
+		return
+	}
+	settings, err := db.GetAccountSettings(accountID)
+	if err != nil || settings.PersonaSet {
+		return
+	}
+	prompt := legacyAgentPrompt(cfg)
+	if prompt == "" {
+		return
+	}
+	if err := db.SetAccountPersona(accountID, prompt); err != nil {
+		log.Printf("Warning: failed to migrate legacy persona: %v", err)
+		return
+	}
+	log.Printf("[account] migrated legacy persona into account %d (%d chars)", accountID, len([]rune(prompt)))
+}
+
+func legacyAgentPrompt(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if item, ok := cfg.Agents[cfg.DefaultAgent]; ok && strings.TrimSpace(item.SystemPrompt) != "" {
+		return strings.TrimSpace(item.SystemPrompt)
+	}
+	names := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if prompt := strings.TrimSpace(cfg.Agents[name].SystemPrompt); prompt != "" {
+			return prompt
 		}
 	}
 	return ""

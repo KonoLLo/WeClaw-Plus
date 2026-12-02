@@ -13,7 +13,7 @@ import (
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
-const oxyzThoughtInstruction = "【输出格式（本轮唯一格式要求）：先输出 <thought>…</thought>，内心戏只写一两句、不超过40字；再输出 <reply>…</reply>，回复按你平时的说话习惯正常展开，该有的动作和情景描写照常写，不要因为写了内心戏就压缩回复；只输出这两个标签。】"
+const oxyzThoughtInstruction = "【输出格式（本轮唯一格式要求）：先输出 <thought>…</thought>，内心戏只写一两句、不超过40字；再输出 <reply>…</reply>，按事实约束和回复长度正常回复，动作和情景描写保留必要的，不因内心戏额外加长；只输出这两个标签。】"
 
 // OXYZ 是陪聊主链路的旁路状态层：只描述“她是谁、现在什么状态”，
 // 不注入任何内容尺度指令；Vibe、工具轮、命令都不经过这里。
@@ -24,6 +24,7 @@ type oxyzSettings struct {
 	Retell               bool
 	Proactive            bool
 	Expand               bool
+	ChainSignal          bool
 	CrisisMode           bool
 	LegalGuard           bool
 	SnapshotMaxRunes     int
@@ -31,7 +32,7 @@ type oxyzSettings struct {
 }
 
 func (h *Handler) SetOXYZConfig(cfg config.OXYZConfig) {
-	settings := oxyzSettings{SnapshotMaxRunes: 300, SnapshotHardMaxRunes: 480}
+	settings := oxyzSettings{Enabled: true, SnapshotMaxRunes: 300, SnapshotHardMaxRunes: 480}
 	if cfg.Enabled != nil {
 		settings.Enabled = *cfg.Enabled
 	}
@@ -42,6 +43,7 @@ func (h *Handler) SetOXYZConfig(cfg config.OXYZConfig) {
 		settings.Retell = true
 		settings.Proactive = true
 		settings.Expand = true
+		settings.ChainSignal = true
 	}
 	if cfg.Thought != nil {
 		settings.Thought = *cfg.Thought
@@ -57,6 +59,9 @@ func (h *Handler) SetOXYZConfig(cfg config.OXYZConfig) {
 	}
 	if cfg.Expand != nil {
 		settings.Expand = *cfg.Expand
+	}
+	if cfg.ChainSignal != nil {
+		settings.ChainSignal = *cfg.ChainSignal
 	}
 	if cfg.CrisisMode != nil {
 		settings.CrisisMode = *cfg.CrisisMode
@@ -124,7 +129,24 @@ func parseOriginView(raw, evolved string) (view originView, evolvedList []string
 }
 
 // oxyzSnapshot 生成 ≤ SnapshotMaxRunes 的状态前缀；只写事实，不写指令。
+// chainCauseTitle looks up the previous node of the same chain. It never
+// invents a cause: a missing or ambiguous parent simply returns "".
+func (h *Handler) chainCauseTitle(accountID int64, userID string, event store.ZEvent) string {
+	if h.usage == nil || strings.TrimSpace(event.ChainID) == "" || event.ChainStep <= 0 {
+		return ""
+	}
+	title, ok, err := h.usage.ZEventTitleAtChainStep(accountID, userID, event.ChainID, event.ChainStep-1)
+	if err != nil || !ok {
+		return ""
+	}
+	return title
+}
+
 func (h *Handler) oxyzSnapshot(userID, userMessage string) string {
+	return h.oxyzSnapshotWithEffect(userID, userMessage, chainTurnEffect{})
+}
+
+func (h *Handler) oxyzSnapshotWithEffect(userID, userMessage string, effect chainTurnEffect) string {
 	settings := h.oxyzSettings()
 	if !settings.Enabled || h.usage == nil {
 		return ""
@@ -146,6 +168,13 @@ func (h *Handler) oxyzSnapshot(userID, userMessage string) string {
 				yState.Energy = 0
 			}
 			yState.Valence *= 0.98
+		}
+	}
+	// 短期余波只叠加在读取层，不写回基础 Y；开关关闭时连旧余波也不生效。
+	if settings.ChainSignal {
+		if impulse, ok, err := h.usage.GetActiveImpulse(accountID, userID, now); err == nil && ok {
+			yState.Valence = clampValence(yState.Valence + impulse.Valence)
+			yState.Energy = clampEnergy(yState.Energy + impulse.Energy)
 		}
 	}
 	zState, _, _ := h.usage.GetZState(accountID, userID)
@@ -200,7 +229,7 @@ func (h *Handler) oxyzSnapshot(userID, userMessage string) string {
 	if !extreme && yState.Valence <= -0.5 {
 		parts = append(parts, snapPart{text: "Y:闷闷不乐，偶尔走神，容易想起不愉快的事", priority: 80, order: 50})
 	}
-	lifeLine := h.lifeSnapshotLine(accountID, userID, now)
+	lifeLine := h.lifeSnapshotLineWithSuppress(accountID, userID, now, effect.suppressNegativeDrama)
 	if lifeLine != "" {
 		parts = append(parts, snapPart{text: truncateRunes(lifeLine, snapCapZ), priority: 90, order: 20, hard: true})
 	} else if zState.CurrentActivity != "" {
@@ -231,9 +260,15 @@ func (h *Handler) oxyzSnapshot(userID, userMessage string) string {
 						log.Printf("[life] chain impact applied for %s (chain=%s step=%d)", userID, event.ChainID, event.ChainStep)
 					}
 				}
+				if effect.suppressChain {
+					continue
+				}
 				line := event.Title
 				if event.Detail != "" {
 					line += "（" + event.Detail + "）"
+				}
+				if cause := h.chainCauseTitle(accountID, userID, event); cause != "" && !strings.Contains(line, "因为") {
+					line += "（因为" + cause + "）"
 				}
 				triggers = append(triggers, line)
 			case "seed":
@@ -268,6 +303,15 @@ func (h *Handler) oxyzSnapshot(userID, userMessage string) string {
 	if line := detectCorrection(userMessage); line != "" {
 		parts = append(parts, snapPart{text: truncateRunes(line, snapCapCorrection), priority: 100, order: 40, hard: true})
 	}
+	if effect.stateFact != "" {
+		parts = append(parts, snapPart{text: effect.stateFact, priority: 88, order: 25, hard: true})
+	}
+	if effect.recoveryFact != "" {
+		parts = append(parts, snapPart{text: effect.recoveryFact, priority: 92, order: 15, hard: true})
+	}
+	if effect.hurtFact != "" {
+		parts = append(parts, snapPart{text: effect.hurtFact, priority: 88, order: 35, hard: true})
+	}
 	return assembleSnapshot(parts, settings.SnapshotMaxRunes, settings.SnapshotHardMaxRunes)
 }
 
@@ -281,6 +325,26 @@ const (
 	snapCapEmotion    = 40
 	snapCapCorrection = 24
 )
+
+func clampValence(value float64) float64 {
+	if value > 1 {
+		return 1
+	}
+	if value < -1 {
+		return -1
+	}
+	return value
+}
+
+func clampEnergy(value int) int {
+	if value > 100 {
+		return 100
+	}
+	if value < 0 {
+		return 0
+	}
+	return value
+}
 
 // snapPart 是快照里的一段事实。hard=物理/身份类硬事实，超限时永不丢弃；
 // soft=氛围/事件类，超限时按 priority 从低到高依次压缩，最后才截断。

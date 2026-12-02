@@ -73,6 +73,19 @@ func runNightlyOnce(db *store.DB, agentFor func(int64) agent.Agent, loc *time.Lo
 			} else {
 				_ = db.MarkOXYZJob(user.AccountID, user.UserID, "z_plan", today, "done")
 			}
+		} else if !db.OXYZJobDone(user.AccountID, user.UserID, "life_backfill", today) {
+			// 旧版本可能在生活底座落库前就完成 z_plan；当天补一次 profile/schedule，
+			// 但不重写 Z 事件，避免重复。
+			if _, hasProfile, _ := db.GetLifeProfile(user.AccountID, user.UserID); !hasProfile {
+				if _, ok, _ := db.GetAgentOrigin(user.AccountID, user.UserID); !ok {
+					_ = db.MarkOXYZJob(user.AccountID, user.UserID, "life_backfill", today, "skipped")
+				} else if err := runZPlanBackfill(db, chatter, user.AccountID, user.UserID, now, today, nil); err != nil {
+					log.Printf("[oxyz-nightly] life backfill failed for %s: %v", user.UserID, err)
+				} else {
+					log.Printf("[oxyz-nightly] life backfill done for %s", user.UserID)
+				}
+				_ = db.MarkOXYZJob(user.AccountID, user.UserID, "life_backfill", today, "done")
+			}
 		}
 		if !db.OXYZJobDone(user.AccountID, user.UserID, "y_next", today) {
 			if err := runYNext(db, user.AccountID, user.UserID, now); err == nil {
@@ -135,11 +148,17 @@ type lifePrivateFactOutput struct {
 }
 
 type lifeProfileOutput struct {
-	WorldKind    string            `json:"world_kind"`
-	Roles        []string          `json:"roles"`
-	Resources    map[string]string `json:"resources"`
-	Needs        map[string]bool   `json:"needs"`
-	RoutineHints string            `json:"routine_hints"`
+	WorldKind    string              `json:"world_kind"`
+	Roles        []string            `json:"roles"`
+	Resources    map[string]string   `json:"resources"`
+	Needs        map[string]bool     `json:"needs"`
+	Calendar     []lifeHolidayOutput `json:"calendar,omitempty"`
+	RoutineHints string              `json:"routine_hints"`
+}
+
+type lifeHolidayOutput struct {
+	Date string `json:"date"`
+	Name string `json:"name"`
 }
 
 type lifeBlockOutput struct {
@@ -248,6 +267,16 @@ func openChainsByID(chains []store.OpenEventChain) map[string]store.OpenEventCha
 }
 
 func runZPlan(db *store.DB, chatter agent.CleanChatter, accountID int64, userID string, now time.Time, today string, rng *rand.Rand) error {
+	return runZPlanWithEvents(db, chatter, accountID, userID, now, today, rng, true)
+}
+
+// runZPlanBackfill rebuilds the life profile/schedule for a day whose z_plan
+// already ran under an older build, without inserting duplicate Z events.
+func runZPlanBackfill(db *store.DB, chatter agent.CleanChatter, accountID int64, userID string, now time.Time, today string, rng *rand.Rand) error {
+	return runZPlanWithEvents(db, chatter, accountID, userID, now, today, rng, false)
+}
+
+func runZPlanWithEvents(db *store.DB, chatter agent.CleanChatter, accountID int64, userID string, now time.Time, today string, rng *rand.Rand, withEvents bool) error {
 	origin, ok, err := db.GetAgentOrigin(accountID, userID)
 	if err != nil || !ok {
 		return fmt.Errorf("没有原点")
@@ -288,16 +317,20 @@ func runZPlan(db *store.DB, chatter agent.CleanChatter, accountID int64, userID 
 - 事件要符合种族与性格，不能出现限制亲密/身体接触的条款；可以用“夜晚”这类意象，不要写“第几夜”。
 - kind 只能从 work/study/family/social/health/weather/pet/romance/money/home/life 里选。
 - 至少一半是她自己的生活，与用户无关；其余可以自然牵到用户。
+- 事件链允许并优先包含至少 1 条正向/温情走向（如“发现了好吃的→留给对方”“被照顾→想分享”），不要全部生成生病、倒霉等负面链。
 - 每组事件给一句“seed”（提前铺垫，只写压力/期待，不点破原因）、一句“trigger”（当天发生的具体事）和一句“detail”（谁、在哪、结果的一句话细节）。
 - 已有开放事件链（可选延续；chain_from 填链 id，chain_hint 写给下一次的暗示，chain_close 表示结束）：%s
 - 用 JSON 输出：{"activity":"上班/加班/休息/出差/在家","physical_energy":60,"events":[{"kind":"work","seed":"…","trigger":"…","detail":"…","weight":1,"chain_from":"","chain_hint":"","chain_close":false}],
-  "profile":{"world_kind":"modern_human/deep_sea/custom","roles":["身份"],"resources":{"currency":"货币名"},"needs":{"sleep":true},"routine_hints":"日常线索"},
+  "profile":{"world_kind":"modern_human/deep_sea/custom","roles":["身份"],"resources":{"currency":"货币名"},"needs":{"sleep":true},"calendar":[{"date":"03-21","name":"鲸歌节"}],"routine_hints":"日常线索"},
   "schedule":[{"start":"09:00","end":"12:00","kind":"值班/通勤/吃饭/睡觉（自由命名）","need":"sleep/meal/hydration/work（没有就留空）","title":"短标题","location":"地点","energy_cost":0}],
   "social_ties":[{"name":"同事名","role":"同事/朋友/家人","closeness":60,"obligation":"今晚答应陪她去礁群","obligation_at":"2026-12-01 20:00","visibility":"public"}],
   "private_facts":[{"text":"最近在担心一件事","visibility":"familiar"}],
   "resolved_private_facts":["已经解决、应从心事列表移除的旧文本"]}
 - profile 必须按她的世界写，不要假设人类上班/通勤/人类货币；needs 必须包含 WorldDict 里明确的身体弱点（如“缺水”→ hydration:true），WorldDict 明确不需要的需求写 false。
-- schedule 给今天 6–12 个块，覆盖她醒着的时间，start/end 用 HH:MM；每块用 need 标注它满足/消耗的需求；needs=false 的块会被程序丢弃；energy_cost 正数消耗、负数恢复。
+- 如果 world_kind 不是 modern_human，calendar 给 2–3 个该世界固定日期的节日（date 用 MM-DD，name 简短，如“鲸歌节”“筑基庆”），不要套用现实公历节日；modern_human 可以留空，系统会用固定公历节日。
+- 生成日程、事件和日历时先严格阅读 WorldDict；如果无法判断该物种的生理或社会结构，只写“休息/活动/进食/工作”等抽象日常，不要强行套用人类常识，也不要编造极其生僻的词汇。
+- 世界观判断只依据 WorldDict 的 traits（生理/社会特征标签，如“水生/深海/声呐/怕干燥”），不要依据 race 名称做类比。
+- schedule 给今天 6–12 个块，覆盖她醒着的时间（至少到 23:00；即使只是自由活动也要有块），start/end 用 HH:MM；每块用 need 标注它满足/消耗的需求；needs=false 的块会被程序丢弃；energy_cost 正数消耗、负数恢复。
 - social_ties 给 2–3 个固定关系，名字由你生成；obligation 可空，倾向可爱/无奈的小事（带奶茶、逛礁群），不要写成“老板加班/必须离开主人”的沉重义务；obligation_at 用 YYYY-MM-DD HH:MM 本地时间；如果她的世界当天有节日，obligation 可以自然带过节元素（如挑圣诞礼物），没有就写日常小事；visibility 用 public/familiar/close/secret。
 - private_facts 给 0–5 条她自己的心事/隐私，visibility 同上；secret 内容不会进入快照，只会作为“有心事”的氛围。
 - 已经解决/不再成立的旧心事，把原文放进 resolved_private_facts，不要继续保留。
@@ -401,14 +434,16 @@ func runZPlan(db *store.DB, chatter agent.CleanChatter, accountID int64, userID 
 		usedKinds[kind] = true
 		picked++
 	}
-	if err := db.InsertZEvents(accountID, userID, events); err != nil {
-		return err
+	if withEvents {
+		if err := db.InsertZEvents(accountID, userID, events); err != nil {
+			return err
+		}
 	}
 	zState.CurrentActivity = plan.Activity
 	zState.PhysicalEnergy = plan.PhysicalEnergy
 	zState.LastPlanDate = today
 	zState.SleepWindow = computeSleepWindow(db, accountID, userID, now)
-	log.Printf("[oxyz-nightly] z_plan for %s: %d candidate(s), %d scheduled", userID, len(plan.Events), picked)
+	log.Printf("[oxyz-nightly] z_plan for %s: %d candidate(s), %d scheduled (events=%v)", userID, len(plan.Events), picked, withEvents)
 	return db.SaveZState(accountID, userID, zState)
 }
 

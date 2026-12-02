@@ -107,9 +107,6 @@ func MigrateLegacyAgents(db *store.DB, secretVault *vault.Vault, catalog *provid
 			return result, err
 		}
 		settings.DefaultAgent = result.PrimaryAgent
-		if settings.UpdatedAt.IsZero() {
-			settings.AutoSearch = true
-		}
 		if err := db.SetAccountSettings(accountID, settings); err != nil {
 			return result, err
 		}

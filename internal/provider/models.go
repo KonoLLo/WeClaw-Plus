@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -36,6 +37,8 @@ func ListModels(ctx context.Context, protocol, modelsURL, apiKey string) ([]Mode
 	if protocol == ProtocolAnthropic {
 		req.Header.Set("x-api-key", apiKey)
 		req.Header.Set("anthropic-version", "2023-06-01")
+	} else if isGeminiModelsURL(modelsURL) {
+		req.Header.Set("x-goog-api-key", apiKey)
 	} else {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
@@ -58,21 +61,51 @@ func ListModels(ctx context.Context, protocol, modelsURL, apiKey string) ([]Mode
 			Title       string `json:"title"`
 			DisplayName string `json:"display_name"`
 		} `json:"data"`
+		Models []struct {
+			Name        string `json:"name"`
+			DisplayName string `json:"displayName"`
+		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("模型列表不是有效 JSON：%w", err)
 	}
-	out := make([]Model, 0, len(payload.Data))
+	seen := make(map[string]struct{}, len(payload.Data)+len(payload.Models))
+	out := make([]Model, 0, len(payload.Data)+len(payload.Models))
 	for _, item := range payload.Data {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
 			continue
 		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
 		name := firstNonEmpty(item.DisplayName, item.Title, item.Name, id)
+		out = append(out, Model{ID: id, DisplayName: name})
+	}
+	for _, item := range payload.Models {
+		id := strings.TrimPrefix(strings.TrimSpace(item.Name), "models/")
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		name := firstNonEmpty(item.DisplayName, id)
 		out = append(out, Model{ID: id, DisplayName: name})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func isGeminiModelsURL(modelsURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(modelsURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, "generativelanguage.googleapis.com") ||
+		strings.Contains(strings.ToLower(u.Path), "/v1beta/models")
 }
 
 func firstNonEmpty(values ...string) string {

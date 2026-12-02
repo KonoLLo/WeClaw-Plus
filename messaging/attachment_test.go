@@ -40,6 +40,24 @@ func TestExtractLocalAttachmentPaths(t *testing.T) {
 	}
 }
 
+func TestStripAttachmentPathLinesDropsInboundEcho(t *testing.T) {
+	inbound := "/home/vibework/account-2/files/20261202-134228-fe9eccfc.jpg"
+	base := filepath.Base(inbound)
+	reply := strings.Join([]string{
+		"这张图我看到了。",
+		inbound,
+		base,
+		"不要只发路径。",
+	}, "\n")
+	got := stripAttachmentPathLines(reply, []string{inbound})
+	if strings.Contains(got, inbound) || strings.Contains(got, base) {
+		t.Fatalf("inbound path echo must be removed, got %q", got)
+	}
+	if !strings.Contains(got, "这张图我看到了。") {
+		t.Fatalf("model wording must survive, got %q", got)
+	}
+}
+
 func TestIsAllowedAttachmentPath(t *testing.T) {
 	workspaceRoot := filepath.Join(t.TempDir(), "workspace")
 	otherRoot := filepath.Join(t.TempDir(), "other")
