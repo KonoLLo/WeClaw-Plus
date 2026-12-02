@@ -7,10 +7,13 @@ import (
 
 func TestSystemPromptTextIncludesFactBoundary(t *testing.T) {
 	withPersona := (&HTTPAgent{systemPrompt: "鲸鱼娘"}).systemPromptText()
-	for _, want := range []string{"鲸鱼娘", "【事实约束】", "【整体回应】", "【场景推进】", "【回复长度】", "【规则优先级】", "简体中文"} {
+	for _, want := range []string{"鲸鱼娘", "【事实约束】", "【整体回应】", "【场景推进】", "【回复长度】", "自然展开", "保留必要的动作", "【规则优先级】", "简体中文"} {
 		if !strings.Contains(withPersona, want) {
 			t.Fatalf("system prompt missing %q: %s", want, withPersona)
 		}
+	}
+	if strings.Contains(withPersona, "2–3 段以内") {
+		t.Fatal("reply-length instruction should not hard-cap role-play to 2–3 paragraphs")
 	}
 	withoutPersona := (&HTTPAgent{}).systemPromptText()
 	for _, want := range []string{"【事实约束】", "【整体回应】", "【场景推进】", "【回复长度】", "【规则优先级】", "简体中文"} {
