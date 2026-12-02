@@ -13,7 +13,7 @@ import (
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
-const oxyzThoughtInstruction = "【输出格式（本轮唯一格式要求）：先输出 <thought>…</thought>，内心戏只写一两句、不超过40字；再输出 <reply>…</reply>，按事实约束和回复长度正常回复，动作和情景描写保留必要的，不因内心戏额外加长；只输出这两个标签。】"
+const oxyzThoughtInstruction = "【输出格式（本轮唯一格式要求）：先输出 <thought>…</thought>，内心戏只写一两句、不超过40字；再输出 <reply>…</reply>，回复按你平时的说话习惯正常展开，该有的动作和情景描写照常写，不要因为写了内心戏就压缩回复；只输出这两个标签。】"
 
 // OXYZ 是陪聊主链路的旁路状态层：只描述“她是谁、现在什么状态”，
 // 不注入任何内容尺度指令；Vibe、工具轮、命令都不经过这里。
