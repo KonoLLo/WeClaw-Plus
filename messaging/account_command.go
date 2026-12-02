@@ -77,16 +77,14 @@ func (h *Handler) sendAccountList(ctx context.Context, client *ilink.Client, msg
 		_ = SendTextReply(ctx, client, msg.FromUserID, "读取账号失败："+err.Error(), msg.ContextToken, clientID)
 		return
 	}
-	lines := []string{
-		"二级命令：",
+	commandLines := []string{
 		"/账号 add - 扫码添加新账号",
 		"/账号 cancel - 取消扫码",
 		"/账号 list - 列出账号",
 		"/账号 show <编号> - 查看账号功能",
 		"/账号 feature <编号> <image|video|vibe|all> <on|off> - 修改功能",
-		"",
-		"账号列表：",
 	}
+	accountLines := []string{}
 	for _, account := range accounts {
 		role := "普通账号"
 		if account.IsAdmin {
@@ -102,17 +100,32 @@ func (h *Handler) sendAccountList(ctx context.Context, client *ilink.Client, msg
 				features = append(features, item.name)
 			}
 		}
-		lines = append(lines, fmt.Sprintf("%d · %s · %s · 功能：%s", account.ID, role, account.Status, strings.Join(features, "、")))
+		accountLines = append(accountLines, fmt.Sprintf("%d · %s · %s · 功能：%s", account.ID, role, account.Status, strings.Join(features, "、")))
 	}
-	lines = append(lines, "",
-		"功能开启教程：",
+	if len(accountLines) == 0 {
+		accountLines = append(accountLines, "（暂无账号）")
+	}
+	tutorialLines := []string{
 		"1. 先发 /账号 查看账号编号",
 		"2. 生图：/账号 feature <编号> image on",
 		"3. 生视频：/账号 feature <编号> video on",
 		"4. Vibe：/账号 feature <编号> vibe on",
 		"关闭把 on 改成 off；all 一次开关全部。",
-	)
-	_ = SendCodeBlockReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+	}
+
+	var b strings.Builder
+	b.WriteString("## 账号")
+	appendSection := func(title string, lines []string) {
+		b.WriteString("\n\n## ")
+		b.WriteString(title)
+		b.WriteString("\n\n```text\n")
+		b.WriteString(strings.Join(lines, "\n"))
+		b.WriteString("\n```")
+	}
+	appendSection("二级命令", commandLines)
+	appendSection("账号列表", accountLines)
+	appendSection("功能开启教程", tutorialLines)
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, b.String(), msg.ContextToken, clientID)
 }
 
 func (h *Handler) sendAccountFeatures(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, db *store.DB, rawID, clientID string) {

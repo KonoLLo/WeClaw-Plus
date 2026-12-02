@@ -789,7 +789,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 				mode = "all"
 			}
 			reply := h.buildAccountHelp(mode)
-			if err := SendCodeBlockReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+			if err := SendMarkdownReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 				log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			}
 			return

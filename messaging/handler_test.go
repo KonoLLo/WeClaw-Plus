@@ -263,8 +263,8 @@ func TestHelpRegistryHidesDisabledFeatures(t *testing.T) {
 	if strings.Contains(text, "未开启") {
 		t.Error("disabled commands should be hidden, not marked as disabled")
 	}
-	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
-		t.Error("help text must separate every line with a blank line for WeChat")
+	if !strings.Contains(text, "## 主命令") || !strings.Contains(text, "```text") {
+		t.Error("help should use section headings with fenced command blocks")
 	}
 }
 
@@ -309,8 +309,25 @@ func TestHelpRegistryChineseFiltersPolicy(t *testing.T) {
 			t.Errorf("Chinese help should mention %s", shown)
 		}
 	}
-	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
-		t.Error("Chinese help must separate every line with a blank line for WeChat")
+	if !strings.Contains(text, "## 主命令") || !strings.Contains(text, "```text") {
+		t.Error("Chinese help should use section headings with fenced command blocks")
+	}
+}
+
+func TestHelpRegistryFormatsSectionsAsHeadingsAndCodeBlocks(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetAccountPolicy(AccountPolicy{Admin: true, Image: true, Video: true, Vibe: true})
+	text := h.buildAccountHelp("all")
+	if !strings.HasPrefix(text, "## WeClaw·Plus 完整命令") {
+		t.Fatalf("help should start with a level-2 title, got:\n%s", text)
+	}
+	for _, want := range []string{"## 帮助", "## 主命令", "## 更多", "## 管理员"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("help should contain section heading %q", want)
+		}
+	}
+	if strings.Count(text, "```text") != 4 || strings.Count(text, "```") != 8 {
+		t.Errorf("each help section should be its own fenced block, got %d opening / %d total fences", strings.Count(text, "```text"), strings.Count(text, "```"))
 	}
 }
 

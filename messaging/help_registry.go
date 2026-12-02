@@ -109,7 +109,9 @@ func renderHelp(policy AccountPolicy, lang string, full bool) string {
 		title = "WeClaw·Plus 完整命令"
 	}
 
-	lines := []string{title}
+	var b strings.Builder
+	b.WriteString("## ")
+	b.WriteString(title)
 	for _, section := range helpSections {
 		var sectionLines []string
 		for _, entry := range section.Entries {
@@ -133,10 +135,13 @@ func renderHelp(policy AccountPolicy, lang string, full bool) string {
 		if len(sectionLines) == 0 {
 			continue
 		}
-		lines = append(lines, section.TitleZH)
-		lines = append(lines, sectionLines...)
+		b.WriteString("\n\n## ")
+		b.WriteString(section.TitleZH)
+		b.WriteString("\n\n```text\n")
+		b.WriteString(strings.Join(sectionLines, "\n"))
+		b.WriteString("\n```")
 	}
-	return wechatLines(strings.Join(lines, "\n"))
+	return b.String()
 }
 
 // chineseHelpLine keeps the English command token but renders the description in Chinese.

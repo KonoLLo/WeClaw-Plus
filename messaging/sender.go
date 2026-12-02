@@ -138,10 +138,11 @@ func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, co
 	return sendTextPayload(ctx, client, toUserID, formatOutgoingText(text), contextToken)
 }
 
-// SendCodeBlockReply renders a command list as a fenced text block.
-func SendCodeBlockReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, _ string) error {
-	body := strings.TrimRight(MarkdownToPlainText(sanitizeUserReply(text)), "\n")
-	return sendTextPayload(ctx, client, toUserID, "```text\n"+body+"\n```", contextToken)
+// SendMarkdownReply sends preformatted markdown without wrapping the whole
+// message in a code block or doubling line breaks inside fenced sections.
+func SendMarkdownReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, _ string) error {
+	body := strings.TrimSpace(MarkdownToPlainText(sanitizeUserReply(text)))
+	return sendTextPayload(ctx, client, toUserID, body, contextToken)
 }
 
 // SendMessageItem sends one structured iLink item as a standalone message.
