@@ -304,13 +304,34 @@ func TestHelpRegistryChineseFiltersPolicy(t *testing.T) {
 			t.Errorf("disabled feature/admin command should be hidden in Chinese help: %s", hidden)
 		}
 	}
-	for _, shown := range []string{"/新会话", "/状态", "/记住", "/记忆", "/忘记", "/换模型", "/语音", "/发我", "/发图", "/复盘", "/搜索源"} {
+	for _, shown := range []string{"/新会话", "/状态", "/记住", "/记忆", "/忘记", "/模型", "/语音", "/发我", "/发图", "/复盘", "/搜索源"} {
 		if !strings.Contains(text, shown) {
 			t.Errorf("Chinese help should mention %s", shown)
 		}
 	}
 	if strings.Contains(strings.ReplaceAll(text, "\n\n", ""), "\n") {
 		t.Error("Chinese help must separate every line with a blank line for WeChat")
+	}
+}
+
+func TestHelpRegistryEnglishEntryUsesChineseDescriptions(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetAccountPolicy(AccountPolicy{Admin: true})
+	text := h.buildAccountHelp("all")
+	for _, zh := range []string{"查看命令菜单", "开始新会话", "查看角色当前状态", "后台任务与定时任务", "管理员"} {
+		if !strings.Contains(text, zh) {
+			t.Errorf("English help entry should use Chinese descriptions: %s", zh)
+		}
+	}
+	for _, en := range []string{"/help", "/new", "/stat", "/job", "/diag"} {
+		if !strings.Contains(text, en) {
+			t.Errorf("English help entry should keep command token %s", en)
+		}
+	}
+	for _, banned := range []string{"show this menu", "start a new conversation", "background and scheduled tasks", "technical status"} {
+		if strings.Contains(text, banned) {
+			t.Errorf("English help entry should not contain English description: %s", banned)
+		}
 	}
 }
 

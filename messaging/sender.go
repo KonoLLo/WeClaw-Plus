@@ -105,10 +105,10 @@ func formatOutgoingText(text string) string {
 
 // SendTextReply sends a text reply to a user through the iLink API.
 // If clientID is empty, a new one is generated.
-func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, clientID string) error {
+func sendTextPayload(ctx context.Context, client *ilink.Client, toUserID, text, contextToken string) error {
 	// Every standalone text message needs a fresh client_id. Reusing the
 	// inbound ID makes later async notices in the same task disappear in WeChat.
-	clientID = NewClientID()
+	clientID := NewClientID()
 	if contextToken == "" {
 		token, err := ilink.LoadContextToken(client.BotID(), toUserID)
 		if err != nil {
@@ -117,13 +117,11 @@ func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, co
 		contextToken = token
 	}
 
-	filteredText := formatOutgoingText(text)
-
 	req := buildSendMessageRequest(client, toUserID, contextToken, clientID, []ilink.MessageItem{
 		{
 			Type: ilink.ItemTypeText,
 			TextItem: &ilink.TextItem{
-				Text: filteredText,
+				Text: text,
 			},
 		},
 	})
@@ -134,6 +132,16 @@ func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, co
 
 	log.Printf("[sender] sent reply to %s: %q", toUserID, truncate(text, 50))
 	return nil
+}
+
+func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, _ string) error {
+	return sendTextPayload(ctx, client, toUserID, formatOutgoingText(text), contextToken)
+}
+
+// SendCodeBlockReply renders a command list as a fenced text block.
+func SendCodeBlockReply(ctx context.Context, client *ilink.Client, toUserID, text, contextToken, _ string) error {
+	body := strings.TrimRight(MarkdownToPlainText(sanitizeUserReply(text)), "\n")
+	return sendTextPayload(ctx, client, toUserID, "```text\n"+body+"\n```", contextToken)
 }
 
 // SendMessageItem sends one structured iLink item as a standalone message.

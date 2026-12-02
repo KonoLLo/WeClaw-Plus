@@ -54,13 +54,12 @@ var helpSections = []helpSection{
 		TitleZH: "主命令",
 		Entries: []helpEntry{
 			{EN: "/new - start a new conversation", ZH: "/新会话 - 开始新会话", Basic: true},
-			{EN: "/cont [编号] - continue an old conversation", ZH: "/继续会话 [编号] - 查看并继续旧会话", Basic: true},
-			{EN: "/char - show the current persona", ZH: "/人设 - 查看当前人设", Basic: true},
-			{EN: "/setchar <内容> - update the persona", ZH: "/设置人设 <内容> - 修改人设", Basic: true},
+			{EN: "/cont [number] - continue an old conversation", ZH: "/继续会话 [编号] - 查看并继续旧会话", Basic: true},
+			{EN: "/char [text|clear] - view, set, or clear the persona", ZH: "/人设 [内容|清空] - 查看、设置或清空人设", Basic: true},
 			{EN: "/stat - show her current state", ZH: "/状态 - 查看角色当前状态", Basic: true},
-			{EN: "/mem [页码] - show long-term memory", ZH: "/记忆 [页码] - 查看长期记忆", Basic: true},
-			{EN: "/note <内容> - remember something", ZH: "/记住 <内容> - 记住一件事", Basic: true},
-			{EN: "/forget <编号或关键词> - delete a memory", ZH: "/忘记 <编号或关键词> - 删除记忆", Basic: true},
+			{EN: "/mem [page] - show long-term memory", ZH: "/记忆 [页码] - 查看长期记忆", Basic: true},
+			{EN: "/note <text> - remember something", ZH: "/记住 <内容> - 记住一件事", Basic: true},
+			{EN: "/forget <number|keyword> - delete a memory", ZH: "/忘记 <编号或关键词> - 删除记忆", Basic: true},
 			{EN: "/stop - stop the current reply", ZH: "/停止 - 停止当前回复", Basic: true},
 		},
 	},
@@ -68,22 +67,21 @@ var helpSections = []helpSection{
 		TitleEN: "More",
 		TitleZH: "更多",
 		Entries: []helpEntry{
-			{EN: "/delchar - clear the persona", ZH: "/重置人设 - 清空人设（需确认）"},
-			{EN: "/mod [名称|编号] - choose a model", ZH: "/换模型 [名称|编号] - 选择模型"},
-			{EN: "/mod t - test model availability", ZH: "/模型测试 - 测试模型连接"},
+			{EN: "/mod [name|number] - choose a model", ZH: "/模型 [名称|编号] - 查看或切换模型"},
+			{EN: "/mod t - test model availability", ZH: "/模型 测试 - 测试模型连接"},
 			{EN: "/voice - list voices", ZH: "/换声音 - 查看可选声音"},
 			{EN: "/setup - configure a provider", ZH: "/配置服务商 - 配置服务商"},
-			{EN: "/web <关键词> - web search", ZH: "/搜索 <关键词> - 联网搜索"},
-			{EN: "/read <链接> - read a web page", ZH: "/阅读 <链接> - 读取网页并总结"},
-			{EN: "/img <描述> - generate an image", ZH: "/画图 <描述> - 生成图片", Feature: helpFeatureImage},
-			{EN: "/vid <描述> - generate a video", ZH: "/视频 <描述> - 生成视频", Feature: helpFeatureVideo},
-			{EN: "/say <文字> - text to speech", ZH: "/语音 <文字> - 文字转语音"},
-			{EN: "/rem <时间> <内容> - create a reminder", ZH: "/提醒 <时间> <内容> - 创建提醒"},
+			{EN: "/web <keyword> - web search", ZH: "/搜索 <关键词> - 联网搜索"},
+			{EN: "/read <url> - read a web page", ZH: "/阅读 <链接> - 读取网页并总结"},
+			{EN: "/img <prompt> - generate an image", ZH: "/画图 <描述> - 生成图片", Feature: helpFeatureImage},
+			{EN: "/vid <prompt> - generate a video", ZH: "/视频 <描述> - 生成视频", Feature: helpFeatureVideo},
+			{EN: "/say <text> - text to speech", ZH: "/语音 <文字> - 文字转语音"},
+			{EN: "/rem <time> <content> - create a reminder", ZH: "/提醒 <时间> <内容> - 创建提醒"},
 			{EN: "/send - send recent artifacts", ZH: "/发我 - 发送最近产物"},
 			{EN: "/resend - resend the latest inbound image", ZH: "/发图 - 重发最近一张入站图片"},
 			{EN: "/rev - show reflection status; /rev retry - retry", ZH: "/复盘 - 查看复盘状态；/复盘 retry - 重试失败复盘"},
-			{EN: "/src [编号|名称] - list or switch search source", ZH: "/搜索源 [编号|名称] - 查看或切换搜索源"},
-			{EN: "/vibe <需求> - Vibe project", ZH: "/项目 <需求> - Vibe 长任务", Feature: helpFeatureVibe},
+			{EN: "/src [number|name] - list or switch search source", ZH: "/搜索源 [编号|名称] - 查看或切换搜索源"},
+			{EN: "/vibe <request> - Vibe project", ZH: "/项目 <需求> - 长期项目任务", Feature: helpFeatureVibe},
 		},
 	},
 	{
@@ -124,6 +122,8 @@ func renderHelp(policy AccountPolicy, lang string, full bool) string {
 			line := entry.EN
 			if lang == "zh" {
 				line = entry.ZH
+			} else {
+				line = chineseHelpLine(entry)
 			}
 			if strings.TrimSpace(line) == "" {
 				continue
@@ -133,12 +133,23 @@ func renderHelp(policy AccountPolicy, lang string, full bool) string {
 		if len(sectionLines) == 0 {
 			continue
 		}
-		sectionTitle := section.TitleEN
-		if lang == "zh" {
-			sectionTitle = section.TitleZH
-		}
-		lines = append(lines, sectionTitle)
+		lines = append(lines, section.TitleZH)
 		lines = append(lines, sectionLines...)
 	}
 	return wechatLines(strings.Join(lines, "\n"))
+}
+
+// chineseHelpLine keeps the English command token but renders the description in Chinese.
+func chineseHelpLine(entry helpEntry) string {
+	enCmd, _, ok := strings.Cut(entry.EN, " - ")
+	_, zhDesc, okDesc := strings.Cut(entry.ZH, " - ")
+	if !ok || !okDesc {
+		return entry.EN
+	}
+	zhCmd, _, _ := strings.Cut(entry.ZH, " ")
+	enToken, _, _ := strings.Cut(enCmd, " ")
+	if zhCmd != "" && enToken != "" {
+		zhDesc = strings.ReplaceAll(zhDesc, zhCmd, enToken)
+	}
+	return enCmd + " - " + zhDesc
 }

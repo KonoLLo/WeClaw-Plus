@@ -414,7 +414,7 @@ func (h *Handler) finishSetup(ctx context.Context, client *ilink.Client, msg ili
 		}
 	}
 	h.setupDrafts.Delete(userID)
-	h.sendSetup(ctx, client, msg, summary+"\n\n现在直接发消息就会用这个模型；/换模型 只能在已配置的服务商之间切换。", clientID)
+	h.sendSetup(ctx, client, msg, summary+"\n\n现在直接发消息就会用这个模型；/模型 只能在已配置的服务商之间切换。", clientID)
 }
 
 func (h *Handler) notifySetupChanged(setup *AccountSetup) {

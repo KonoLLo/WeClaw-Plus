@@ -20,7 +20,9 @@ var legacyOnlyCommands = map[string]struct{}{
 	"/model": {}, "/persona": {}, "/status": {}, "/sessions": {}, "/resume": {},
 	"/jobs": {}, "/cron": {}, "/kb": {}, "/artifacts": {}, "/undo": {}, "/export": {},
 	"/search": {}, "/image": {}, "/video": {}, "/cd": {}, "/accounts": {},
-	"/模型": {}, "/性格": {}, "/配置": {}, "/会话": {}, "/回到": {}, "/压缩": {},
+	"/设置人设": {}, "/setchar": {}, "/重置人设": {}, "/delchar": {},
+	"/换模型": {}, "/模型测试": {},
+	"/性格": {}, "/配置": {}, "/会话": {}, "/回到": {}, "/压缩": {},
 	"/定时": {}, "/音色": {}, "/说": {}, "/搜源": {}, "/搜": {}, "/图": {},
 	"/资料": {}, "/产物": {}, "/撤销": {}, "/导出": {},
 }
@@ -66,11 +68,14 @@ func normalizeV7Command(text string) string {
 		}
 		return "/resume " + strings.TrimSpace(rest)
 	case "/人设", "/char":
-		return joinV7Command("/persona", rest)
-	case "/设置人设", "/setchar":
-		return joinV7Command("/persona", rest)
-	case "/重置人设", "/delchar":
-		return "/persona clear"
+		if strings.TrimSpace(rest) == "" {
+			return "/persona"
+		}
+		switch strings.ToLower(strings.TrimSpace(rest)) {
+		case "清空", "重置", "clear", "reset":
+			return "/persona clear"
+		}
+		return "/persona " + strings.TrimSpace(rest)
 	case "/状态", "/stat":
 		return "/role"
 	case "/记忆", "/mem":
@@ -85,17 +90,15 @@ func normalizeV7Command(text string) string {
 		return "/help cn"
 	case "/help":
 		return "/help"
-	case "/换模型", "/mod":
+	case "/模型", "/mod":
 		if strings.TrimSpace(rest) == "" {
 			return "/model"
 		}
 		lower := strings.ToLower(strings.TrimSpace(rest))
-		if lower == "t" || lower == "test" || lower == "-t" {
+		if lower == "t" || lower == "test" || lower == "测试" || lower == "-t" {
 			return "/model test"
 		}
 		return "/model " + strings.TrimSpace(rest)
-	case "/模型测试":
-		return "/model test"
 	case "/换声音", "/voice":
 		return "/音色"
 	case "/配置服务商", "/setup":
