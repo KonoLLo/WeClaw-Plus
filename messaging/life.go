@@ -14,14 +14,16 @@ import (
 
 type lifeSettings struct {
 	Enabled           bool
+	Economy           bool
 	MaxScheduleBlocks int
 }
 
 func (h *Handler) SetLifeConfig(cfg config.LifeConfig) {
-	settings := lifeSettings{Enabled: true, MaxScheduleBlocks: 16}
+	settings := lifeSettings{Enabled: true, Economy: true, MaxScheduleBlocks: 16}
 	if cfg.Enabled != nil {
 		settings.Enabled = *cfg.Enabled
 	}
+	settings.Economy = cfg.EconomyEnabled()
 	if cfg.MaxScheduleBlock > 0 {
 		settings.MaxScheduleBlocks = cfg.MaxScheduleBlock
 	}
@@ -81,6 +83,12 @@ func (h *Handler) advanceLife(accountID int64, userID string, now time.Time, sup
 		state = store.LifeState{Hydration: 80, Health: 100, Fatigue: 20, LastTick: now}
 	}
 	day := now.Format("2006-01-02")
+	if state.Illness != "" && state.Illness != "none" && state.IllnessUntilDay != "" {
+		if until, err := time.ParseInLocation("2006-01-02", state.IllnessUntilDay, now.Location()); err == nil && now.After(until.AddDate(0, 0, 1)) {
+			state.Illness = "none"
+			state.IllnessUntilDay = ""
+		}
+	}
 	blocks, err := h.usage.ListLifeSchedule(accountID, userID, day)
 	if err != nil {
 		return lifeSnapshot{Profile: profile, State: state}
@@ -405,6 +413,12 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 		base = block.Title
 	}
 	baseText := fmt.Sprintf("%s %s", now.Format("15:04"), base)
+	illnessActive := lifeIllnessActive(state)
+	if illnessActive && haveBlock && block.Kind == "work" {
+		// 生病日不能同时展示“白班 + 发烧”；工作块降级为“本来要去上班”，
+		// 缺席与扣薪交给 P1-4b 的 work_missed 机制。
+		baseText = fmt.Sprintf("%s 今天本来要去上班", now.Format("15:04"))
+	}
 	best := lifeDrama{Kind: "block", Text: baseText, Score: 10}
 
 	candidates := make([]lifeDrama, 0, 2)
@@ -426,6 +440,31 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 		}
 	}
 	// private 可能是中性日常，也可能是刚解锁的心事；不随负面戏剧一起压制。
+	if h.usage != nil {
+		if job, ok, _ := h.usage.GetActiveLifeJobCached(accountID, userID, 10*time.Minute); ok &&
+			job.Status == "active" && lifeJobWorksOn(job, now) && !lifeWorkMissed(h.usage, accountID, userID, now) &&
+			!illnessActive {
+			candidates = append(candidates, lifeDrama{
+				Kind:  "work",
+				Text:  baseText + "，" + lifeWorkShiftText(job),
+				Score: 60,
+			})
+		}
+	}
+	if illnessActive {
+		text := "身体还没好利索"
+		switch state.Illness {
+		case "fever":
+			text = "还发着烧"
+		case "cold":
+			text = "还有点感冒"
+		case "stomach":
+			text = "胃还不太舒服"
+		case "injury":
+			text = "身上的伤还没好"
+		}
+		candidates = append(candidates, lifeDrama{Kind: "illness", Text: baseText + "，" + text, Score: 70})
+	}
 	if social.PrivateText != "" {
 		candidates = append(candidates, lifeDrama{Kind: "private", Text: baseText + "，" + social.PrivateText, Score: 15})
 	}
@@ -456,14 +495,123 @@ func (h *Handler) lifeSnapshotLine(accountID int64, userID string, now time.Time
 
 func (h *Handler) lifeSnapshotLineWithSuppress(accountID int64, userID string, now time.Time, suppressNegative bool) string {
 	snap := h.advanceLife(accountID, userID, now, suppressNegative)
-	if snap.Drama.Text == "" {
+	if snap.Profile.WorldKind == "" {
 		return ""
 	}
-	line := "Z:" + snap.Drama.Text
-	if holiday := lifeHolidayFor(snap.Profile, now); holiday != "" && snap.Drama.Kind != "holiday" && !strings.Contains(line, holiday) {
-		line += "；今天是" + holiday
+	now = now.In(h.timeLocation())
+	facts := []lifeFact{lifeFactForDrama(snap.Drama)}
+	fallback := lifeFact{
+		Kind:     "block",
+		Text:     now.Format("15:04") + " 自由活动",
+		Priority: 10,
 	}
-	return truncateRunes(line, lifeDramaMaxRunes+20)
+	selected := lifeFactsWithFallback(facts, suppressNegative, 2, fallback)
+	holiday := lifeHolidayFor(snap.Profile, now)
+	return composeLifeSnapshotLine(selected, h.lifeTickDegraded(accountID, userID, now), holiday, now)
+}
+
+func composeLifeSnapshotLine(selected []lifeFact, degraded bool, holiday string, now time.Time) string {
+	const degradedText = "最近生活状态有点模糊"
+	budget := lifeDramaMaxRunes + 20
+	build := func(includeDegraded bool) string {
+		parts := make([]string, 0, len(selected)+1)
+		remaining := budget - len([]rune("Z:"))
+		if includeDegraded {
+			parts = append(parts, degradedText)
+			remaining -= len([]rune(degradedText)) + 1 // separator
+		}
+		normalAdded := false
+		for _, fact := range selected {
+			if fact.Text == "" {
+				continue
+			}
+			need := len([]rune(fact.Text))
+			if len(parts) > 0 {
+				need++
+			}
+			if need > remaining {
+				if includeDegraded && !normalAdded && len(selected) > 0 {
+					return ""
+				}
+				if !includeDegraded && !normalAdded && len(selected) > 0 && remaining > 0 {
+					parts = append(parts, truncateRunes(fact.Text, remaining))
+					normalAdded = true
+				}
+				break
+			}
+			parts = append(parts, fact.Text)
+			normalAdded = true
+			remaining -= need
+		}
+		line := "Z:" + strings.Join(parts, "；")
+		if holiday != "" && !strings.Contains(line, holiday) {
+			line += "；今天是" + holiday
+		}
+		return truncateRunes(line, budget)
+	}
+	if degraded {
+		if line := build(true); line != "" {
+			return line
+		}
+		// A physical hard fact did not fit with the prefix; degraded yields.
+	}
+	return build(false)
+}
+
+func lifeFactForDrama(drama lifeDrama) lifeFact {
+	fact := lifeFact{
+		Kind:     drama.Kind,
+		Text:     drama.Text,
+		Priority: drama.Score,
+		Physical: true,
+	}
+	switch drama.Kind {
+	case "broke", "tight", "fatigue", "social", "secret":
+		fact.Physical = false
+		fact.Suppressible = true
+	}
+	return fact
+}
+
+func lifeIllnessActive(state store.LifeState) bool {
+	illness := strings.TrimSpace(state.Illness)
+	return illness != "" && illness != "none"
+}
+
+const lifeIllnessAccelKind = "illness_accel"
+
+// accelerateIllness moves recovery one day earlier per heal, never below
+// tomorrow; if already at the last day it clears the illness. At most one
+// acceleration is allowed per day so repeated care messages cannot cure
+// several days of illness in one conversation.
+func (h *Handler) accelerateIllness(accountID int64, userID string, now time.Time) {
+	if h == nil || h.usage == nil {
+		return
+	}
+	state, ok, err := h.usage.GetLifeState(accountID, userID)
+	if err != nil || !ok || !lifeIllnessActive(state) {
+		return
+	}
+	if strings.TrimSpace(state.IllnessUntilDay) == "" {
+		return
+	}
+	until, err := time.ParseInLocation("2006-01-02", state.IllnessUntilDay, now.Location())
+	if err != nil {
+		return
+	}
+	day := now.Format("2006-01-02")
+	claimed, err := h.usage.TryMarkOXYZJobAt(accountID, userID, lifeIllnessAccelKind, day, "done", now)
+	if err != nil || !claimed {
+		return
+	}
+	tomorrow := now.AddDate(0, 0, 1)
+	if !until.After(tomorrow) {
+		state.Illness = "none"
+		state.IllnessUntilDay = ""
+	} else {
+		state.IllnessUntilDay = until.AddDate(0, 0, -1).Format("2006-01-02")
+	}
+	_ = h.usage.SaveLifeState(accountID, userID, state)
 }
 
 // missedLifeCost 补算 lastTick 到 now 之间跨过的块费用：同一块只算一次，

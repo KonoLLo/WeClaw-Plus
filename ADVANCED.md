@@ -2,7 +2,7 @@
 
 本文是 [README](README.md) 的进阶文档，详细说明各功能的配置、命令、边界与排障。项目全称为 **WeClaw·Plus**，GitHub 仓库 slug 为 `WeClaw-Plus`，安装后的命令仍为 `weclaw`。
 
-本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.6.2**。
+本项目基于 [fastclaw-ai/weclaw](https://github.com/fastclaw-ai/weclaw) 定制，是个人维护的增强版，不是上游官方版本。当前文档对应 **1.6.3**。
 
 ## v7 命令表（1.6.2 起）
 
@@ -44,7 +44,9 @@
 | 模型切换 | `/model` 查看/切换/测试 HTTP 模型，持久化；`/agent` 查看或切换助手 |
 | 生图 / 生视频 | `/image`、`/video`，免费 CogView-3-Flash / CogVideoX-Flash，多档尺寸 |
 | 语音 | `/voice`、`/voice voices`，edge-tts，8 个中文音色 |
-| 长期记忆 | 边聊边记称呼、偏好、近况；`/mem` 管理，每用户 200 条 |
+| 长期记忆 | 边聊边记称呼、偏好、近况；`/mem` 管理，每用户 200 条；关系类事实未明确否认即永久，`assistant_only` 短期叙事 3 天 |
+| 事件生命周期 | `z_event_pool` 支持 pending/active/done/cancelled；非链事件 day+1、链首 day+3；激活只扣一次；复盘先推进生命周期再读取 |
+| 复盘归属 | 关系类沉默=接受；指责/因果类沉默不算认账；复盘不再把事件标题写进长期记忆 |
 | 轻量知识库 | SQLite FTS5 中文全文检索；`/kb` 添加、搜索、删除；模型通过 `kb_search` 按需调用，不引入向量数据库 |
 | 后台任务中心 | `/jobs` 查看、停止、安全重试；任务持久化，重启标记中断，不自动续跑 |
 | 用量面板 | `/usage` 查看今天、7 天、30 天的请求、失败、Token 估算和工具调用；聊天与 Vibe 自动记录 |
@@ -74,11 +76,11 @@
 ### 用发行版（Linux）
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.3/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.3/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
-weclaw version    # 应显示 1.6.2
+weclaw version    # 应显示 1.6.3
 weclaw login      # 微信扫码
 weclaw start -f   # 前台试跑
 ```
@@ -104,7 +106,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.2" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.3" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -750,7 +752,7 @@ weclaw upgrade
 ```
 
 - 升级前确认当前启动环境仍注入 `WECLAW_API_TOKEN`；新版缺少 Token 会拒绝启动，systemd 可能反复重启。
-- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.6.2 或更新版本，之后内置升级器恢复正常。
+- 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.6.3 或更新版本，之后内置升级器恢复正常。
 - 从本仓库最新 Release（<https://github.com/KonoLLo/WeClaw-Plus/releases/latest>）下载对应平台的二进制并原地替换；会先比较版本号，本地比 Release 新时不动。
 - Linux + systemd：检测到 `weclaw` 服务在跑会自动 `systemctl restart weclaw`；前台或其他方式启动的，升级后自己重启。
 - Windows：在解压目录运行 `WeClaw-Plus_windows_amd64.exe upgrade`，完成后关闭机器人窗口、重新双击即可。
@@ -760,7 +762,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.2" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.3" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -774,7 +776,7 @@ sudo install -m 0755 weclaw /usr/local/bin/weclaw
 
 ## 陪伴状态与人生底座（开发中）
 
-> 当前正式版 **1.6.2**。以下开关默认开，显式 `false` 才关。
+> 当前正式版 **1.6.3**。以下开关默认开，显式 `false` 才关。
 
 ### OXYZ 状态层
 

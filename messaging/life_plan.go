@@ -72,6 +72,9 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 		profile.IncomeLevel = "medium"
 		changed = true
 	}
+	if _, err := saveLifeJobPlan(db, accountID, userID, profile, plan, now); err != nil {
+		return fmt.Errorf("保存工作失败：%w", err)
+	}
 	knownWorld := hasProfile || (plan.Profile != nil && strings.TrimSpace(plan.Profile.WorldKind) != "")
 	if knownWorld && profile.WorldKind != "modern_human" && lifeCalendarEmpty(profile.CalendarJSON) && len(planCalendar) == 0 {
 		_ = db.MarkOXYZJobAt(accountID, userID, "calendar_missing", day, "missing", now)
@@ -91,6 +94,15 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 	}
 	blocks := ensureLifeEveningCoverage(normalizeLifeSchedule(plan.Schedule, 16, needs),
 		fmt.Sprintf("%d:%s:%s", accountID, userID, day), profile)
+	if job, ok, _ := db.GetActiveLifeJob(accountID, userID); ok && job.Status == "active" {
+		if dayTime, err := time.ParseInLocation("2006-01-02", day, now.Location()); err == nil {
+			var missed bool
+			blocks, missed = ensureLifeWorkBlock(blocks, job, dayTime)
+			if missed {
+				_ = db.MarkOXYZJobAt(accountID, userID, "work_missed", day, "sleep_overlap", now)
+			}
+		}
+	}
 	if len(blocks) > 0 {
 		if err := db.ReplaceLifeSchedule(accountID, userID, day, blocks); err != nil {
 			return fmt.Errorf("保存日程失败：%w", err)

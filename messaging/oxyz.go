@@ -3,7 +3,6 @@ package messaging
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"sort"
 	"strings"
 	"time"
@@ -245,20 +244,13 @@ func (h *Handler) oxyzSnapshotWithEffect(userID, userMessage string, effect chai
 	if events, err := h.usage.ListZEvents(accountID, userID, now.Format("2006-01-02"), "seed", "trigger"); err == nil && len(events) > 0 {
 		var triggers, seeds []string
 		for _, event := range events {
-			if event.Status == "done" {
+			if event.Status != "pending" && event.Status != "active" {
 				continue
 			}
 			switch event.Stage {
 			case "trigger":
 				if !zEventActive(event, now) {
 					continue
-				}
-				if event.ChainID != "" && event.ChainStep > 0 && !event.ChainApplied {
-					if applied, err := h.usage.ApplyChainImpact(accountID, userID, event.ID, -5, -0.05, now); err != nil {
-						log.Printf("[life] chain impact failed for %s: %v", userID, err)
-					} else if applied {
-						log.Printf("[life] chain impact applied for %s (chain=%s step=%d)", userID, event.ChainID, event.ChainStep)
-					}
 				}
 				if effect.suppressChain {
 					continue

@@ -621,6 +621,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 
 	// Store context token for this user
 	userID := h.dataUser(msg.FromUserID)
+	h.maybeHealLifeTick(userID)
 	if h.usage != nil {
 		now := time.Now().In(h.timeLocation())
 		last, hasLast, err := h.usage.LastActivity(h.AccountID(), userID)
@@ -1472,6 +1473,9 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		if settings := h.oxyzSettings(); settings.Enabled && len(attachments) == 0 {
 			h.recordDNDBoundary(userID, rawUserMessage)
 			h.ensureOriginFromPersona(userID)
+			if h.usage != nil {
+				advanceZEventLifecycle(h.usage, h.AccountID(), userID, time.Now().In(h.timeLocation()))
+			}
 			effect := chainTurnEffect{}
 			if settings.ChainSignal {
 				if chatter, ok := ag.(agent.CleanChatter); ok {
@@ -1848,6 +1852,11 @@ func (h *Handler) buildStatus() string {
 
 func (h *Handler) buildStatusWithContext(userID string) string {
 	reply := h.buildStatus()
+	if h.usage != nil {
+		if pending, alerts, err := h.usage.CountLifeDeadletters(h.AccountID(), userID); err == nil && (pending > 0 || alerts > 0) {
+			reply += fmt.Sprintf("\n\n人生账本死信：pending=%d alert=%d", pending, alerts)
+		}
+	}
 	ag := h.getDefaultAgent()
 	if ag == nil {
 		return reply

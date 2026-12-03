@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,6 +21,15 @@ type DB struct {
 	logs *sql.DB // nil = share db (single-file mode)
 	// async batches non-critical inserts (usage, archive) off the hot path.
 	async *AsyncWriter
+	// instance scopes process-wide caches so a reopened/other DB cannot leak
+	// entries into this handle.
+	instance uint64
+}
+
+var dbInstanceCounter atomic.Uint64
+
+func nextDBInstance() uint64 {
+	return dbInstanceCounter.Add(1)
 }
 
 // sqliteDSN keeps the pragmas on every connection. Exec'ing "PRAGMA ..." once
@@ -57,7 +67,7 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &DB{db: conn}
+	d := &DB{db: conn, instance: nextDBInstance()}
 	d.async = newAsyncWriter(d)
 	return d, nil
 }
@@ -88,7 +98,7 @@ func OpenSplit(corePath, memPath, logsPath string) (*DB, error) {
 		mem.Close()
 		return nil, fmt.Errorf("打开日志库失败：%w", err)
 	}
-	d := &DB{db: core, mem: mem, logs: logs}
+	d := &DB{db: core, mem: mem, logs: logs, instance: nextDBInstance()}
 	d.async = newAsyncWriter(d)
 	return d, nil
 }
@@ -154,7 +164,7 @@ func OpenReadOnly(path string) (*DB, error) {
 		conn.Close()
 		return nil, fmt.Errorf("只读数据库不可用：%w", err)
 	}
-	return &DB{db: conn}, nil
+	return &DB{db: conn, instance: nextDBInstance()}, nil
 }
 
 func (d *DB) Close() error {
@@ -674,5 +684,8 @@ func (d *DB) GetMeta(key string) (string, bool, error) {
 }
 
 func unixTime(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
 	return t.UTC().Unix()
 }

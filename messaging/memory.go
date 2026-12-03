@@ -25,13 +25,15 @@ const (
 )
 
 const (
-	memorySourceAuto        = "auto"
-	memoryCategoryProfile   = "profile"
-	memoryCategoryWork      = "work"
-	memoryCategoryNote      = "note"
-	memoryPromptMinCoverage = 0.15 // 有效 bigram 覆盖率下限
-	memoryProfileMaxItems   = 8    // 偏好常驻条数上限
-	memoryProfileBudget     = 30   // 偏好占注入预算的百分比
+	memorySourceAuto         = "auto"
+	memoryCategoryProfile    = "profile"
+	memoryCategoryWork       = "work"
+	memoryCategoryNote       = "note"
+	memoryPromptMinCoverage  = 0.15 // 有效 bigram 覆盖率下限
+	memoryProfileMaxItems    = 8    // 偏好常驻条数上限
+	memoryProfileBudget      = 30   // 偏好占注入预算的百分比
+	memoryAssistantOnlyBasis = "assistant_only"
+	memoryAssistantOnlyTTL   = 3 * 24 * time.Hour
 )
 
 // 这些双字组合没有辨识度，命中它们不算"与话题相关"。
@@ -179,13 +181,14 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 		confidence = 0.6
 	}
 	basis := strings.ToLower(strings.TrimSpace(fact.Basis))
-	if basis != "explicit" && basis != "behavior" && basis != "inferred" {
+	if basis != "explicit" && basis != "behavior" && basis != "inferred" && basis != memoryAssistantOnlyBasis {
 		basis = "explicit"
 	}
 	occurrences := fact.Occurrences
 	if occurrences <= 0 {
 		occurrences = 1
 	}
+	now := time.Now().UTC()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -198,6 +201,9 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 			if entries[i].ID != fact.ReplacesID {
 				continue
 			}
+			if !memoryVisible(entries[i], now) {
+				continue
+			}
 			// A model-suggested replacement must never overwrite a note the
 			// user saved by hand.
 			if entries[i].Source != memorySourceAuto {
@@ -206,7 +212,6 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 			if memorySameText(entries[i].Text, text) {
 				return entries[i], false, nil
 			}
-			now := time.Now().UTC()
 			updated := entries[i]
 			updated.Text = text
 			updated.Category = category
@@ -225,13 +230,15 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 	}
 
 	for i := range entries {
+		if !memoryVisible(entries[i], now) {
+			continue
+		}
 		if !memoryTextsDuplicate(entries[i].Text, text) {
 			continue
 		}
 		if entries[i].Source != memorySourceAuto || memorySameText(entries[i].Text, text) {
 			return entries[i], false, nil
 		}
-		now := time.Now().UTC()
 		updated := entries[i]
 		updated.Text = text
 		updated.Category = category
@@ -261,16 +268,25 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 		return updated, false, nil
 	}
 
-	now := time.Now().UTC()
 	autoCount := 0
 	lowestAuto := -1
 	lowestScore := 0.0
+	expiredAssistant := -1
+	expiredScore := 0.0
 	for i := range entries {
 		if entries[i].Source != memorySourceAuto {
 			continue
 		}
 		autoCount++
-		if memoryEntryProtected(entries[i]) {
+		if entries[i].Basis == memoryAssistantOnlyBasis && !memoryVisible(entries[i], now) {
+			score := memoryEvictionScore(entries[i], now)
+			if expiredAssistant < 0 || score < expiredScore {
+				expiredAssistant = i
+				expiredScore = score
+			}
+			continue
+		}
+		if memoryEntryProtected(entries[i], now) {
 			continue
 		}
 		score := memoryEvictionScore(entries[i], now)
@@ -278,6 +294,9 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 			lowestAuto = i
 			lowestScore = score
 		}
+	}
+	if expiredAssistant >= 0 {
+		lowestAuto = expiredAssistant
 	}
 	if autoCount >= memoryAutoMaxPerUser || len(entries) >= memoryMaxPerUser {
 		if lowestAuto < 0 {
@@ -317,13 +336,25 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 	return saved[len(saved)-1], true, nil
 }
 
+func memoryVisible(entry MemoryEntry, now time.Time) bool {
+	if entry.Basis != memoryAssistantOnlyBasis {
+		return true
+	}
+	return now.Sub(entry.CreatedAt) <= memoryAssistantOnlyTTL
+}
+
 func (s *MemoryStore) List(userID string) []MemoryEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	entries := s.data.Users[strings.TrimSpace(userID)]
-	out := make([]MemoryEntry, len(entries))
-	copy(out, entries)
+	now := time.Now().UTC()
+	out := make([]MemoryEntry, 0, len(entries))
+	for _, entry := range entries {
+		if memoryVisible(entry, now) {
+			out = append(out, entry)
+		}
+	}
 	return out
 }
 
@@ -521,7 +552,10 @@ func memoryLayerLabel(entry MemoryEntry) string {
 	}
 }
 
-func memoryEntryProtected(entry MemoryEntry) bool {
+func memoryEntryProtected(entry MemoryEntry, now time.Time) bool {
+	if entry.Basis == memoryAssistantOnlyBasis {
+		return memoryVisible(entry, now)
+	}
 	if strings.EqualFold(entry.Layer, "profile") || memoryEntryCategory(entry) == memoryCategoryProfile {
 		return true
 	}

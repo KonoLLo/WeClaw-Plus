@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
@@ -25,7 +26,7 @@ const (
 
 // StartOXYZNightly 运行 Z 轴明日推演、Y 轴次日初值与每周 O 轴微调。
 // 只在陪聊用户有历史时运行；与 Vibe / 工具链路无交集。
-func StartOXYZNightly(ctx context.Context, db *store.DB, agentFor func(int64) agent.Agent, loc *time.Location, retell bool) {
+func StartOXYZNightly(ctx context.Context, db *store.DB, agentFor func(int64) agent.Agent, loc *time.Location, retell bool, lifeCfg config.LifeConfig) {
 	if db == nil || agentFor == nil {
 		return
 	}
@@ -40,13 +41,13 @@ func StartOXYZNightly(ctx context.Context, db *store.DB, agentFor func(int64) ag
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runNightlyOnce(db, agentFor, loc, retell)
+				runNightlyOnce(ctx, db, agentFor, loc, retell, lifeCfg)
 			}
 		}
 	}()
 }
 
-func runNightlyOnce(db *store.DB, agentFor func(int64) agent.Agent, loc *time.Location, retell bool) {
+func runNightlyOnce(ctx context.Context, db *store.DB, agentFor func(int64) agent.Agent, loc *time.Location, retell bool, lifeCfg config.LifeConfig) {
 	now := time.Now().In(loc)
 	if now.Hour() < 4 {
 		return
@@ -65,6 +66,8 @@ func runNightlyOnce(db *store.DB, agentFor func(int64) agent.Agent, loc *time.Lo
 		if !ok || chatter == nil {
 			continue
 		}
+		// P1 order: settle economy before z_plan so z_plan sees today's wallet.
+		preOutcome := runLifePreSettle(ctx, db, lifeCfg, user.AccountID, user.UserID, now)
 		if !db.OXYZJobDone(user.AccountID, user.UserID, "z_plan", today) {
 			if _, ok, _ := db.GetAgentOrigin(user.AccountID, user.UserID); !ok {
 				_ = db.MarkOXYZJob(user.AccountID, user.UserID, "z_plan", today, "skipped")
@@ -87,11 +90,19 @@ func runNightlyOnce(db *store.DB, agentFor func(int64) agent.Agent, loc *time.Lo
 				_ = db.MarkOXYZJob(user.AccountID, user.UserID, "life_backfill", today, "done")
 			}
 		}
+		advanceZEventLifecycle(db, user.AccountID, user.UserID, now)
 		if !db.OXYZJobDone(user.AccountID, user.UserID, "y_next", today) {
 			if err := runYNext(db, user.AccountID, user.UserID, now); err == nil {
 				_ = db.MarkOXYZJob(user.AccountID, user.UserID, "y_next", today, "done")
 			}
 		}
+		// P1 order: post-tick modules run after z_plan/y_next; economy already
+		// ran in pre-settle. Record the combined result for degraded recovery.
+		postOutcome := runLifePostTick(ctx, db, lifeCfg, user.AccountID, user.UserID, now)
+		recordLifeTickResult(db, user.AccountID, user.UserID, lifeTickOutcome{
+			OK:         preOutcome.OK && postOutcome.OK,
+			Productive: preOutcome.Productive || postOutcome.Productive,
+		}, now)
 		if retell && !db.OXYZJobDone(user.AccountID, user.UserID, "retell", today) {
 			if _, ok, _ := db.GetAgentOrigin(user.AccountID, user.UserID); !ok {
 				_ = db.MarkOXYZJob(user.AccountID, user.UserID, "retell", today, "skipped")
@@ -131,6 +142,8 @@ type zPlanOutput struct {
 	SocialTies      []lifeSocialTieOutput   `json:"social_ties,omitempty"`
 	PrivateFacts    []lifePrivateFactOutput `json:"private_facts,omitempty"`
 	PrivateResolved []string                `json:"resolved_private_facts,omitempty"`
+	Job             *lifeJobOutput          `json:"job,omitempty"`
+	Economy         *lifeEconomyOutput      `json:"economy,omitempty"`
 }
 
 type lifeSocialTieOutput struct {
@@ -177,6 +190,8 @@ const (
 	zPlanActivation      = 0.65
 	zPlanActiveHourStart = 9
 	zPlanActiveHourEnd   = 22
+	// Chain TTL is anchored to the chain's first event day, not generation day.
+	oxyzChainTTLDays = 3
 )
 
 // sampleDailyEventCount 每天真正发生的“大事”条数：0 条 55%、1 条 35%、2 条 10%。
@@ -255,7 +270,6 @@ func zKindCooling(last, triggerDay time.Time, cooldownDays int) bool {
 
 const (
 	oxyzChainMaxSteps = 3
-	oxyzChainTTLDays  = 5
 )
 
 func openChainsByID(chains []store.OpenEventChain) map[string]store.OpenEventChain {
@@ -323,6 +337,8 @@ func runZPlanWithEvents(db *store.DB, chatter agent.CleanChatter, accountID int6
 - 用 JSON 输出：{"activity":"上班/加班/休息/出差/在家","physical_energy":60,"events":[{"kind":"work","seed":"…","trigger":"…","detail":"…","weight":1,"chain_from":"","chain_hint":"","chain_close":false}],
   "profile":{"world_kind":"modern_human/deep_sea/custom","roles":["身份"],"resources":{"currency":"货币名"},"needs":{"sleep":true},"calendar":[{"date":"03-21","name":"鲸歌节"}],"routine_hints":"日常线索"},
   "schedule":[{"start":"09:00","end":"12:00","kind":"值班/通勤/吃饭/睡觉（自由命名）","need":"sleep/meal/hydration/work（没有就留空）","title":"短标题","location":"地点","energy_cost":0}],
+  "job":{"title":"职位名","kind":"duty","income_cents":800000,"payday_day":10,"work_days":"1,2,3,4,5","start_min":540,"end_min":1080},
+  "economy":{"currency":"货币名","daily_cost_cents":8000,"rent_cents":250000,"rent_day":1},
   "social_ties":[{"name":"同事名","role":"同事/朋友/家人","closeness":60,"obligation":"今晚答应陪她去礁群","obligation_at":"2026-12-01 20:00","visibility":"public"}],
   "private_facts":[{"text":"最近在担心一件事","visibility":"familiar"}],
   "resolved_private_facts":["已经解决、应从心事列表移除的旧文本"]}
@@ -331,6 +347,7 @@ func runZPlanWithEvents(db *store.DB, chatter agent.CleanChatter, accountID int6
 - 生成日程、事件和日历时先严格阅读 WorldDict；如果无法判断该物种的生理或社会结构，只写“休息/活动/进食/工作”等抽象日常，不要强行套用人类常识，也不要编造极其生僻的词汇。
 - 世界观判断只依据 WorldDict 的 traits（生理/社会特征标签，如“水生/深海/声呐/怕干燥”），不要依据 race 名称做类比。
 - schedule 给今天 6–12 个块，覆盖她醒着的时间（至少到 23:00；即使只是自由活动也要有块），start/end 用 HH:MM；每块用 need 标注它满足/消耗的需求；needs=false 的块会被程序丢弃；energy_cost 正数消耗、负数恢复。
+- job/economy 只在还没有稳定工作时生成；work_days 用 1-7（周一到周日），start_min/end_min 是当天分钟数；如果她已经有工作，job/economy 可以留空。
 - social_ties 给 2–3 个固定关系，名字由你生成；obligation 可空，倾向可爱/无奈的小事（带奶茶、逛礁群），不要写成“老板加班/必须离开主人”的沉重义务；obligation_at 用 YYYY-MM-DD HH:MM 本地时间；如果她的世界当天有节日，obligation 可以自然带过节元素（如挑圣诞礼物），没有就写日常小事；visibility 用 public/familiar/close/secret。
 - private_facts 给 0–5 条她自己的心事/隐私，visibility 同上；secret 内容不会进入快照，只会作为“有心事”的氛围。
 - 已经解决/不再成立的旧心事，把原文放进 resolved_private_facts，不要继续保留。
@@ -421,7 +438,7 @@ func runZPlanWithEvents(db *store.DB, chatter agent.CleanChatter, accountID int6
 		if chainID == "" && chainHint != "" {
 			chainID = fmt.Sprintf("chain-%d-%d", now.UnixNano(), len(events))
 			chainStep = 0
-			expiresDay = now.AddDate(0, 0, oxyzChainTTLDays).Format("2006-01-02")
+			expiresDay = triggerDay.AddDate(0, 0, oxyzChainTTLDays).Format("2006-01-02")
 		}
 		if chainID != "" {
 			chainOpen = !item.ChainClose && chainStep < oxyzChainMaxSteps-1
@@ -507,6 +524,9 @@ func runRetell(db *store.DB, chatter agent.CleanChatter, accountID int64, userID
 	var picked []candidate
 	for _, record := range records {
 		if record.UserID != userID || record.Entry.Source != memorySourceAuto {
+			continue
+		}
+		if record.Entry.Basis == memoryAssistantOnlyBasis {
 			continue
 		}
 		if strings.TrimSpace(record.Entry.Text) == "" {

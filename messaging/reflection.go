@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -156,8 +157,14 @@ func (m *ReflectionManager) runDue(user store.ArchiveUser, window reflectionWind
 }
 
 func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWindow) {
+	m.executeAt(user, window, time.Now().In(m.loc))
+}
+
+func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionWindow, now time.Time) {
+	// 复盘 03:00 早于夜间生命周期 04:00。这里先自己推进一次，
+	// 避免“该 active 时还没人推进”导致当天事实永远进不了复盘。
+	advanceZEventLifecycle(m.db, user.AccountID, user.UserID, now)
 	if window.kind == "day" {
-		now := time.Now().In(m.loc)
 		pendingCutoff := now.Add(-signalHighlightRetention)
 		consumedCutoff := now.Add(-signalHighlightConsumedRetention)
 		if purged, err := m.db.PurgeStaleSignalHighlights(user.AccountID, user.UserID, pendingCutoff, consumedCutoff); err != nil {
@@ -168,7 +175,7 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 	}
 	lines, err := m.readDB.ArchiveLinesSince(user.AccountID, user.UserID, window.start, window.end, reflectionMaxLines)
 	if err != nil {
-		m.fail(user, window, "读取原话失败："+err.Error(), time.Now().In(m.loc))
+		m.fail(user, window, "读取原话失败："+err.Error(), now)
 		return
 	}
 	// 高光只在日复盘消费；模型失败时保持 consumed=0，第二天继续重试。
@@ -188,7 +195,7 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 		ChatClean(ctx context.Context, message string) (string, error)
 	})
 	if !ok || chatter == nil {
-		m.fail(user, window, "账号模型未就绪", time.Now().In(m.loc))
+		m.fail(user, window, "账号模型未就绪", now)
 		return
 	}
 	var existing []MemoryEntry
@@ -201,25 +208,38 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 	}
 	prompt := buildReflectionPrompt(window.kind, window.key, transcript, existing, highlights)
 	if agent.EstimateTokens(prompt) > m.budget {
-		m.fail(user, window, fmt.Sprintf("复盘预算不足（>%d tokens）", m.budget), time.Now().In(m.loc))
+		m.fail(user, window, fmt.Sprintf("复盘预算不足（>%d tokens）", m.budget), now)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	raw, err := chatter.ChatClean(ctx, prompt)
 	if err != nil {
-		m.fail(user, window, "复盘模型失败："+err.Error(), time.Now().In(m.loc))
+		m.fail(user, window, "复盘模型失败："+err.Error(), now)
 		return
 	}
 	facts, err := parseMemoryLearnOutput(raw)
 	if err != nil {
-		m.fail(user, window, "复盘结果不可用："+err.Error(), time.Now().In(m.loc))
+		m.fail(user, window, "复盘结果不可用："+err.Error(), now)
 		return
 	}
 	saved := 0
+	reject := map[string]int{}
 	for _, fact := range facts {
 		entry, _, err := m.memory.UpsertAuto(user.UserID, fact)
 		if err != nil {
+			switch {
+			case errors.Is(err, ErrMemoryEmpty):
+				reject["empty"]++
+			case errors.Is(err, ErrMemoryTooLong):
+				reject["too_long"]++
+			case errors.Is(err, ErrMemorySecret):
+				reject["secret_or_instruction"]++
+			case errors.Is(err, ErrMemoryFull):
+				reject["full"]++
+			default:
+				reject["other"]++
+			}
 			continue
 		}
 		saved++
@@ -237,7 +257,9 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 		}
 	}
 	_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
-	log.Printf("[reflection] %s %s for %s: %d line(s), %d highlight(s), %d memory item(s)", window.kind, window.key, user.UserID, len(lines), len(highlights), saved)
+	log.Printf("[reflection] %s %s for %s: lines=%d highlights=%d facts=%d saved=%d reject_empty=%d reject_too_long=%d reject_secret_or_instruction=%d reject_full=%d reject_other=%d",
+		window.kind, window.key, user.UserID, len(lines), len(highlights), len(facts), saved,
+		reject["empty"], reject["too_long"], reject["secret_or_instruction"], reject["full"], reject["other"])
 }
 
 func (m *ReflectionManager) fail(user store.ArchiveUser, window reflectionWindow, reason string, now time.Time) {
@@ -343,9 +365,17 @@ func buildReflectionPrompt(kind, periodKey, transcript string, existing []Memory
 规则：
 - 单次行为只能记为 event，禁止改写成偏好；“今天吃了冰淇淋”不等于“喜欢冰淇淋”。
 - 偏好需明确表述或多次出现；偏好可以有多条（冰淇淋、棉花糖各一条），不得合并。
-- 关系变化、达成的默契、约定的约定可记为 event。
+- 关系类事实（关系变化、约定、默契、她为用户做了什么）：只要用户没有明确否认，就记为双方共同事实，basis 用 explicit/behavior，永久保留；用户回“嗯/哦/好/行/随便/谢谢”等接受性回应视为接受。
+- 关系类事实的明确否认（“我没有/才不是/别说了/我没说过”）：不写。
+- 若用户的回复与关系事件无关（如另起话题、只说自身状态），不算接受，按单方面叙事处理。
+- 指责/因果归因类（“都怪你把X弄乱了”“是你弄坏的”）：只有用户明确承认才写；用户只回“嗯/哦/随便”不构成承认，不写。
+- 单方面叙事（用户完全没参与、没有接受性回应）：可记 event，basis 填 assistant_only，只保留 3 天；assistant_only 只能用于这类，不得用于关系类或用户做过的事。
+- 用户做过某事的描述（如“用户把X弄乱了”）：只有用户原话明确说过或做过，才能写成 explicit/behavior；仅助手台词中出现时不写。
+- basis=inferred 只能由用户原话或用户多次行为推断，不能来自助手行；不得从助手的列举、建议、抱怨中推断用户偏好或行为。
+- 用户明确说出的偏好/事实（喜好、过敏、所在地等）按原规则逐条提取，不受归属规则影响；多条不得只留一条。
+- 示例：用户说“我讨厌香菜”→可记“用户不喜欢香菜”；用户说“我在湖北”→可记“用户在湖北”；助手“我们约好周末去看海”+用户“好”→记“两人约定周末看海”，永久；同一句+用户“随便”→仍算接受，同记永久；同一句+用户“才没有”→不写；助手“我帮你把机房收拾好了”+用户“嗯”→记“她帮用户收拾了机房”，永久；助手“我给你留了饭团”+用户“今天好累”→用户没有接受，按 assistant_only，只留 3 天；助手“都怪你把机房弄坏了”+用户“嗯”→不写“用户弄坏机房”；助手“我给你留了饭团”+用户“谢谢”→记“她给用户留了饭团”，永久。
 - 每条给一个 emotion_tag（委屈/开心/愤怒/平静/焦虑/难过，选最贴近的）。
-- 输出 JSON：{"memories":[{"text":"…","emotion_tag":"平静","category":"profile|work|note","layer":"profile|fact|event","basis":"explicit|behavior|inferred","confidence":0.6,"occurrences":1,"replaces_id":0}]}
+- 输出 JSON：{"memories":[{"text":"…","emotion_tag":"平静","category":"profile|work|note","layer":"profile|fact|event","basis":"explicit|behavior|inferred|assistant_only","confidence":0.6,"occurrences":1,"replaces_id":0}]}
 - 没有值得记的就输出 {"memories":[]}；只输出 JSON，不要解释。
 %s
 已有记忆：

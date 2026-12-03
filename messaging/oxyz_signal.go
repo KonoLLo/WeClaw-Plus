@@ -108,6 +108,7 @@ func (h *Handler) applyChainSignal(ctx context.Context, userID, text string, cha
 		if err != nil || !applied {
 			return chainTurnEffect{}
 		}
+		h.accelerateIllness(h.AccountID(), userID, now)
 		return chainTurnEffect{
 			suppressChain:         true,
 			suppressNegativeDrama: true,
@@ -201,6 +202,7 @@ func (h *Handler) applyBaselineComfortSignal(ctx context.Context, userID, text s
 	if err != nil || !applied {
 		return chainTurnEffect{}
 	}
+	h.accelerateIllness(accountID, userID, now)
 	// 只有真正 heal 才占用 30 分钟额度；hurt/none 不吞掉后续服软。
 	if err := h.usage.MarkOXYZJob(accountID, userID, "baseline_signal", key, "done"); err != nil {
 		log.Printf("[oxyz-signal] baseline mark failed user=%s: %v", userID, err)

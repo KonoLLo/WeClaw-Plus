@@ -133,6 +133,10 @@ type LifeState struct {
 	LastDramaText     string
 	LastDramaAt       time.Time
 	DramaCooldowns    map[string]time.Time
+	Illness           string
+	IllnessUntilDay   string
+	SleepQuality      string
+	LastSleepDay      string
 }
 
 func (d *DB) GetLifeState(accountID int64, userID string) (LifeState, bool, error) {
@@ -141,11 +145,12 @@ func (d *DB) GetLifeState(accountID int64, userID string) (LifeState, bool, erro
 	var cooldowns string
 	err := d.memDB().QueryRow(`SELECT sleep_debt, hydration, health, fatigue,
 		current_block_id, current_block_title, last_tick, last_drama_kind, last_drama_text, last_drama_at,
-		drama_cooldowns_json
+		drama_cooldowns_json, illness, illness_until_day, sleep_quality, last_sleep_day
 		FROM life_state WHERE account_id=? AND user_id=?`, accountID, userID).
 		Scan(&state.SleepDebt, &state.Hydration, &state.Health, &state.Fatigue,
 			&state.CurrentBlockID, &state.CurrentBlockTitle, &lastTick,
-			&state.LastDramaKind, &state.LastDramaText, &lastDrama, &cooldowns)
+			&state.LastDramaKind, &state.LastDramaText, &lastDrama, &cooldowns,
+			&state.Illness, &state.IllnessUntilDay, &state.SleepQuality, &state.LastSleepDay)
 	if err == sql.ErrNoRows {
 		return LifeState{}, false, nil
 	}
@@ -179,17 +184,20 @@ func (d *DB) SaveLifeState(accountID int64, userID string, state LifeState) erro
 	}
 	_, err := d.memDB().Exec(`INSERT INTO life_state(account_id, user_id, sleep_debt, hydration, health,
 		fatigue, current_block_id, current_block_title, last_tick, last_drama_kind, last_drama_text,
-		last_drama_at, drama_cooldowns_json, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		last_drama_at, drama_cooldowns_json, illness, illness_until_day, sleep_quality, last_sleep_day, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, user_id) DO UPDATE SET sleep_debt=excluded.sleep_debt,
 			hydration=excluded.hydration, health=excluded.health, fatigue=excluded.fatigue,
 			current_block_id=excluded.current_block_id, current_block_title=excluded.current_block_title,
 			last_tick=excluded.last_tick, last_drama_kind=excluded.last_drama_kind,
 			last_drama_text=excluded.last_drama_text, last_drama_at=excluded.last_drama_at,
-			drama_cooldowns_json=excluded.drama_cooldowns_json, updated_at=excluded.updated_at`,
+			drama_cooldowns_json=excluded.drama_cooldowns_json, illness=excluded.illness,
+			illness_until_day=excluded.illness_until_day, sleep_quality=excluded.sleep_quality,
+			last_sleep_day=excluded.last_sleep_day, updated_at=excluded.updated_at`,
 		accountID, userID, state.SleepDebt, state.Hydration, state.Health, state.Fatigue,
 		state.CurrentBlockID, state.CurrentBlockTitle, state.LastTick.Unix(), state.LastDramaKind,
-		state.LastDramaText, state.LastDramaAt.Unix(), cooldowns, time.Now().Unix())
+		state.LastDramaText, state.LastDramaAt.Unix(), cooldowns, state.Illness,
+		state.IllnessUntilDay, state.SleepQuality, state.LastSleepDay, time.Now().Unix())
 	return err
 }
 

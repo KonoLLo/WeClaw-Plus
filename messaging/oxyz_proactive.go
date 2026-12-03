@@ -106,6 +106,7 @@ func runProactiveOnceAt(
 			continue
 		}
 		dormant := gap > proactiveDormantGap
+		advanceZEventLifecycle(db, user.AccountID, user.UserID, now)
 		score, reason := proactiveScore(db, user.AccountID, user.UserID, now, dormant)
 		if score < proactiveAskScore {
 			continue

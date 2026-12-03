@@ -869,7 +869,7 @@ func TestChainImpactAppliesOnceWhenActive(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	h.oxyzSnapshot(userID, "在吗")
+	advanceZEventLifecycle(db, 1, userID, time.Now())
 	zState, _, _ := db.GetZState(1, userID)
 	yState, _, _ := db.GetYState(1, userID)
 	if zState.PhysicalEnergy != 55 {
@@ -878,7 +878,14 @@ func TestChainImpactAppliesOnceWhenActive(t *testing.T) {
 	if yState.Valence > 0.46 || yState.Valence < 0.44 {
 		t.Fatalf("chain valence = %v, want ~0.45", yState.Valence)
 	}
-	h.oxyzSnapshot(userID, "再问一句")
+	if snap := h.oxyzSnapshot(userID, "在吗"); snap == "" {
+		t.Fatal("snapshot should still render")
+	}
+	zState, _, _ = db.GetZState(1, userID)
+	if zState.PhysicalEnergy != 55 {
+		t.Fatalf("snapshot must not re-apply chain impact: %d", zState.PhysicalEnergy)
+	}
+	advanceZEventLifecycle(db, 1, userID, time.Now())
 	zState, _, _ = db.GetZState(1, userID)
 	if zState.PhysicalEnergy != 55 {
 		t.Fatalf("chain impact repeated: %d", zState.PhysicalEnergy)

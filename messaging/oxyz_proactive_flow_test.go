@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
@@ -48,6 +49,38 @@ func newProactiveEnv(t *testing.T, user string, now time.Time) (*store.DB, strin
 		t.Fatal(err)
 	}
 	return db, userID
+}
+
+func TestProactiveAdvancesEventLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
+	db, userID := newProactiveEnv(t, "wx-event-life", now)
+	stub := &proactiveStub{reply: `{"send":false}`}
+	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
+		func(int64, string, string) error { return nil }, nil, time.Local, now)
+	events, err := db.ListZEvents(1, userID, now.Format("2006-01-02"))
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events=%#v err=%v", events, err)
+	}
+	if events[0].Status != "active" {
+		t.Fatalf("proactive did not advance lifecycle: %q", events[0].Status)
+	}
+}
+
+func TestNightlyAdvancesEventLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
+	db, userID := newProactiveEnv(t, "wx-nightly-life", now)
+	today := now.Format("2006-01-02")
+	_ = db.MarkOXYZJob(1, userID, "z_plan", today, "done")
+	_ = db.MarkOXYZJob(1, userID, "y_next", today, "done")
+	stub := &proactiveStub{reply: `{"send":false}`}
+	runNightlyOnce(context.Background(), db, func(int64) agent.Agent { return stub }, time.Local, false, config.LifeConfig{})
+	events, err := db.ListZEvents(1, userID, today)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events=%#v err=%v", events, err)
+	}
+	if events[0].Status != "active" {
+		t.Fatalf("nightly did not advance lifecycle: %q", events[0].Status)
+	}
 }
 
 func TestProactiveSendsWhenModelApproves(t *testing.T) {

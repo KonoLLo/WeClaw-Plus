@@ -468,7 +468,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 				log.Printf("[reflection] scheduler started (day/week/month, budget=%d tokens)", budget)
 				if cfg.OXYZ.EnabledOrDefault() {
 					retellOn := cfg.OXYZ.Retell == nil || *cfg.OXYZ.Retell
-					go messaging.StartOXYZNightly(ctx, appStore, agentFor, location, retellOn)
+					go messaging.StartOXYZNightly(ctx, appStore, agentFor, location, retellOn, cfg.Life)
 					log.Printf("[oxyz] nightly scheduler started (retell=%v)", retellOn)
 				}
 				if cfg.OXYZ.EnabledOrDefault() && (cfg.OXYZ.Proactive == nil || *cfg.OXYZ.Proactive) {

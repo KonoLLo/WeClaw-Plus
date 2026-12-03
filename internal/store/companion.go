@@ -273,6 +273,10 @@ func ensureCompanionSchema(conn *sql.DB) error {
 			last_drama_text TEXT NOT NULL DEFAULT '',
 			last_drama_at INTEGER NOT NULL DEFAULT 0,
 			drama_cooldowns_json TEXT NOT NULL DEFAULT '{}',
+			illness TEXT NOT NULL DEFAULT 'none',
+			illness_until_day TEXT NOT NULL DEFAULT '',
+			sleep_quality TEXT NOT NULL DEFAULT 'normal',
+			last_sleep_day TEXT NOT NULL DEFAULT '',
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (account_id, user_id)
 		)`,
@@ -300,6 +304,63 @@ func ensureCompanionSchema(conn *sql.DB) error {
 			created_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS life_private_facts_user ON life_private_facts(account_id, user_id, id)`,
+		`CREATE TABLE IF NOT EXISTS life_wallet (
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			currency TEXT NOT NULL DEFAULT '元',
+			balance_cents INTEGER NOT NULL DEFAULT 0,
+			daily_cost_cents INTEGER NOT NULL DEFAULT 8000,
+			rent_cents INTEGER NOT NULL DEFAULT 250000,
+			rent_day INTEGER NOT NULL DEFAULT 1,
+			last_settled_day TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (account_id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS life_jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'duty',
+			income_cents INTEGER NOT NULL DEFAULT 0,
+			payday_day INTEGER NOT NULL DEFAULT 10,
+			work_days TEXT NOT NULL DEFAULT '1,2,3,4,5',
+			start_min INTEGER NOT NULL DEFAULT 540,
+			end_min INTEGER NOT NULL DEFAULT 1080,
+			status TEXT NOT NULL DEFAULT 'active',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS life_jobs_active ON life_jobs(account_id, user_id, status, id)`,
+		`CREATE TABLE IF NOT EXISTS life_transactions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			day TEXT NOT NULL,
+			amount_cents INTEGER NOT NULL,
+			balance_after_cents INTEGER NOT NULL,
+			category TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'settle',
+			ref_key TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS life_transactions_ref ON life_transactions(account_id, user_id, ref_key)`,
+		`CREATE INDEX IF NOT EXISTS life_transactions_day ON life_transactions(account_id, user_id, day)`,
+		`CREATE TABLE IF NOT EXISTS life_ledger_deadletter (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			ref_key TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS life_ledger_deadletter_ref ON life_ledger_deadletter(account_id, user_id, ref_key)`,
+		`CREATE INDEX IF NOT EXISTS life_ledger_deadletter_status ON life_ledger_deadletter(account_id, user_id, status)`,
 	}
 	for _, statement := range statements {
 		if _, err := conn.Exec(statement); err != nil {
@@ -348,6 +409,30 @@ func ensureCompanionSchema(conn *sql.DB) error {
 		}
 		if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE y_impulse_state ADD COLUMN %s %s`, column.name, column.definition)); err != nil {
 			return fmt.Errorf("为短期心情表添加 %s 失败：%w", column.name, err)
+		}
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"home_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"items_json", "TEXT NOT NULL DEFAULT '[]'"},
+	} {
+		if hasColumnDB(conn, "life_profile", column.name) {
+			continue
+		}
+		if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE life_profile ADD COLUMN %s %s`, column.name, column.definition)); err != nil {
+			return fmt.Errorf("为生活档案添加 %s 失败：%w", column.name, err)
+		}
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"illness", "TEXT NOT NULL DEFAULT 'none'"},
+		{"illness_until_day", "TEXT NOT NULL DEFAULT ''"},
+		{"sleep_quality", "TEXT NOT NULL DEFAULT 'normal'"},
+		{"last_sleep_day", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if hasColumnDB(conn, "life_state", column.name) {
+			continue
+		}
+		if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE life_state ADD COLUMN %s %s`, column.name, column.definition)); err != nil {
+			return fmt.Errorf("为生活状态添加 %s 失败：%w", column.name, err)
 		}
 	}
 	for _, column := range []struct{ name, definition string }{

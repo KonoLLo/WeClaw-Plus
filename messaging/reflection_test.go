@@ -163,6 +163,74 @@ func TestReflectionKeepsHighlightsWhenModelFails(t *testing.T) {
 	}
 }
 
+func TestReflectionExecuteHidesExpiredAssistantOnlyMemory(t *testing.T) {
+	m, db, userID, ag := newReflectionTestManager(t, `{"memories":[]}`, nil)
+	now := time.Now().In(time.Local)
+	entry, _, err := m.memory.UpsertAuto(userID, MemoryLearnedFact{
+		Text: "助手给用户留了旧饭团", Category: "note", Layer: "event", Basis: memoryAssistantOnlyBasis,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL().Exec("UPDATE memory_entries SET created_at=? WHERE id=?", now.Add(-4*24*time.Hour).Unix(), entry.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.memory.mu.Lock()
+	for i := range m.memory.data.Users[userID] {
+		if m.memory.data.Users[userID][i].ID == entry.ID {
+			m.memory.data.Users[userID][i].CreatedAt = now.Add(-4 * 24 * time.Hour)
+		}
+	}
+	m.memory.mu.Unlock()
+	if err := db.AppendArchive(1, userID, "user", "今天好累", "", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	window := reflectionWindow{
+		kind: "day", key: now.Format("2006-01-02"),
+		start: now.Add(-2 * time.Hour), end: now.Add(2 * time.Hour), dueAt: now.Add(-time.Hour),
+	}
+	m.executeAt(store.ArchiveUser{AccountID: 1, UserID: userID}, window, now)
+	if len(ag.prompts) != 1 {
+		t.Fatalf("expected one reflection prompt, got %#v", ag.prompts)
+	}
+	if !strings.Contains(ag.prompts[0], "今天好累") {
+		t.Fatalf("real archive line missing from prompt: %s", ag.prompts[0])
+	}
+	if strings.Contains(ag.prompts[0], "旧饭团") {
+		t.Fatalf("expired assistant_only leaked into reflection existing: %s", ag.prompts[0])
+	}
+}
+
+func TestReflectionPromptRequiresUserEvidenceForUserFacts(t *testing.T) {
+	prompt := buildReflectionPrompt("day", "2026-12-02", "12-02 10:00 助手：都怪你把机房弄乱了\n12-02 10:01 用户：今天好累", nil, nil)
+	for _, want := range []string{
+		"关系类事实",
+		"接受性回应视为接受",
+		"与关系事件无关",
+		"明确否认",
+		"指责/因果归因类",
+		"不构成承认",
+		"单方面叙事",
+		"assistant_only 只能用于这类",
+		"用户做过某事的描述",
+		"仅助手台词中出现时不写",
+		"只保留 3 天",
+		"basis=inferred",
+		"不能来自助手行",
+		"不得从助手的列举",
+		"不受归属规则影响",
+		"我帮你把机房收拾好了",
+		"另起话题",
+		"只说自身状态",
+		"随便",
+		"逐条提取",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing attribution rule %q: %s", want, prompt)
+		}
+	}
+}
+
 func TestReflectionPromptHandlesChainlessHighlight(t *testing.T) {
 	prompt := buildReflectionPrompt("day", "2026-12-02", "聊天摘录", nil, []store.SignalHighlight{
 		{ID: 1, ChainID: "", Signal: "heal", UserText: "别难过了，我陪你"},

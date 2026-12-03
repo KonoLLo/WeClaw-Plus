@@ -44,7 +44,14 @@ type Config struct {
 // New features default to on; only an explicit false disables it.
 type LifeConfig struct {
 	Enabled          *bool `json:"enabled,omitempty"`
+	Economy          *bool `json:"economy,omitempty"` // nil = on；P0 无 active job 时不会结算
 	MaxScheduleBlock int   `json:"max_schedule_blocks,omitempty"`
+}
+
+// EconomyEnabled keeps the v2 economy module on unless explicitly disabled.
+// P0 creates no jobs, so enabling the flag alone does not change production.
+func (c LifeConfig) EconomyEnabled() bool {
+	return c.Economy == nil || *c.Economy
 }
 
 // OXYZConfig controls the companion (O/X/Y/Z) state layer. It is on when

@@ -11,9 +11,9 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.6.2** · 最新 Release：**v1.6.2** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前版本：**1.6.3** · 最新 Release：**v1.6.3** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
 >
-> 1.6.2 已包含 OXYZ 陪伴状态、人生底座、v7 中英双语命令系统与 `/setup` 多模型配置。
+> 1.6.3 已包含 OXYZ 陪伴状态、人生底座、事件生命周期、复盘归属约束、短期记忆可见性、v7 中英双语命令系统与 `/setup` 多模型配置。
 
 ## 简介
 
@@ -58,8 +58,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.2/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.3/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.3/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -96,7 +96,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.2" -o weclaw .
+go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.3" -o weclaw .
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -174,7 +174,7 @@ weclaw upgrade
 
 升级器从本仓库最新 Release 下载，先比较版本，再校验 SHA256、备份二进制和数据库；systemd 模式下自动重启，失败自动恢复旧版本。
 
-> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.6.2 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
+> 如果当前仍是 **1.4.0 或更早版本**，仓库改名可能导致旧升级器无法处理双重跳转而报 `unexpected redirect URL`。请先手动下载并安装 v1.6.3 或更新版本；新版本已改用 `KonoLLo/WeClaw-Plus`，后续 `weclaw upgrade` 正常。
 
 发行包由 GitHub Actions 自动构建并发布，命名规则与旧升级通道兼容。
 
@@ -230,14 +230,14 @@ Fork 后启用 Actions：
 触发发布：
 
 ```bash
-git tag -a v1.6.2 -m "WeClaw·Plus 1.6.2"
-git push origin v1.6.2
+git tag -a v1.6.3 -m "WeClaw·Plus 1.6.3"
+git push origin v1.6.3
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流（目标标签必须已存在）：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.6.2
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.6.3
 ```
 
 排障：

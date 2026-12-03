@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"reflect"
 	"strings"
 	"time"
@@ -77,8 +78,10 @@ func (d *DB) SaveAgentOrigin(accountID int64, userID string, origin AgentOrigin,
 		return err
 	}
 	// 世界观/特征变化后，旧日历可能不再适用：清空 calendar 与缺失计数，
-	// 让后续 z_plan 重新尝试，避免 __none__ 永久锁死。
-	if strings.TrimSpace(oldWorld) != "" && worldDictChanged(oldWorld, origin.WorldDict) {
+	// 让后续 z_plan 重新尝试，避免 __none__ 永久锁死。旧 job 先标 stale，
+	// 继续用旧成本结算，避免白天到下一次 z_plan 之间经济冻结。
+	worldChanged := strings.TrimSpace(oldWorld) != "" && worldDictChanged(oldWorld, origin.WorldDict)
+	if worldChanged {
 		if _, err := tx.Exec(`UPDATE life_profile SET calendar_json='' WHERE account_id=? AND user_id=?`,
 			accountID, userID); err != nil {
 			return err
@@ -88,8 +91,18 @@ func (d *DB) SaveAgentOrigin(accountID int64, userID string, origin AgentOrigin,
 			accountID, userID); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`UPDATE life_jobs SET status='stale', updated_at=?
+			WHERE account_id=? AND user_id=? AND status='active'`, now.Unix(), accountID, userID); err != nil {
+			return err
+		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if worldChanged {
+		d.invalidateLifeJobCache(accountID, userID)
+	}
+	return nil
 }
 
 func worldDictChanged(oldRaw, newRaw string) bool {
@@ -292,7 +305,172 @@ func (d *DB) ListZEvents(accountID int64, userID, day string, stages ...string) 
 	return events, rows.Err()
 }
 
-// ListZEventsSince 取 sinceDay（含）之后的事件，用于同类事件冷却判断。
+// LifecycleStats reports how many event rows the lifecycle pass moved.
+type LifecycleStats struct {
+	Activated int
+	Done      int
+	Cancelled int
+	Invalid   int
+}
+
+// AdvanceZEventLifecycle drives pending/active events through their lifecycle.
+// Snapshot reads must stay side-effect free; this is the only place that
+// activates events and applies the one-time chain impact.
+func (d *DB) AdvanceZEventLifecycle(accountID int64, userID, today string, now time.Time) (LifecycleStats, error) {
+	var stats LifecycleStats
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return stats, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id, day, title, kind, stage, status, weight, detail, activate_at,
+		chain_id, chain_step, chain_from, chain_open, chain_hint, expires_day, chain_applied, created_at
+		FROM z_event_pool WHERE account_id=? AND user_id=? ORDER BY id`, accountID, userID)
+	if err != nil {
+		return stats, err
+	}
+	var events []ZEvent
+	for rows.Next() {
+		var event ZEvent
+		var created, activateAt, chainOpen, chainApplied int64
+		if err := rows.Scan(&event.ID, &event.Day, &event.Title, &event.Kind, &event.Stage,
+			&event.Status, &event.Weight, &event.Detail, &activateAt, &event.ChainID,
+			&event.ChainStep, &event.ChainFrom, &chainOpen, &event.ChainHint, &event.ExpiresDay,
+			&chainApplied, &created); err != nil {
+			rows.Close()
+			return stats, err
+		}
+		event.ChainOpen = chainOpen == 1
+		event.ChainApplied = chainApplied == 1
+		event.Created = fromUnix(created)
+		event.ActivateAt = fromUnix(activateAt)
+		events = append(events, event)
+	}
+	if err := rows.Close(); err != nil {
+		return stats, err
+	}
+	if err := rows.Err(); err != nil {
+		return stats, err
+	}
+
+	updateStatus := func(id int64, from, to string) (bool, error) {
+		res, err := tx.Exec(`UPDATE z_event_pool SET status=?
+			WHERE id=? AND account_id=? AND user_id=? AND status=?`,
+			to, id, accountID, userID, from)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n == 1, nil
+	}
+	applyImpact := func(event ZEvent) (bool, error) {
+		return applyChainImpactTx(tx, accountID, userID, event.ID, now)
+	}
+
+	for _, event := range events {
+		if event.Status != "pending" && event.Status != "active" {
+			continue
+		}
+		expiry, ok := zEventEffectiveExpiry(event, now)
+		if !ok {
+			stats.Invalid++
+			log.Printf("[oxyz] event %d chain=%q has empty expires_day; lifecycle skipped", event.ID, event.ChainID)
+			continue
+		}
+		closedChain := event.ChainID != "" && !event.ChainOpen
+		expired := today > expiry
+
+		if closedChain || expired {
+			to := "done"
+			// A future event whose chain closed, or whose expiry passed before
+			// its explicit activation time, truly never happened.
+			if event.Status == "pending" && (closedChain || event.ActivateAt.After(now)) {
+				to = "cancelled"
+			}
+			if moved, err := updateStatus(event.ID, event.Status, to); err != nil {
+				return stats, err
+			} else if moved {
+				if to == "done" {
+					stats.Done++
+				} else {
+					stats.Cancelled++
+				}
+			}
+			continue
+		}
+
+		due := false
+		if !event.ActivateAt.IsZero() {
+			due = !event.ActivateAt.After(now)
+		} else if day, err := time.ParseInLocation("2006-01-02", event.Day, now.Location()); err == nil {
+			due = day.Format("2006-01-02") <= today
+		}
+		if !due {
+			continue
+		}
+		if event.Status == "pending" {
+			moved, err := updateStatus(event.ID, "pending", "active")
+			if err != nil {
+				return stats, err
+			}
+			if moved {
+				stats.Activated++
+			}
+		}
+		if event.ChainID != "" && event.ChainStep > 0 && !event.ChainApplied {
+			if _, err := applyImpact(event); err != nil {
+				return stats, err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+func zEventEffectiveExpiry(event ZEvent, now time.Time) (string, bool) {
+	if raw := strings.TrimSpace(event.ExpiresDay); raw != "" {
+		if _, err := time.ParseInLocation("2006-01-02", raw, now.Location()); err == nil {
+			return raw, true
+		}
+	}
+	if event.ChainID != "" {
+		// Current producers always write expires_day for chains. Empty is an
+		// anomaly: do not invent an anchor from chain_id or day.
+		return "", false
+	}
+	if day, err := time.ParseInLocation("2006-01-02", event.Day, now.Location()); err == nil {
+		return day.AddDate(0, 0, 1).Format("2006-01-02"), true
+	}
+	if !event.Created.IsZero() {
+		return event.Created.In(now.Location()).AddDate(0, 0, 1).Format("2006-01-02"), true
+	}
+	return now.In(now.Location()).AddDate(0, 0, 1).Format("2006-01-02"), true
+}
+
+func applyChainImpactTx(tx *sql.Tx, accountID int64, userID string, eventID int64, now time.Time) (bool, error) {
+	res, err := tx.Exec(`UPDATE z_event_pool SET chain_applied=1
+		WHERE id=? AND account_id=? AND user_id=? AND chain_applied=0`, eventID, accountID, userID)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE z_world_state SET physical_energy = MAX(10, physical_energy + -5)
+		WHERE account_id=? AND user_id=?`, accountID, userID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE y_psyche_state
+		SET valence = MIN(1.0, MAX(-1.0, valence + -0.05)), last_update=?
+		WHERE account_id=? AND user_id=?`, now.Unix(), accountID, userID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 func (d *DB) ListZEventsSince(accountID int64, userID, sinceDay string, stages ...string) ([]ZEvent, error) {
 	query := `SELECT id, day, title, kind, stage, status, weight, detail, activate_at, chain_id, chain_step, chain_from, chain_open, chain_hint, expires_day, chain_applied, created_at FROM z_event_pool
 		WHERE account_id=? AND user_id=? AND day>=?`
@@ -414,6 +592,17 @@ func (d *DB) OXYZJobDone(accountID int64, userID, kind, periodKey string) bool {
 	return err == nil && (status == "done" || status == "skipped")
 }
 
+// GetOXYZJobStatus returns the stored status for a job key, or "" if absent.
+func (d *DB) GetOXYZJobStatus(accountID int64, userID, kind, periodKey string) string {
+	var status string
+	if err := d.memDB().QueryRow(`SELECT status FROM oxyz_job_state
+		WHERE account_id=? AND user_id=? AND kind=? AND period_key=?`,
+		accountID, userID, kind, periodKey).Scan(&status); err != nil {
+		return ""
+	}
+	return status
+}
+
 func (d *DB) MarkOXYZJob(accountID int64, userID, kind, periodKey, status string) error {
 	return d.MarkOXYZJobAt(accountID, userID, kind, periodKey, status, time.Now())
 }
@@ -424,6 +613,19 @@ func (d *DB) MarkOXYZJobAt(accountID int64, userID, kind, periodKey, status stri
 		ON CONFLICT(account_id, user_id, kind, period_key) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at`,
 		accountID, userID, kind, periodKey, status, at.Unix())
 	return err
+}
+
+// TryMarkOXYZJobAt claims a job key exactly once. It returns false when the
+// key already exists, so callers can use it as an atomic per-period throttle.
+func (d *DB) TryMarkOXYZJobAt(accountID int64, userID, kind, periodKey, status string, at time.Time) (bool, error) {
+	result, err := d.memDB().Exec(`INSERT OR IGNORE INTO oxyz_job_state(account_id, user_id, kind, period_key, status, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		accountID, userID, kind, periodKey, status, at.Unix())
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	return rows == 1, err
 }
 
 func (d *DB) LastProactiveAt(accountID int64, userID string) time.Time {
@@ -495,10 +697,38 @@ type OpenEventChain struct {
 	ExpiresDay string
 }
 
+func (d *DB) ListLifeEventFactsBetween(accountID int64, userID, startDay, endDay string) ([]ZEvent, error) {
+	rows, err := d.memDB().Query(`SELECT id, day, title, kind, stage, status, weight, detail, activate_at,
+		chain_id, chain_step, chain_from, chain_open, chain_hint, expires_day, chain_applied, created_at
+		FROM z_event_pool WHERE account_id=? AND user_id=? AND status IN ('active','done') AND stage='trigger'
+		AND day>=? AND day<? ORDER BY day, id`, accountID, userID, startDay, endDay)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []ZEvent
+	for rows.Next() {
+		var event ZEvent
+		var created, activateAt, chainOpen, chainApplied int64
+		if err := rows.Scan(&event.ID, &event.Day, &event.Title, &event.Kind, &event.Stage,
+			&event.Status, &event.Weight, &event.Detail, &activateAt, &event.ChainID,
+			&event.ChainStep, &event.ChainFrom, &chainOpen, &event.ChainHint, &event.ExpiresDay,
+			&chainApplied, &created); err != nil {
+			return nil, err
+		}
+		event.ChainOpen = chainOpen == 1
+		event.ChainApplied = chainApplied == 1
+		event.Created = fromUnix(created)
+		event.ActivateAt = fromUnix(activateAt)
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}
+
 func (d *DB) ListOpenEventChains(accountID int64, userID, today string, now time.Time) ([]OpenEventChain, error) {
 	rows, err := d.memDB().Query(`SELECT chain_id, chain_step, title, kind, chain_hint, expires_day
 		FROM z_event_pool WHERE account_id=? AND user_id=? AND chain_id<>'' AND chain_open=1
-		AND expires_day>=? AND (activate_at=0 OR activate_at<=?) ORDER BY id DESC`,
+		AND expires_day>=? AND (activate_at<=0 OR activate_at<=?) ORDER BY id DESC`,
 		accountID, userID, today, now.Unix())
 	if err != nil {
 		return nil, err
@@ -525,9 +755,24 @@ func (d *DB) CloseEventChain(accountID int64, userID, chainID string) error {
 	if chainID == "" {
 		return nil
 	}
-	_, err := d.memDB().Exec(`UPDATE z_event_pool SET chain_open=0
-		WHERE account_id=? AND user_id=? AND chain_id=? AND chain_open=1`, accountID, userID, chainID)
-	return err
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE z_event_pool SET chain_open=0
+		WHERE account_id=? AND user_id=? AND chain_id=? AND chain_open=1`, accountID, userID, chainID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE z_event_pool SET status='done'
+		WHERE account_id=? AND user_id=? AND chain_id=? AND status='active'`, accountID, userID, chainID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE z_event_pool SET status='cancelled'
+		WHERE account_id=? AND user_id=? AND chain_id=? AND status='pending'`, accountID, userID, chainID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SignalHighlight 是 heal/close/hurt 的原始事实，只供夜间模型提取记忆，
@@ -607,6 +852,14 @@ func (d *DB) CloseEventChainWithSignal(accountID int64, userID, chainID, signal,
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
 		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE z_event_pool SET status='done'
+		WHERE account_id=? AND user_id=? AND chain_id=? AND status='active'`, accountID, userID, chainID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE z_event_pool SET status='cancelled'
+		WHERE account_id=? AND user_id=? AND chain_id=? AND status='pending'`, accountID, userID, chainID); err != nil {
+		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE z_world_state SET physical_energy = MIN(100, physical_energy + 10)
 		WHERE account_id=? AND user_id=?`, accountID, userID); err != nil {
