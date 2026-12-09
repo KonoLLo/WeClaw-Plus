@@ -24,7 +24,9 @@ jobs:
         run: go build ./...
 
       - name: Test
-        run: go test ./... -count=1 -race -v
+        # messaging 整包在 -race 下单包就接近 13 分钟，超过 go test 默认 600s
+        # 会被强杀成一行 "FAIL ... 600.0xs"（无 --- FAIL、无 DATA RACE）＝假失败。
+        run: go test ./... -count=1 -race -v -timeout 25m
 
   build:
     needs: test
