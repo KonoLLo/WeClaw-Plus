@@ -4,6 +4,9 @@ set -eu
 REPO="KonoLLo/WeClaw-Plus"
 BINARY="weclaw"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
+# 单元模板只存一份（仓库里的 service/weclaw.service），脚本按同一分支取它。
+# 不用 releases/download 取模板：Release 资产只有四平台二进制，没有单元文件。
+TEMPLATE_REF="${TEMPLATE_REF:-main}"
 
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 case "$OS" in
@@ -91,29 +94,10 @@ echo "weclaw ${VERSION} installed to ${DEST}"
 # 首次运行引导：systemd 单元 + 微信里配服务商。
 # API 令牌由程序自己生成到 ~/.weclaw/api_token（0600），脚本不再要求用户手造环境变量。
 UNIT_PATH="/etc/systemd/system/weclaw.service"
+UNIT_SOURCE="https://raw.githubusercontent.com/${REPO}/${TEMPLATE_REF}/service/weclaw.service"
 TMP_UNIT=$(mktemp "${TMPDIR:-/tmp}/weclaw-unit.XXXXXX")
-trap 'rm -f "$TMP" "$TMP_UNIT"' EXIT HUP INT TERM
-cat > "$TMP_UNIT" <<'UNIT'
-[Unit]
-Description=WeClaw·Plus - WeChat AI Agent Bridge
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-EnvironmentFile=-/etc/weclaw.env
-ExecStart=__BIN__ start -f
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-sed -i "s|__BIN__|${DEST}|" "$TMP_UNIT" 2>/dev/null || {
-  sed "s|__BIN__|${DEST}|" "$TMP_UNIT" > "${TMP_UNIT}.2" && mv "${TMP_UNIT}.2" "$TMP_UNIT"
-}
+TMP_UNIT_RENDERED="${TMP_UNIT}.rendered"
+trap 'rm -f "$TMP" "$TMP_UNIT" "$TMP_UNIT_RENDERED"' EXIT HUP INT TERM
 
 STARTED=""
 if command -v systemctl >/dev/null 2>&1; then
@@ -127,31 +111,42 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
   if [ "$SYSRUN" = "none" ]; then
     echo "无 root 权限且没有 sudo，跳过服务安装；用 weclaw start 后台启动。"
+  elif ! curl -fsSL -o "$TMP_UNIT" "$UNIT_SOURCE"; then
+    echo "取不到服务单元模板：${UNIT_SOURCE}"
+    echo "跳过服务安装；用 weclaw start 后台启动（或设 TEMPLATE_REF 指向有该文件的分支后重跑）。"
   else
-  if [ -e "$UNIT_PATH" ]; then
-    $SYSRUN cp "$UNIT_PATH" "${UNIT_PATH}.bak.$(date +%Y%m%d%H%M%S).$$" \
-      && echo "原有服务单元已备份（同目录 .bak.*）"
-  fi
-  # 手动 weclaw start 起的实例要先停掉，否则和 systemd 实例抢本机 API 端口。
-  if "$DEST" status 2>/dev/null | grep -q "is running"; then
-    "$DEST" stop >/dev/null 2>&1 || true
-    echo "已停止原先手动启动的实例，改由系统服务接管。"
-  fi
-  if $SYSRUN cp "$TMP_UNIT" "$UNIT_PATH" && $SYSRUN chmod 0644 "$UNIT_PATH" \
-     && $SYSRUN systemctl daemon-reload && $SYSRUN systemctl enable --now weclaw; then
-    sleep 2
-    if [ "$($SYSRUN systemctl is-active --quiet weclaw; echo $?)" = "0" ]; then
-      echo "已安装为系统服务并启动（开机自启）。"
-      STARTED="systemd"
+    # 脚本只替换实际安装路径那一行，模板其余内容原样生效＝仓库里只有一份模板。
+    if ! sed "s|^ExecStart=.*|ExecStart=${DEST} start -f|" "$TMP_UNIT" > "$TMP_UNIT_RENDERED"; then
+      rm -f "$TMP_UNIT_RENDERED"
+      echo "渲染服务单元失败，跳过服务安装；用 weclaw start 后台启动。"
     else
-      echo "服务已安装但当前未处于 active，查看原因："
-      echo "  systemctl status weclaw --no-pager"
-      echo "  journalctl -u weclaw -n 50 --no-pager"
-      STARTED="failed"
+      mv "$TMP_UNIT_RENDERED" "$TMP_UNIT"
+      if [ -e "$UNIT_PATH" ]; then
+        $SYSRUN cp "$UNIT_PATH" "${UNIT_PATH}.bak.$(date +%Y%m%d%H%M%S).$$" \
+          && echo "原有服务单元已备份（同目录 .bak.*）"
+      fi
+      # 手动 weclaw start 起的实例要先停掉，否则和 systemd 实例抢本机 API 端口。
+      if "$DEST" status 2>/dev/null | grep -q "is running"; then
+        "$DEST" stop >/dev/null 2>&1 || true
+        echo "已停止原先手动启动的实例，改由系统服务接管。"
+      fi
+      if $SYSRUN cp "$TMP_UNIT" "$UNIT_PATH" && $SYSRUN chmod 0644 "$UNIT_PATH" \
+         && $SYSRUN systemctl daemon-reload && $SYSRUN systemctl enable --now weclaw; then
+        sleep 2
+        if [ "$($SYSRUN systemctl is-active --quiet weclaw; echo $?)" = "0" ]; then
+          echo "已安装为系统服务并启动（开机自启）。"
+          STARTED="systemd"
+        else
+          echo "服务已安装但当前未处于 active，查看原因："
+          echo "  systemctl status weclaw --no-pager"
+          echo "  tail -n 50 /root/.weclaw/service.log"
+          echo "  tail -n 50 /root/.weclaw/weclaw.log"
+          STARTED="failed"
+        fi
+      else
+        echo "服务单元写入失败（权限不足？），改用手动启动方式。"
+      fi
     fi
-  else
-    echo "服务单元写入失败（权限不足？），改用手动启动方式。"
-  fi
   fi
 else
   echo "本机没有 systemctl，跳过服务安装；用 weclaw start 后台启动。"
@@ -164,7 +159,14 @@ echo "  2) 发送 /配置服务商  —— 按提示贴入 API Key，之后才�
 echo "     免费额度可选：Google Gemini（aistudio.google.com/apikey）或智谱（open.bigmodel.cn）"
 echo "  未配置服务商前，普通聊天不会回复（本地命令仍会回）。"
 echo ""
-echo "配置文件：~/.weclaw/config.json　日志：~/.weclaw/weclaw.log　API 令牌：~/.weclaw/api_token"
+if [ "$STARTED" = "systemd" ] || [ "$STARTED" = "failed" ]; then
+  echo "系统服务以 root 运行，数据目录：/root/.weclaw"
+  echo "  程序日志：/root/.weclaw/weclaw.log　服务输出：/root/.weclaw/service.log"
+  echo "  配置与令牌：/root/.weclaw/config.json、/root/.weclaw/api_token"
+  echo "  手动 weclaw start 用的是当前用户的 ~/.weclaw，两者不是同一份数据。"
+else
+  echo "配置文件：~/.weclaw/config.json　日志：~/.weclaw/weclaw.log　API 令牌：~/.weclaw/api_token"
+fi
 if [ -z "$STARTED" ]; then
   echo "启动：weclaw start　停止：weclaw stop　状态：weclaw status"
 fi

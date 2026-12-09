@@ -1,15 +1,24 @@
 [Unit]
 Description=WeClaw·Plus - WeChat AI Agent Bridge
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/weclaw.env
+# systemd 不给服务继承登录用户的 HOME，而程序按 $HOME/.weclaw 定位凭据与日志
+# （cmd/start.go 的 weclawDir）。缺这行 ⇒ failed to load credentials: $HOME is not defined。
+Environment=HOME=/root
+EnvironmentFile=-/etc/weclaw.env
 ExecStart=/usr/local/bin/weclaw start -f
+# append: 的重定向发生在 exec 之前，目录不存在则服务直接起不来；程序自己建目录太晚。
+ExecStartPre=/bin/mkdir -p /root/.weclaw
 Restart=always
 RestartSec=5
-StandardOutput=journal
-StandardError=journal
+# 不用 journal：无 journald 的机器上失败完全不可见（1.7.1 实测）。
+# 也不写 weclaw.log：那个文件由 retention.RotateWriter 轮转时 rename，
+# systemd 持有的旧 fd 会在第一次轮转后继续写已改名的文件＝又变成静默。
+StandardOutput=append:/root/.weclaw/service.log
+StandardError=append:/root/.weclaw/service.log
 
 [Install]
 WantedBy=multi-user.target

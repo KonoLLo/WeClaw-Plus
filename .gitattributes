@@ -1,2 +1,9 @@
 *.go text eol=lf
 *.py text eol=lf
+# 打包层三件按目标机器定换行符：Windows 上 checkout 出 CRLF 的 sh/unit 会让
+# 一键安装与 systemd 单元直接坏掉（core.autocrlf=true 是这台机器的默认）。
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.service text eol=lf
+*.plist text eol=lf
+*.ps1 text eol=crlf
