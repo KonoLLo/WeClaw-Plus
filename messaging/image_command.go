@@ -86,7 +86,7 @@ func (h *Handler) buildImagePrompt(ctx context.Context, userID, request string) 
 	defer cancel()
 	instruction := "根据你的人设和下面的用户请求，写一段直接用于文生图模型的提示词。" +
 		"只描述画面主体、外观、服装、姿势、表情、构图、风格和光线；不要旁白、不要解释、不要 Markdown，不超过 200 字。\n\n用户请求：" + request
-	description, err := persona.ChatWithPersona(promptCtx, instruction)
+	description, err := persona.ChatWithPersona(promptCtx, userID, instruction)
 	if err != nil {
 		log.Printf("[image] persona prompt rewrite failed for %s: %v", userID, err)
 		return request
@@ -112,7 +112,7 @@ func (h *Handler) handleImageRequest(ctx context.Context, client *ilink.Client, 
 	}
 	if prompt == "" {
 		SendTextReply(ctx, client, msg.FromUserID,
-			"要画什么？直接说 画一只戴帽子的橘猫，或者 /图 一只戴帽子的橘猫",
+			"要画什么？直接说 画一只戴帽子的橘猫，或者 /画图 一只戴帽子的橘猫",
 			msg.ContextToken, clientID)
 		return
 	}
@@ -146,7 +146,7 @@ func (h *Handler) handleImageRequest(ctx context.Context, client *ilink.Client, 
 	if err := deliverTaskResult(ctx, h.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
 		MediaURL: url,
 		Text:     fmt.Sprintf("%s · %s · %.0fs", h.imageGen.Model(), size, time.Since(start).Seconds()),
-	}); err != nil {
+	}, h.countOutbound); err != nil {
 		log.Printf("[image] result delivery failed for %s: %v", msg.FromUserID, err)
 	}
 }

@@ -1,4 +1,4 @@
-package cmd
+package main
 
 import (
 	"path/filepath"
@@ -7,18 +7,18 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 )
 
-func newRuntimeTestManager(t *testing.T) (*runtimeManager, *store.DB, *vault.Vault) {
+func newRuntimeTestManager(t *testing.T) (*runtimeManager, *store.DB, *secrets.Vault) {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "weclaw.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	secretVault, err := vault.Open(t.TempDir())
+	secretVault, err := secrets.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

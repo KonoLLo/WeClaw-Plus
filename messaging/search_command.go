@@ -116,7 +116,7 @@ func (h *Handler) handleSearchRequest(ctx context.Context, client *ilink.Client,
 	}
 	if query == "" {
 		SendTextReply(ctx, client, msg.FromUserID,
-			"搜什么？直接说 搜一下 今天的天气，或者 /search 关键词", msg.ContextToken, clientID)
+			"搜什么？直接说 搜一下 今天的天气，或者 /搜索 关键词", msg.ContextToken, clientID)
 		return
 	}
 	_ = SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken)
@@ -126,7 +126,7 @@ func (h *Handler) handleSearchRequest(ctx context.Context, client *ilink.Client,
 	bundle, err := agent.DeepSearch(sctx, h.webSearch, []string{query}, 4)
 	if err != nil {
 		log.Printf("[search] failed: %v", err)
-		SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "这次搜索没成功，换个说法或者稍后再试？"), msg.ContextToken, clientID)
+		SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "这次搜索没成功，换个说法或者稍后再试？"), msg.ContextToken, clientID)
 		return
 	}
 	log.Printf("[search] /s %q via %s: results=%d pages=%d", query, h.webSearch.Name(), len(bundle.Results), len(bundle.Pages))
@@ -136,8 +136,8 @@ func (h *Handler) handleSearchRequest(ctx context.Context, client *ilink.Client,
 	} else if answer == "" {
 		answer = fallbackSearchAnswer(bundle.Results)
 	}
-	SendTextReply(ctx, client, msg.FromUserID,
-		h.personaWrap(ctx, buildSearchReply(query, answer, bundle.Results, h.webSearch.Name(), time.Since(start))), msg.ContextToken, clientID)
+	SendMarkdownReply(ctx, client, msg.FromUserID,
+		h.personaWrap(ctx, msg.FromUserID, buildSearchReply(query, answer, bundle.Results, h.webSearch.Name(), time.Since(start))), msg.ContextToken, clientID)
 }
 
 // fallbackSearchAnswer keeps /s useful when the summary model times out:
@@ -167,13 +167,13 @@ func fallbackSearchAnswer(results []agent.SearchResult) string {
 // buildSearchReply deliberately carries no URLs: WeChat bot text does not
 // turn them into clickable links, so a link list would only be noise.
 func buildSearchReply(query, answer string, results []agent.SearchResult, provider string, elapsed time.Duration) string {
-	lines := []string{fmt.Sprintf("查询：%s", query)}
+	body := make([]string, 0, 3)
 	if answer != "" {
-		lines = append(lines, answer)
+		body = append(body, strings.TrimSpace(answer))
 	}
 	if len(results) == 0 && answer == "" {
-		lines = append(lines, "没有搜到结果。")
+		body = append(body, "没有搜到结果。")
 	}
-	lines = append(lines, fmt.Sprintf("%s · %.1fs", provider, elapsed.Seconds()))
-	return modJoin(lines)
+	body = append(body, fmt.Sprintf("%s · %.1fs", provider, elapsed.Seconds()))
+	return formatCommandProse(fmt.Sprintf("查询：%s", query), strings.Join(body, "\n\n"))
 }

@@ -72,6 +72,7 @@ func TestVibeRepoImportTreeSearchRead(t *testing.T) {
 }
 
 func TestVibeRepoFileWriteCreatesCheckpoint(t *testing.T) {
+	skipIfNoRealHome(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}

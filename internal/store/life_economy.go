@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -39,6 +41,42 @@ type LifeJob struct {
 	EndMin      int
 	Status      string
 	CreatedAt   time.Time
+}
+
+// 缺勤标记的 kind/status 是跨层数据契约：messaging 写入，结算读取。
+const (
+	LifeWorkMissedKind    = "work_missed"
+	LifeWorkMissedSleep   = "sleep_overlap"
+	LifeWorkMissedIllness = "illness"
+)
+
+// WorksOn 是“这一天排不排班”的唯一判据（周日记 7，与 work_days 的 1..7 对齐）。
+func (job LifeJob) WorksOn(day time.Time) bool {
+	weekday := int(day.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	for _, token := range strings.Split(job.WorkDays, ",") {
+		if strings.TrimSpace(token) == strconv.Itoa(weekday) {
+			return true
+		}
+	}
+	return false
+}
+
+// DailyWageCents is the single wage-share formula for a missed workday:
+// monthly income divided by the job's actual scheduled days in that month.
+// Settlement and the immediate missed-day ledger both use it so a missed day
+// cannot be docked at two different rates.
+func (job LifeJob) DailyWageCents(day time.Time) int64 {
+	if job.IncomeCents <= 0 {
+		return 0
+	}
+	workDays := lifeWorkDaysInMonth(job, day)
+	if workDays <= 0 {
+		return 0
+	}
+	return job.IncomeCents / int64(workDays)
 }
 
 type LifeTransaction struct {
@@ -408,10 +446,28 @@ func (d *DB) settleLifeDay(ctx context.Context, accountID int64, userID, day str
 	if wallet.RentDay >= 1 && wallet.RentDay <= 28 && dayTime.Day() == wallet.RentDay {
 		entries = append(entries, entry{-wallet.RentCents, "rent", "房租", monthKey + ":rent"})
 	}
-	if job, ok, err := getActiveLifeJobTx(tx, accountID, userID); err != nil {
+	job, hasJob, err := getActiveLifeJobTx(tx, accountID, userID)
+	if err != nil {
 		return false, err
-	} else if ok && job.PaydayDay >= 1 && job.PaydayDay <= 28 && dayTime.Day() == job.PaydayDay && job.IncomeCents > 0 {
+	}
+	if hasJob && job.PaydayDay >= 1 && job.PaydayDay <= 28 && dayTime.Day() == job.PaydayDay && job.IncomeCents > 0 {
 		entries = append(entries, entry{job.IncomeCents, "salary", "工资", monthKey + ":salary"})
+	}
+	if hasJob && job.IncomeCents > 0 {
+		var missed string
+		err := tx.QueryRow(`SELECT status FROM oxyz_job_state
+			WHERE account_id=? AND user_id=? AND kind=? AND period_key=?`,
+			accountID, userID, LifeWorkMissedKind, day).Scan(&missed)
+		if err != nil && err != sql.ErrNoRows {
+			return false, err
+		}
+		if missed == LifeWorkMissedSleep || missed == LifeWorkMissedIllness {
+			if wage := job.DailyWageCents(dayTime); wage > 0 {
+				// 一天工资＝月薪 ÷ 当月排班天数；ref_key 用日粒度，
+				// 与 food 的 day:food 同形，重放/改职都不会二次扣。
+				entries = append(entries, entry{-wage, "wage_miss", "缺勤扣薪", day + ":wage_miss"})
+			}
+		}
 	}
 
 	balance := wallet.BalanceCents
@@ -451,6 +507,20 @@ func (d *DB) settleLifeDay(ctx context.Context, accountID int64, userID, day str
 		return false, err
 	}
 	return true, nil
+}
+
+// lifeWorkDaysInMonth 数当月实际排班天数，让“一天工资”跟着工作制走，
+// 不用固定的 30 天（周末不上班的岗位不会被多扣）。
+func lifeWorkDaysInMonth(job LifeJob, day time.Time) int {
+	first := time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, day.Location())
+	lastDay := first.AddDate(0, 1, -1).Day()
+	count := 0
+	for d := 1; d <= lastDay; d++ {
+		if job.WorksOn(time.Date(day.Year(), day.Month(), d, 0, 0, 0, 0, day.Location())) {
+			count++
+		}
+	}
+	return count
 }
 
 func getActiveLifeJobTx(tx *sql.Tx, accountID int64, userID string) (LifeJob, bool, error) {

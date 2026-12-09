@@ -135,7 +135,7 @@ func (a *HTTPAgent) NewVibeSession(workDir, shellUser string, options ...VibeSes
 		}
 		if options[0].StatePrompt != nil {
 			statePrompt := options[0].StatePrompt
-			clone.systemPromptProvider = func() string {
+			clone.systemPromptProvider = func(string) string {
 				return vibeSystemPrompt + "\n\n" + statePrompt()
 			}
 		}

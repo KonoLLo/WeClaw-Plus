@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"strings"
 	"sync"
@@ -15,7 +16,9 @@ import (
 
 const (
 	cronTickInterval = 30 * time.Second
-	cronWorkerCount  = 4
+	// 失败重试上限：到顶后落终态错误并停止重试，避免每 30 秒永久刷。
+	cronMaxRetryAttempts = 3
+	cronWorkerCount      = 4
 )
 
 // CronScheduler runs cron jobs on schedule.
@@ -86,12 +89,12 @@ func (s *CronScheduler) Start(ctx context.Context) {
 	s.workers = make(chan CronJob, cronWorkerCount)
 	defer close(s.workers)
 	for i := 0; i < cronWorkerCount; i++ {
-		go func() {
+		safego.SafeGo("cron:Start", func() {
 			for job := range s.workers {
 				s.executeJob(ctx, job)
 				s.running.Delete(job.ID)
 			}
-		}()
+		})
 	}
 
 	// A pending ledger entry means the previous process may have crashed
@@ -144,10 +147,10 @@ func (s *CronScheduler) dispatch(ctx context.Context, job CronJob) {
 		}
 		return
 	}
-	go func(j CronJob) {
+	safego.Run1("cron:dispatch", job, func(j CronJob) {
 		defer s.running.Delete(j.ID)
 		s.executeJob(ctx, j)
-	}(job)
+	})
 }
 
 // recoverPending requeues durable executions without advancing their schedule.
@@ -217,7 +220,7 @@ func (s *CronScheduler) executeJob(ctx context.Context, job CronJob) {
 	client, getAgent, routed := s.route(job)
 	if !routed {
 		log.Printf("[cron] route unavailable for job %q (bot=%s), will retry", job.Name, job.BotID)
-		s.retryExecution(job)
+		s.retryExecution(ctx, job, nil, userID, fmt.Sprintf("路由不可用（bot=%s）", job.BotID))
 		return
 	}
 
@@ -228,15 +231,14 @@ func (s *CronScheduler) executeJob(ctx context.Context, job CronJob) {
 
 	if getAgent == nil {
 		log.Printf("[cron] no agent factory for job %q, will retry", job.Name)
-		s.retryExecution(job)
+		s.retryExecution(ctx, job, client, userID, "没有可用的助手工厂")
 		return
 	}
 	ag := getAgent(job.Agent)
 	if ag == nil {
 		log.Printf("[cron] no agent available for job %q, will retry", job.Name)
-		// Reschedule for next tick instead of recording an error,
-		// so one-shot (DeleteAfter) jobs are not permanently lost.
-		s.retryExecution(job)
+		// 有限次重试：一次性任务不因瞬时缺助手立刻丢，但也不能永久每 30 秒刷。
+		s.retryExecution(ctx, job, client, userID, "没有可用的助手")
 		return
 	}
 
@@ -258,7 +260,13 @@ func (s *CronScheduler) executeJob(ctx context.Context, job CronJob) {
 		return
 	}
 
-	reply = strings.TrimSpace(reply)
+	// P1-54：模型输出必须先过唯一收口再出站，否则 <thought> 会原样发到用户微信。
+	visible, thought, stripped := modelOutboundText(reply)
+	if stripped {
+		log.Printf("[cron] job %q stripped inner monologue (%d rune) before sending", job.Name, len([]rune(thought)))
+	}
+	// 剥完为空（模型只吐了独白）⇒ 不发。宁可静默也不外泄独白，也不编造文案。
+	reply = visible
 	if reply != "" && client != nil && userID != "" {
 		text := fmt.Sprintf("【定时任务：%s】%s", job.Name, reply)
 		if err := SendTextReply(ctx, client, userID, text, "", ""); err != nil {
@@ -286,7 +294,7 @@ func (s *CronScheduler) executeReminderJob(ctx context.Context, job CronJob, use
 	message, err := s.reminderMessage(ctx, job, userID, text, getAgent)
 	if err != nil {
 		log.Printf("[cron] reminder text generation failed for %q, will retry: %v", job.Name, err)
-		s.retryExecution(job)
+		s.retryExecution(ctx, job, client, userID, "提醒文案生成失败："+err.Error())
 		return
 	}
 	if err := SendTextReply(ctx, client, userID, message, "", ""); err != nil {
@@ -320,20 +328,55 @@ func (s *CronScheduler) reminderMessage(ctx context.Context, job CronJob, userID
 	if err != nil {
 		return "", fmt.Errorf("提醒文案生成失败：%w", err)
 	}
-	reply = strings.TrimSpace(reply)
-	if reply == "" {
+	if strings.TrimSpace(reply) == "" {
 		return "", fmt.Errorf("提醒文案生成结果为空")
 	}
-	return reply, nil
+	// P1-54：模型输出必须先过唯一收口再出站。
+	visible, thought, stripped := modelOutboundText(reply)
+	if stripped {
+		log.Printf("[cron] reminder %q stripped inner monologue (%d rune) before sending", job.Name, len([]rune(thought)))
+	}
+	if visible == "" {
+		// 模型只吐了 <thought> 没有 <reply>：回退提醒原文，绝不发空消息、也绝不把提醒整个丢掉。
+		log.Printf("[cron] reminder %q model returned inner monologue only, falling back to reminder text", job.Name)
+		return text, nil
+	}
+	return visible, nil
 }
 
-func (s *CronScheduler) retryExecution(job CronJob) {
+func (s *CronScheduler) retryExecution(ctx context.Context, job CronJob, client *ilink.Client, userID, reason string) {
 	if job.State.PendingExecution == nil {
 		return
 	}
-	if err := s.store.RetryExecution(job.ID, job.State.PendingExecution.ID, time.Now().Add(cronTickInterval)); err != nil {
+	if job.State.PendingExecution.Attempts >= cronMaxRetryAttempts {
+		log.Printf("[cron] job %q (%s) user=%s exhausted %d retries, recording failure: %s",
+			job.Name, job.ID, userID, job.State.PendingExecution.Attempts, reason)
+		s.recordResult(job, "error", reason)
+		// 耗尽重试＝终态失败，必须让用户知道；否则提醒被静默吞掉
+		//（现网 12-05 残留 6852dfea 即此形状）。提示是静态句：同一故障下模型多半也调不通。
+		// 原始 reason 只进日志：上游错误里带 URL/状态码/内部标识，不能上用户屏幕。
+		if job.Direct && client != nil && userID != "" {
+			if err := SendTextReply(ctx, client, userID, reminderFailureNotice(job), "", ""); err != nil {
+				log.Printf("[cron] failed to send failure notice for job %q (%s) user=%s: %v", job.Name, job.ID, userID, err)
+			} else {
+				log.Printf("[cron] failure notice sent for job %q (%s) user=%s", job.Name, job.ID, userID)
+			}
+		}
+		return
+	}
+	if err := s.store.RetryExecution(job.ID, job.State.PendingExecution.ID, time.Now().Add(cronTickInterval), reason); err != nil {
 		log.Printf("[cron] failed to persist retry for job %q (%s): %v", job.Name, job.State.PendingExecution.ID, err)
 	}
+}
+
+// reminderFailureNotice 是重试耗尽后的唯一失败出口：只说人话（没送到＋原计划＋要不要现在补）。
+// 原始错误（URL/状态码/内部标识）只进日志，绝不带进用户可见文案。
+func reminderFailureNotice(job CronJob) string {
+	content := strings.TrimSpace(job.Message)
+	if content == "" {
+		content = strings.TrimSpace(strings.TrimPrefix(job.Name, "提醒："))
+	}
+	return fmt.Sprintf("（唔，刚才这条提醒没送到）\n\n原本要提醒你的是：%s\n\n要我现在补上吗？", content)
 }
 
 func (s *CronScheduler) recordResult(job CronJob, status, errMsg string) {
@@ -355,12 +398,7 @@ func (s *CronScheduler) recordResult(job CronJob, status, errMsg string) {
 		log.Printf("[cron] ignored stale result for job %q (%s)", job.Name, executionID)
 		return
 	}
-	// 一次性任务按设计应在成功后从列表移除，而不是留一个“已停用”的残影。
-	if job.State.DeleteAfter && status == "ok" {
-		if err := s.store.Delete(job.ID); err != nil {
-			log.Printf("[cron] failed to delete one-shot job %q: %v", job.Name, err)
-		}
-	}
+	// 一次性任务的终态摘除在 FinishExecution 内与结果同一次落盘，避免二次写窗口。
 }
 
 // computeNextRun calculates the next run time for a schedule string.

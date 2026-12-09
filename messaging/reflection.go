@@ -85,25 +85,69 @@ func (m *ReflectionManager) Start(ctx context.Context) {
 // tick runs day, week and month serially for each user; a slow day pass delays
 // (never races) the week and month passes.
 func (m *ReflectionManager) tick() {
+	m.tickAt(time.Now().In(m.loc))
+}
+
+// tickAt admits an injected clock for tests. Besides the current day/week/month
+// candidates it replays historical day windows that are still pending/failed
+// with attempts < 3 (P1-31): /复盘 retry resets attempts but a key that already
+// left dayWindow's single "yesterday" candidate would otherwise never run again.
+func (m *ReflectionManager) tickAt(now time.Time) {
 	users, err := m.db.ListArchiveUsers()
 	if err != nil {
 		log.Printf("[reflection] list users: %v", err)
 		return
 	}
-	now := time.Now().In(m.loc)
+	today := now.Format("2006-01-02")
+	disabled, _ := m.db.DisabledAccountIDs()
 	for _, user := range users {
+		if disabled[user.AccountID] {
+			_ = m.db.IncrAccountCounter(today, user.AccountID, "background.disabled_skip", 1)
+			continue
+		}
+		seen := make(map[string]struct{}, 3)
 		for _, window := range []reflectionWindow{
 			m.dayWindow(now),
 			m.weekWindow(now),
 			m.monthWindow(now),
 		} {
+			seen[reflectionWindowID(window.kind, window.key)] = struct{}{}
 			if window.start.IsZero() || now.Before(window.dueAt) {
 				continue
 			}
 			m.runDue(user, window, now)
 			time.Sleep(50 * time.Millisecond)
 		}
+		keys, err := m.db.ListDueReflectionDayKeys(user.AccountID, user.UserID, now)
+		if err != nil {
+			log.Printf("[reflection] list due historical days failed for %s: %v", user.UserID, err)
+			continue
+		}
+		for _, key := range keys {
+			if _, ok := seen[reflectionWindowID("day", key)]; ok {
+				continue
+			}
+			window, ok := m.dayWindowByKey(key)
+			if !ok || now.Before(window.dueAt) {
+				continue
+			}
+			m.runDue(user, window, now)
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
+}
+
+func reflectionWindowID(kind, key string) string { return kind + "\x00" + key }
+
+// dayWindowByKey rebuilds a historical day window from its period key.
+// dueAt uses the same 03:00 rule as dayWindow (the day after the period ends).
+func (m *ReflectionManager) dayWindowByKey(key string) (reflectionWindow, bool) {
+	start, err := time.ParseInLocation("2006-01-02", key, m.loc)
+	if err != nil {
+		return reflectionWindow{}, false
+	}
+	end := start.AddDate(0, 0, 1)
+	return reflectionWindow{kind: "day", key: key, start: start, end: end, dueAt: end.Add(3 * time.Hour)}, true
 }
 
 func (m *ReflectionManager) dayWindow(now time.Time) reflectionWindow {
@@ -162,7 +206,8 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 
 func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionWindow, now time.Time) {
 	// 复盘 03:00 早于夜间生命周期 04:00。这里先自己推进一次，
-	// 避免“该 active 时还没人推进”导致当天事实永远进不了复盘。
+	// 使当天到期事件在快照读点（oxyz.go 的生活事实装配）之前可见；
+	// 复盘本身不读生活事件事实。
 	advanceZEventLifecycle(m.db, user.AccountID, user.UserID, now)
 	if window.kind == "day" {
 		pendingCutoff := now.Add(-signalHighlightRetention)
@@ -328,6 +373,15 @@ func reflectionStatusLabel(status string) string {
 	}
 }
 
+// reflectionRetryReceipt must describe what tickAt actually does: historical
+// day windows are replayed, and zero reset means nothing will be retried.
+func reflectionRetryReceipt(count int64) string {
+	if count == 0 {
+		return "没有失败中的复盘任务。"
+	}
+	return fmt.Sprintf("已重置 %d 条失败任务，下一轮复盘会自动重跑（含历史日窗）。", count)
+}
+
 func formatReflectionTranscript(lines []store.ArchiveHit) string {
 	var b strings.Builder
 	for _, line := range lines {
@@ -397,14 +451,16 @@ func (h *Handler) DefaultAgent() agent.Agent { return h.getDefaultAgent() }
 
 // handleReflectCommand serves /mem reflect status|retry.
 func (h *Handler) handleReflectCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "/mem reflect") && !strings.HasPrefix(trimmed, "/记忆 reflect") {
-		return false
+	// 单入口取参数：CutPrefix 前缀不匹配即 ok=false，
+	// 不像 TrimPrefix 那样原样返回整串（裸命令会被自己覆盖成 "/mem reflect"）。
+	rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "/mem reflect")
+	if !ok {
+		rest, ok = strings.CutPrefix(trimmed, "/记忆 reflect")
+		if !ok {
+			return false
+		}
 	}
-	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/mem reflect"))
-	if arg == "" {
-		arg = strings.TrimSpace(strings.TrimPrefix(trimmed, "/记忆 reflect"))
-	}
+	arg := strings.TrimSpace(rest)
 	userID := h.dataUser(msg.FromUserID)
 	reply := ""
 	switch strings.ToLower(arg) {
@@ -453,7 +509,7 @@ func (h *Handler) handleReflectCommand(ctx context.Context, client *ilink.Client
 			reply = "重置失败：" + err.Error()
 			break
 		}
-		reply = fmt.Sprintf("已重置 %d 条失败任务，下一轮复盘会自动重试。", count)
+		reply = reflectionRetryReceipt(count)
 	default:
 		reply = "用法：/复盘 查看状态；/复盘 retry 重置失败任务。"
 	}

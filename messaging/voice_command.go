@@ -104,7 +104,7 @@ func (h *Handler) replyVoices(ctx context.Context, client *ilink.Client, msg ili
 	}
 	lines = append(lines, "用法：/语音 云希 你好呀")
 	lines = append(lines, "语音会以能直接点开听的视频气泡发你；要原始音频文件就说“把音频文件发我”。")
-	_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n\n"), msg.ContextToken, clientID)
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 }
 
 func (h *Handler) sendLastVoiceFile(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID string) {
@@ -125,7 +125,7 @@ func (h *Handler) speakText(ctx context.Context, client *ilink.Client, msg ilink
 	text = cleanSpeechText(text)
 	if text == "" {
 		_ = SendTextReply(ctx, client, msg.FromUserID,
-			"想让谁说什么？\n\n用法：/语音 你好呀\n\n换声音：/语音 云希 你好呀\n\n看音色：/音色",
+			"想让谁说什么？\n\n用法：/语音 你好呀\n\n换声音：/语音 云希 你好呀\n\n看音色：/换声音",
 			msg.ContextToken, clientID)
 		return
 	}
@@ -191,12 +191,23 @@ func (h *Handler) singSong(ctx context.Context, client *ilink.Client, msg ilink.
 		_ = SendTextReply(ctx, client, msg.FromUserID, "歌词没写出来："+err.Error(), msg.ContextToken, clientID)
 		return
 	}
-	lyrics = cleanSpeechText(lyrics)
+	lyrics = prepareLyrics(lyrics)
 	if lyrics == "" {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "歌词是空的，再试一次？", msg.ContextToken, clientID)
 		return
 	}
 	h.speakText(ctx, client, msg, lyrics, "晓伊", clientID)
+}
+
+// prepareLyrics 把模型写出来的歌词收口成可以念给用户听的文本：
+// 先过唯一收口 modelOutboundText 剥掉内心戏标签，再清 Markdown。
+// 剥完为空时返回空串，由调用方给出「歌词是空的」提示，绝不把独白念出来。
+func prepareLyrics(raw string) string {
+	visible, thought, stripped := modelOutboundText(raw)
+	if stripped {
+		log.Printf("[voice] stripped inner monologue (%d rune) from lyrics", len([]rune(thought)))
+	}
+	return cleanSpeechText(visible)
 }
 
 func cleanSpeechText(s string) string {

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/vault"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 )
 
 func TestAccountProviderAndSecretIsolation(t *testing.T) {
@@ -20,7 +20,7 @@ func TestAccountProviderAndSecretIsolation(t *testing.T) {
 	if _, err := db.RegisterAccount("bot-b", "wx-b", "B", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	secretVault, err := vault.Open(t.TempDir())
+	secretVault, err := secrets.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

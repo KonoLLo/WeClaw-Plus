@@ -69,6 +69,9 @@ func TestChatSessionLifecycle(t *testing.T) {
 	if messages[0].Role != "user" || messages[1].Role != "assistant" {
 		t.Fatalf("message order broken: %+v", messages)
 	}
+	if messages[0].ID == 0 || messages[0].CreatedAt == 0 {
+		t.Fatalf("message identity missing: %+v", messages[0])
+	}
 
 	suffix := first.ID[len(first.ID)-6:]
 	hit, found, err := db.FindChatSession(1, "account:1/user:u1", suffix)

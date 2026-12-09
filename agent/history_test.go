@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -46,12 +47,44 @@ func TestHTTPAgentSnapshotAndRestoreHistory(t *testing.T) {
 
 func TestHTTPAgentRestoreHistoryTrims(t *testing.T) {
 	a := newHistoryTestAgent()
+	a.maxHistory = 15 // P1-27：与现网 config 同值，期望写字面量（cap=30）
 	messages := make([]ChatMessage, 0, 100)
 	for i := 0; i < 100; i++ {
 		messages = append(messages, ChatMessage{Role: "user", Content: "m"})
 	}
 	a.RestoreHistory("u1", messages)
-	if len(a.SnapshotHistory("u1")) > a.maxHistory*2 {
-		t.Fatal("restore must respect maxHistory")
+	if got := len(a.SnapshotHistory("u1")); got != 30 {
+		t.Fatalf("kept = %d, want 30（max_history=15 ⇒ cap=30）", got)
+	}
+	kept, fetched, cap, maxHistory := a.HistoryStats("u1")
+	if kept != 30 || fetched != 100 || cap != 30 || maxHistory != 15 {
+		t.Fatalf("HistoryStats = (%d,%d,%d,%d), want (30,100,30,15)", kept, fetched, cap, maxHistory)
+	}
+}
+
+// P1-27：打点必须把“抓到的”与“实际留下的”成对写出一行；摘掉该行 ⇒ 本针红。
+func TestHTTPAgentRestoreHistoryLogsFetchedAndKept(t *testing.T) {
+	buf := captureAgentLog13H(t)
+	a := newHistoryTestAgent()
+	a.maxHistory = 15
+	messages := make([]ChatMessage, 0, 100)
+	for i := 0; i < 100; i++ {
+		messages = append(messages, ChatMessage{Role: "user", Content: "m"})
+	}
+	a.RestoreHistory("account:1/user:u-p127", messages)
+	line := ""
+	for _, candidate := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(candidate, "[session] restore_keep") {
+			line = candidate
+			break
+		}
+	}
+	if line == "" {
+		t.Fatalf("缺 restore_keep 打点行：%s", buf.String())
+	}
+	for _, want := range []string{"kept=30", "fetched=100", "cap=30", "max_history=15", "conversation=account:1/user:u-p127"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("打点缺字段 %q：%s", want, line)
+		}
 	}
 }

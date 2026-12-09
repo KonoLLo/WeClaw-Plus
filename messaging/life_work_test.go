@@ -154,7 +154,7 @@ func TestLifePickDramaSkipsWorkFactWhenMissed(t *testing.T) {
 func TestLifeWorkHelpers(t *testing.T) {
 	job := store.LifeJob{StartMin: 9 * 60, EndMin: 18 * 60, WorkDays: "1,3,5"}
 	monday := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
-	if !lifeJobWorksOn(job, monday) {
+	if !job.WorksOn(monday) {
 		t.Fatal("Monday should be a work day")
 	}
 	if got := lifeWorkShiftText(job); !strings.Contains(got, "白班") || !strings.Contains(got, "18:00") {

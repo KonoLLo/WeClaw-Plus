@@ -9,7 +9,9 @@ import (
 	"testing"
 )
 
-func TestHTTPAgentSendsMaxTokensAndMarksTruncation(t *testing.T) {
+// 行为变更（批6 针B）：截断提示只进日志，不进用户可见正文（体验底线 §1「零提示」）。
+// 原断言是"必须包含已截断"，现按新契约反转——测试保留并改写，不是删除。
+func TestHTTPAgentSendsMaxTokensAndSuppressesTruncationNotice(t *testing.T) {
 	var received float64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -27,8 +29,11 @@ func TestHTTPAgentSendsMaxTokensAndMarksTruncation(t *testing.T) {
 	if received != 1234 {
 		t.Fatalf("max_tokens = %.0f, want 1234", received)
 	}
-	if !strings.Contains(reply, "已截断") {
-		t.Fatalf("truncation notice missing: %q", reply)
+	if strings.Contains(reply, "已截断") || strings.Contains(reply, "输出达到上限") {
+		t.Fatalf("截断提示进了用户可见正文: %q", reply)
+	}
+	if reply != "部分输出" {
+		t.Fatalf("reply = %q, want 部分输出", reply)
 	}
 }
 

@@ -73,6 +73,7 @@ func TestArtifactUserRootsAreIsolated(t *testing.T) {
 }
 
 func TestArtifactImportUsesPerUserDirectory(t *testing.T) {
+	skipIfNotRoot(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)

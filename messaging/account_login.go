@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"strings"
 	"time"
@@ -58,7 +59,7 @@ func (h *Handler) startAccountLogin(ctx context.Context, client *ilink.Client, m
 	}
 	state, err := h.reserveAccountLogin(ctx, *callbacks)
 	if err != nil {
-		_ = SendTextReply(ctx, client, msg.FromUserID, err.Error()+"；/accounts cancel 可取消。", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, err.Error()+"；/账号 cancel 可取消。", msg.ContextToken, clientID)
 		return
 	}
 
@@ -67,9 +68,9 @@ func (h *Handler) startAccountLogin(ctx context.Context, client *ilink.Client, m
 			log.Printf("[accounts] send QR image failed: %v", err)
 		}
 	}
-	_ = SendTextReply(ctx, client, msg.FromUserID, "请用需要添加的微信扫描二维码并在手机确认。5 分钟内有效；/accounts cancel 可取消。", msg.ContextToken, clientID)
+	_ = SendTextReply(ctx, client, msg.FromUserID, "请用需要添加的微信扫描二维码并在手机确认。5 分钟内有效；/账号 cancel 可取消。", msg.ContextToken, clientID)
 
-	go func() {
+	safego.SafeGo("account_login:startAccountLogin:Lock", func() {
 		defer func() {
 			h.loginMu.Lock()
 			if h.accountLogin == state {
@@ -92,9 +93,9 @@ func (h *Handler) startAccountLogin(ctx context.Context, client *ilink.Client, m
 			_ = SendTextReply(context.Background(), client, msg.FromUserID, "扫码成功但启动账号失败："+err.Error(), msg.ContextToken, clientID)
 			return
 		}
-		text := fmt.Sprintf("新账号已绑定并启动，编号 %d。\n\n新账号默认关闭生图、生视频和 Vibe；请让账号主人发送 /setup 配置自己的服务商和密钥。管理员可用 /accounts feature %d all on 开启全部功能。", accountID, accountID)
+		text := fmt.Sprintf("新账号已绑定并启动，编号 %d。\n\n新账号默认关闭生图、生视频和 Vibe；请让账号主人发送 /setup 配置自己的服务商和密钥。管理员可用 /账号 feature %d all on 开启全部功能。", accountID, accountID)
 		_ = SendTextReply(context.Background(), client, msg.FromUserID, text, msg.ContextToken, clientID)
-	}()
+	})
 }
 
 func (h *Handler) cancelAccountLogin(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID string) {

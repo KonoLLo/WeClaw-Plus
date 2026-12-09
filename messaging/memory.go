@@ -156,6 +156,18 @@ func (s *MemoryStore) Add(userID, text string) (MemoryEntry, error) {
 	return saved[len(saved)-1], nil
 }
 
+// normalizeMemoryBasis is the single write-side whitelist for all memory
+// producers (live learn and reflection). Unknown values fall back to explicit,
+// matching the historical default rather than inventing a new tier.
+func normalizeMemoryBasis(raw string) string {
+	switch basis := strings.ToLower(strings.TrimSpace(raw)); basis {
+	case "explicit", "behavior", "inferred", memoryAssistantOnlyBasis:
+		return basis
+	default:
+		return "explicit"
+	}
+}
+
 // UpsertAuto stores a fact learned from chat. Auto entries are deduplicated,
 // may update older auto entries, and are evicted before entries the user saved
 // explicitly with /记住.
@@ -180,10 +192,7 @@ func (s *MemoryStore) UpsertAuto(userID string, fact MemoryLearnedFact) (MemoryE
 	if confidence <= 0 {
 		confidence = 0.6
 	}
-	basis := strings.ToLower(strings.TrimSpace(fact.Basis))
-	if basis != "explicit" && basis != "behavior" && basis != "inferred" && basis != memoryAssistantOnlyBasis {
-		basis = "explicit"
-	}
+	basis := normalizeMemoryBasis(fact.Basis)
 	occurrences := fact.Occurrences
 	if occurrences <= 0 {
 		occurrences = 1
@@ -816,33 +825,32 @@ func formatMemoryList(entries []MemoryEntry, page int) string {
 		}
 	}
 
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "我记住的事（共 %d 条，第 %d/%d 页，按最新优先）：\n\n", total, page, totalPages)
+	title := fmt.Sprintf("我记住的事（共 %d 条，第 %d/%d 页，按最新优先）：", total, page, totalPages)
+	lines := make([]string, 0, end-start+4)
 	if hasAuto {
-		sb.WriteString("[偏好]/[事实]/[事件] 是我从聊天里记下的；[手动] 是你让我记住的。都可以随时 /忘记 删除。\n\n")
+		lines = append(lines, "[偏好]/[事实]/[事件] 是我从聊天里记下的；[手动] 是你让我记住的。都可以随时 /忘记 删除。")
 	}
 	for i := end - 1; i >= start; i-- {
 		marker := "[手动] "
 		if entries[i].Source == memorySourceAuto {
 			marker = "[" + memoryLayerLabel(entries[i]) + "] "
 		}
-		fmt.Fprintf(&sb, "%d. %s%s\n\n", entries[i].ID, marker, entries[i].Text)
+		lines = append(lines, fmt.Sprintf("%d. %s%s", entries[i].ID, marker, entries[i].Text))
 	}
 	if totalPages > 1 {
-		fmt.Fprintf(&sb, "翻页：/记忆 <页码>（1-%d）\n\n", totalPages)
+		lines = append(lines, fmt.Sprintf("翻页：/记忆 <页码>（1-%d）", totalPages))
 	}
-	sb.WriteString("删除：/忘记 <编号或关键词>")
-	return strings.TrimSpace(sb.String())
+	lines = append(lines, "删除：/忘记 <编号或关键词>")
+	return formatCommandOutput(title, lines)
 }
 
 func formatMemoryMatches(matches []MemoryEntry) string {
-	var sb strings.Builder
-	sb.WriteString("匹配到多条，用编号删除：\n\n")
+	lines := make([]string, 0, len(matches)+1)
 	for _, e := range matches {
-		fmt.Fprintf(&sb, "%d. %s\n\n", e.ID, e.Text)
+		lines = append(lines, fmt.Sprintf("%d. %s", e.ID, e.Text))
 	}
-	sb.WriteString("例如：/忘记 " + strconv.FormatInt(matches[0].ID, 10))
-	return strings.TrimSpace(sb.String())
+	lines = append(lines, "例如：/忘记 "+strconv.FormatInt(matches[0].ID, 10))
+	return formatCommandOutput("匹配到多条，用编号删除：", lines)
 }
 
 func formatMemoryPrompt(entries []MemoryEntry, query string) (string, []int64) {

@@ -53,7 +53,7 @@ func (h *Handler) handleAccountsCommand(ctx context.Context, client *ilink.Clien
 	}
 	if fields[1] == "show" || fields[1] == "features" {
 		if len(fields) != 3 {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/accounts show <账号编号>", msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/账号 show <账号编号>", msg.ContextToken, clientID)
 			return true
 		}
 		h.sendAccountFeatures(ctx, client, msg, db, fields[2], clientID)
@@ -61,13 +61,13 @@ func (h *Handler) handleAccountsCommand(ctx context.Context, client *ilink.Clien
 	}
 	if fields[1] == "feature" {
 		if len(fields) != 5 {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/accounts feature <账号编号> <image|video|vibe|all> <on|off>", msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/账号 feature <账号编号> <image|video|vibe|all> <on|off>", msg.ContextToken, clientID)
 			return true
 		}
 		h.setAccountFeature(ctx, client, msg, db, fields[2], fields[3], fields[4], clientID)
 		return true
 	}
-	_ = SendTextReply(ctx, client, msg.FromUserID, "账号管理：\n/accounts add - 扫码添加新账号\n/accounts cancel - 取消扫码\n/accounts list\n/accounts show <编号>\n/accounts feature <编号> <image|video|vibe|all> <on|off>", msg.ContextToken, clientID)
+	_ = SendTextReply(ctx, client, msg.FromUserID, "账号管理：\n/账号 add - 扫码添加新账号\n/账号 cancel - 取消扫码\n/账号 list\n/账号 show <编号>\n/账号 feature <编号> <image|video|vibe|all> <on|off>", msg.ContextToken, clientID)
 	return true
 }
 
@@ -90,12 +90,15 @@ func (h *Handler) sendAccountList(ctx context.Context, client *ilink.Client, msg
 		if account.IsAdmin {
 			role = "管理员"
 		}
-		settings, _ := db.GetAccountSettings(account.ID)
+		settings, err := db.GetAccountSettings(account.ID)
+		if err != nil {
+			log.Printf("[accounts] 读取账号设置失败（账号 %d），显示为未开启：%v", account.ID, err)
+		}
 		features := []string{}
 		for _, item := range []struct {
 			name    string
 			enabled bool
-		}{{"生图", settings.ImageEnabled}, {"生视频", settings.VideoEnabled}, {"Vibe", settings.VibeEnabled}} {
+		}{{"生图", settings.ImageEnabled}, {"生视频", settings.VideoEnabled}, {"Vibe", settings.VibeEnabled}, {"服务器命令", settings.ShellEnabled}} {
 			if item.enabled || account.IsAdmin {
 				features = append(features, item.name)
 			}
@@ -116,11 +119,8 @@ func (h *Handler) sendAccountList(ctx context.Context, client *ilink.Client, msg
 	var b strings.Builder
 	b.WriteString("## 账号")
 	appendSection := func(title string, lines []string) {
-		b.WriteString("\n\n## ")
-		b.WriteString(title)
-		b.WriteString("\n\n```text\n")
-		b.WriteString(strings.Join(lines, "\n"))
-		b.WriteString("\n```")
+		b.WriteString("\n\n")
+		b.WriteString(formatCommandOutput(title, lines))
 	}
 	appendSection("二级命令", commandLines)
 	appendSection("账号列表", accountLines)
@@ -154,8 +154,8 @@ func (h *Handler) sendAccountFeatures(ctx context.Context, client *ilink.Client,
 	if account.IsAdmin {
 		role = "管理员（始终拥有全部功能）"
 	}
-	text := fmt.Sprintf("账号 %d · %s\n生图：%s\n生视频：%s\nVibe：%s", id, role,
-		state(settings.ImageEnabled), state(settings.VideoEnabled), state(settings.VibeEnabled))
+	text := fmt.Sprintf("账号 %d · %s\n生图：%s\n生视频：%s\nVibe：%s\n服务器命令：%s", id, role,
+		state(settings.ImageEnabled), state(settings.VideoEnabled), state(settings.VibeEnabled), state(settings.ShellEnabled))
 	_ = SendTextReply(ctx, client, msg.FromUserID, text, msg.ContextToken, clientID)
 }
 
@@ -196,10 +196,27 @@ func (h *Handler) setAccountFeature(ctx context.Context, client *ilink.Client, m
 		settings.VideoEnabled = enabled
 	case "vibe", "项目":
 		settings.VibeEnabled = enabled
+	case "shell", "服务器命令":
+		if err := db.SetAccountShellSwitch(id, &enabled); err != nil {
+			_ = SendTextReply(ctx, client, msg.FromUserID, "保存功能权限失败："+err.Error(), msg.ContextToken, clientID)
+			return
+		}
+		_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("已更新账号 %d 的 shell 权限。", id), msg.ContextToken, clientID)
+		return
 	case "all", "全部":
 		settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled = enabled, enabled, enabled
+		if err := db.SetAccountFeatures(id, settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled); err != nil {
+			_ = SendTextReply(ctx, client, msg.FromUserID, "保存功能权限失败："+err.Error(), msg.ContextToken, clientID)
+			return
+		}
+		if err := db.SetAccountShellSwitch(id, &enabled); err != nil {
+			_ = SendTextReply(ctx, client, msg.FromUserID, "保存功能权限失败："+err.Error(), msg.ContextToken, clientID)
+			return
+		}
+		_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("已更新账号 %d 的全部权限。", id), msg.ContextToken, clientID)
+		return
 	default:
-		_ = SendTextReply(ctx, client, msg.FromUserID, "功能只能是 image、video、vibe 或 all。", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, "功能只能是 image、video、vibe、shell 或 all。", msg.ContextToken, clientID)
 		return
 	}
 	if err := db.SetAccountFeatures(id, settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled); err != nil {

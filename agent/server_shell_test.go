@@ -21,6 +21,7 @@ func removeDirCommand(dir string) string {
 }
 
 func TestServerShellRunsCommand(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	sh := NewServerShell(0, 0)
 	command := `printf hello`
 	if runtime.GOOS == "windows" {
@@ -112,6 +113,7 @@ func TestServerShellStagesCleanupCommandForConfirmation(t *testing.T) {
 }
 
 func TestServerShellRunsConfirmedCommand(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	sh := NewServerShell(0, 0)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "cache.txt")
@@ -218,6 +220,7 @@ func TestServerShellAllowsStatusOfProtectedService(t *testing.T) {
 }
 
 func TestServerShellTimeout(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	sh := &ServerShell{Timeout: 300 * time.Millisecond, MaxOutputBytes: 1024}
 	command := "sleep 3"
 	if runtime.GOOS == "windows" {
@@ -256,6 +259,7 @@ func TestServerShellQuotaGateRejectsBeforeStartingProcess(t *testing.T) {
 }
 
 func TestServerShellQuotaGateReportsPostExecutionExceeded(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	marker := filepath.Join(t.TempDir(), "marker.txt")
 	command := `printf created > "` + marker + `"`
 	if runtime.GOOS == "windows" {
@@ -283,6 +287,7 @@ func TestServerShellQuotaGateReportsPostExecutionExceeded(t *testing.T) {
 }
 
 func TestServerShellQuotaGateAllowsNormalCommand(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	calls := 0
 	sh := NewServerShell(0, 0)
 	sh.QuotaChecker = func(string) error {

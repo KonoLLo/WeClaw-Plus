@@ -132,7 +132,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	if err != nil {
 		log.Printf("[handler] failed to download file from %s: %v", msg.FromUserID, err)
 		if ack {
-			_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "文件没接住，再发一次试试？"), msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "文件没接住，再发一次试试？"), msg.ContextToken, clientID)
 		}
 		return
 	}
@@ -175,7 +175,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	if err != nil {
 		log.Printf("[handler] failed to save incoming file: %v", err)
 		if ack {
-			_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "文件没存下来，再发一次试试？"), msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "文件没存下来，再发一次试试？"), msg.ContextToken, clientID)
 		}
 		return
 	}
@@ -253,7 +253,7 @@ func (h *Handler) handleIncomingFile(ctx context.Context, client *ilink.Client, 
 	default:
 		reply = fmt.Sprintf("收到《%s》（%s），已经存到服务器。这类文件我读不了正文；如果是代码或文本，另存为 txt 或代码文件再发一次。", displayName, formatIncomingSize(len(data)))
 	}
-	reply = h.personaWrap(ctx, reply)
+	reply = h.personaWrap(ctx, msg.FromUserID, reply)
 	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 		log.Printf("[handler] failed to send file ack to %s: %v", msg.FromUserID, err)
 	}

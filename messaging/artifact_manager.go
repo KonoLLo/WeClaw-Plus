@@ -338,8 +338,10 @@ func (h *Handler) handleArtifactsCommand(ctx context.Context, client *ilink.Clie
 		for _, item := range items {
 			lines = append(lines, fmt.Sprintf("%s · %s · %s", shortTaskID(item.ID), item.CreatedAt.Format("01-02 15:04"), artifactDisplayName(item.Name)))
 		}
-		lines = append(lines, "重发：/artifacts <编号>", "清理过期记录：/artifacts clean")
-		_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+		if h.AccountPolicy().Admin {
+			lines = append(lines, "重发：/文件 产物 <编号>", "清理过期记录：/文件 产物 clean")
+		}
+		_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 		return true
 	}
 	artifact, ok, err := h.artifacts.Resolve(userID, arg)

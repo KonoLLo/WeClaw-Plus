@@ -102,7 +102,7 @@ func (h *Handler) handleVideoRequest(ctx context.Context, client *ilink.Client, 
 	if err := deliverTaskResult(ctx, h.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
 		MediaURL: url,
 		Text:     fmt.Sprintf("%s · %s · %s · %.0fs", h.videoGen.Model(), size, prompt, time.Since(start).Seconds()),
-	}); err != nil {
+	}, h.countOutbound); err != nil {
 		log.Printf("[video] result delivery failed for %s: %v", msg.FromUserID, err)
 	}
 }

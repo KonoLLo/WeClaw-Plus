@@ -106,11 +106,11 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.3" -o weclaw .
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.0" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
-> 只写 `go build -o weclaw .` 时版本显示 `dev`，功能不受影响。
+> 只写 `go build -o weclaw ./cmd` 时版本显示 `dev`，功能不受影响。
 
 ### 进程命令与日志
 
@@ -762,7 +762,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.3" -o weclaw .
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.0" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 

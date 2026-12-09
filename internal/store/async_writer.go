@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ func newAsyncWriter(db *DB) *AsyncWriter {
 		quit:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
-	go w.run()
+	safego.SafeGoLoop("async_writer:newAsyncWriter:run", func() { w.run() })
 	return w
 }
 

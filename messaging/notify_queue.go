@@ -23,6 +23,14 @@ const (
 	notificationRetention           = 7 * 24 * time.Hour
 	maxNotificationsPerBotRecipient = 1000
 	maxNotificationQueueLineBytes   = 1 << 20
+
+	// notifyBacklogMarkerThreshold 决定补发通知的头部要不要带"（积压 Nh）"。
+	// 为什么是 1 小时：排空只在有真实入站回合时触发（handler.go 的
+	// HandleMessage / handleMergedMessages 两条真人回合路径），一轮正常对话
+	// 里的延迟通常在几秒到几十秒量级，标成"积压"只会制造噪音；超过 1 小时
+	// 基本可以断定这条通知是"上一段对话留下的旧事"，用户需要知道它不是刚发生
+	// 的。阈值只影响标记出不出现，不影响时间戳本身（时间戳永远用产生时刻）。
+	notifyBacklogMarkerThreshold = time.Hour
 )
 
 var (
@@ -181,7 +189,20 @@ func FlushPendingNotifications(ctx context.Context, client *ilink.Client, toUser
 	for _, item := range snapshot {
 		text := item.Text
 		if !strings.Contains(text, "补发通知") {
-			text = fmt.Sprintf("补发通知 %s\n%s", time.Now().Format("01-02 15:04:05"), text)
+			// 头部时间必须是这条通知的"产生时刻"（item.Time），不是排空时刻：
+			// 用排空时刻会把一条积压数小时的通知标成"刚刚"，用户无法判断它是
+			// 旧事，跨日积压还会显示成今天。
+			createdAt, parseErr := time.Parse(time.RFC3339, item.Time)
+			now := time.Now()
+			if parseErr != nil {
+				log.Printf("[notify_queue] bad item.Time %q for %s: %v", item.Time, toUserID, parseErr)
+				createdAt = now
+			}
+			header := fmt.Sprintf("补发通知 %s", createdAt.Format("01-02 15:04:05"))
+			if backlog := now.Sub(createdAt); backlog >= notifyBacklogMarkerThreshold {
+				header += fmt.Sprintf("（积压 %dh）", int(backlog/time.Hour))
+			}
+			text = header + "\n" + text
 		}
 		if err := SendTextReply(ctx, client, toUserID, text, contextToken, ""); err != nil {
 			log.Printf("[notify_queue] flush failed for %s: %v", toUserID, err)

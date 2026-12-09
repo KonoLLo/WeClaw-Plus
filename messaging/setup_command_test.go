@@ -9,11 +9,11 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 )
 
-func newSetupStore(t *testing.T) (*store.DB, *vault.Vault) {
+func newSetupStore(t *testing.T) (*store.DB, *secrets.Vault) {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "weclaw.db"))
@@ -21,7 +21,7 @@ func newSetupStore(t *testing.T) (*store.DB, *vault.Vault) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	secretVault, err := vault.Open(dir)
+	secretVault, err := secrets.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

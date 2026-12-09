@@ -66,7 +66,9 @@ type ServerShell struct {
 	AllowPrivileged  bool
 	SandboxMode      string // auto|required|off; empty means off for chat shells
 	PrivilegeChecker func() bool
-	QuotaChecker     func(userID string) error
+	// CapabilityChecker 是 P1-13 的账号级开关：false ⇒ 一切命令显式拒绝（回执可见，不静默）。
+	CapabilityChecker func() bool
+	QuotaChecker      func(userID string) error
 	// OnDestructive is advisory: called after a command removes an unusually
 	// large number of workspace files. It never blocks the command.
 	OnDestructive func(count int, bytes int64, sample []string)
@@ -141,6 +143,17 @@ func NewServerShell(timeoutSeconds, maxOutputKB int, shellUser ...string) *Serve
 	return s
 }
 
+// refuseWhenCapabilityOff 把账号开关的"关"交付成可见回执：
+// 工具还在，但任何命令都拿到这条明确拒绝，不会静默消失。
+// 模型可见句不带运维指令（她可能原样转述给普通用户）；开启方法只进后台日志。
+func (s *ServerShell) refuseWhenCapabilityOff() error {
+	if s == nil || s.CapabilityChecker == nil || s.CapabilityChecker() {
+		return nil
+	}
+	log.Printf("[shell] command refused: server_shell capability disabled for this account (admin: accounts feature <账号> shell on)")
+	return fmt.Errorf("该账号未开启服务器命令能力（server_shell），当前不可执行命令")
+}
+
 func (s *ServerShell) canRunPrivileged() bool {
 	if s == nil {
 		return false
@@ -198,6 +211,12 @@ var confirmShellPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)>\s*/(etc|boot|root|usr|var|opt)/`),
 	regexp.MustCompile(`(?i)\bgit\s+(clean\b|reset\s+--hard\b|checkout\s+--\s|restore\s+--)`),
 	regexp.MustCompile(`(?i)\bdd\b[^|;]*\bof=\S`),
+	// 内联代码解释器可把删除/写入藏在字符串里，正则黑名单看不见载荷；
+	// 与 rm/systemctl 一样先交给 owner 确认，不凭模型一句话执行。
+	regexp.MustCompile(`(?i)\bpython(?:[23](?:\.\d+)?)?\s+(?:-[A-Za-z]+\s+)*-c\b`),
+	regexp.MustCompile(`(?i)\b(perl|ruby|node|lua)\s+(?:-[A-Za-z]+\s+)*-e\b`),
+	regexp.MustCompile(`(?i)\bphp\s+(?:-[A-Za-z]+\s+)*-r\b`),
+	regexp.MustCompile(`(?i)\b(bash|sh|zsh|dash|ksh)\s+(?:-[A-Za-z]+\s+)*-[a-z]*c[a-z]*\b`),
 }
 
 // protectedShellPaths and protectedShellServices guard the game server, the
@@ -524,6 +543,9 @@ func (s *ServerShell) RunFor(ctx context.Context, conversationID, command string
 	if command == "" {
 		return "", fmt.Errorf("命令为空")
 	}
+	if err := s.refuseWhenCapabilityOff(); err != nil {
+		return "", err
+	}
 	if _, _, err := parsePrivilegedShellCommand(command); err != nil {
 		return "", err
 	}
@@ -565,6 +587,9 @@ func (s *ServerShell) RunConfirmed(ctx context.Context, command string, conversa
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return "", fmt.Errorf("命令为空")
+	}
+	if err := s.refuseWhenCapabilityOff(); err != nil {
+		return "", err
 	}
 	if _, _, err := parsePrivilegedShellCommand(command); err != nil {
 		return "", err

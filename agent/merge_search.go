@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"strings"
 	"sync"
@@ -52,14 +53,33 @@ func (s *MergeSearch) Search(ctx context.Context, query string) (string, []Searc
 
 	var wg sync.WaitGroup
 	ch := make(chan mergeOutcome, 2)
+	// 批 B3-b：投递必须**在 defer 里**。旧形状是 body 里 `ch <- …` ＋ `defer wg.Done()`，
+	// 一旦某路 panic，wg 照样放行、`close(ch)` 照样执行，但这一路的 outcome **根本没投**＝
+	// 在下面 switch 里以「零值＋err==nil」的身份被读成"成功了但答案为空"⇒ 静默丢一路搜索结果。
 	run := func(fromPrimary bool, s Searcher) {
 		defer wg.Done()
+		delivered := false
+		defer func() {
+			if delivered {
+				return
+			}
+			r := recover()
+			reason := "提前返回"
+			if r != nil {
+				reason = fmt.Sprintf("panic: %v", r)
+			}
+			ch <- mergeOutcome{fromPrimary: fromPrimary, err: fmt.Errorf("合并搜索的这一路中断（%s）", reason)}
+			if r != nil {
+				panic(r) // 保留原语义：panic 仍交给 safego 记一行 [panic-guard]
+			}
+		}()
 		answer, results, err := s.Search(ctx, query)
+		delivered = true
 		ch <- mergeOutcome{fromPrimary: fromPrimary, answer: answer, results: results, err: err}
 	}
 	wg.Add(2)
-	go run(true, s.primary)
-	go run(false, s.secondary)
+	safego.SafeGo("merge_search:Search:run", func() { run(true, s.primary) })
+	safego.SafeGo("merge_search:Search:run+2", func() { run(false, s.secondary) })
 	wg.Wait()
 	close(ch)
 

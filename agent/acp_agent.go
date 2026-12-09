@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"log"
 	"os"
@@ -300,7 +301,7 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 	a.started = true
 
 	// Start reading loop
-	go a.readLoop()
+	safego.SafeGo("acp_agent:Start:readLoop", func() { a.readLoop() })
 
 	// Release lock before calling initialize — call() needs a.mu to write to stdin
 	a.mu.Unlock()
@@ -451,6 +452,13 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 		return "", fmt.Errorf("系统繁忙，请稍后重试：%w", err)
 	}
 	defer release()
+	// 与本包 HTTP 一侧同源的等待上限：调用方没给 deadline 时兜一个，
+	// 免得子进程不再回包时整轮对话无限挂住（不新造魔数）。
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	if !a.started {
 		if err := a.Start(ctx); err != nil {
 			return "", err
@@ -500,7 +508,23 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 		err    error
 	}
 	promptDone := make(chan promptDoneMsg, 1)
-	go func() {
+	safego.SafeGo("acp_agent:ChatWithAttachmentsAndProgress", func() {
+		// 外层 for-select 只认 promptDone／ctx；这一路崩了必须补投，否则整轮静默挂住。
+		delivered := false
+		defer func() {
+			if delivered {
+				return
+			}
+			rec := recover()
+			reason := "提前返回"
+			if rec != nil {
+				reason = fmt.Sprintf("panic: %v", rec)
+			}
+			promptDone <- promptDoneMsg{err: fmt.Errorf("本轮 prompt 中断（%s）", reason)}
+			if rec != nil {
+				panic(rec)
+			}
+		}()
 		result, err := a.rpc(ctx, "session/prompt", promptParams{
 			SessionID: sessionID,
 			Prompt:    buildPromptEntries(message, attachments),
@@ -508,8 +532,9 @@ func (a *ACPAgent) ChatWithAttachmentsAndProgress(ctx context.Context, conversat
 		if result != nil {
 			log.Printf("[acp] prompt result (session=%s): %s", sessionID, string(result))
 		}
+		delivered = true
 		promptDone <- promptDoneMsg{result: result, err: err}
-	}()
+	})
 
 	// Collect text chunks from notifications
 	var textParts []string
@@ -765,7 +790,26 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 	}()
 
 	// Start turn (call returns quickly with turn info, actual content comes via events)
-	go func() {
+	safego.SafeGo("acp_agent:chatCodexAppServer", func() {
+		// 与外层「等 turnCh」的约定相同：这一路崩了必须交一条 error 事件，否则整轮静默挂住。
+		delivered := false
+		defer func() {
+			if delivered {
+				return
+			}
+			rec := recover()
+			reason := "提前返回"
+			if rec != nil {
+				reason = fmt.Sprintf("panic: %v", rec)
+			}
+			select {
+			case turnCh <- &codexTurnEvent{Kind: "error", Text: "本轮 turn 中断（" + reason + "）"}:
+			case <-ctx.Done():
+			}
+			if rec != nil {
+				panic(rec)
+			}
+		}()
 		_, err := a.rpc(ctx, "turn/start", codexTurnStartParams{
 			ThreadID:       threadID,
 			ApprovalPolicy: "on-request",
@@ -780,7 +824,8 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 			case <-ctx.Done():
 			}
 		}
-	}()
+		delivered = true
+	})
 
 	// Collect text from events until turn/completed
 	var textParts []string
@@ -894,6 +939,17 @@ func (a *ACPAgent) call(ctx context.Context, method string, params interface{}) 
 // readLoop reads NDJSON lines from stdout and dispatches to pending requests or notification channels.
 func (a *ACPAgent) readLoop() {
 	defer func() {
+		// 子进程死／本循环 panic 后不再有人派发响应：把错误交给**所有**在途 rpc，
+		// 否则它们只能干等 ctx 超时（每个 ch 都是 cap 1，非阻塞投递即可）。
+		a.pendingMu.Lock()
+		for id, ch := range a.pending {
+			rid := id
+			select {
+			case ch <- &rpcResponse{ID: &rid, Error: &rpcError{Code: -32000, Message: "ACP 读循环已退出"}}:
+			default:
+			}
+		}
+		a.pendingMu.Unlock()
 		a.waitOnce.Do(func() { _ = a.cmd.Wait() })
 		a.mu.Lock()
 		a.started = false

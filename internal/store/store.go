@@ -233,7 +233,21 @@ func migrate(conn *sql.DB) error {
 		return err
 	}
 	if exists && version == currentSchemaVersion {
+		// P2-8：纯结构补齐（ADD COLUMN）必须先于回填；P0-10 只提前了 override 四列，其余同族列在此统一补。
+		if err := ensureSchemaColumns(conn); err != nil {
+			return err
+		}
+		// P0-10：补三态列必须发生在版本早退之前，否则"升到 9 的老库"永远缺列。
+		if err := migrateCapabilityOverrides(conn); err != nil {
+			return err
+		}
 		if err := ensureCompanionSchema(conn); err != nil {
+			return err
+		}
+		if err := ensureObservabilitySchema(conn); err != nil {
+			return err
+		}
+		if err := ensureLifeGoalsSchema(conn); err != nil {
 			return err
 		}
 		return ensureArtifactPathUniqueness(conn)
@@ -356,6 +370,10 @@ func migrate(conn *sql.DB) error {
 			image_enabled INTEGER NOT NULL DEFAULT 0 CHECK (image_enabled IN (0, 1)),
 			video_enabled INTEGER NOT NULL DEFAULT 0 CHECK (video_enabled IN (0, 1)),
 			vibe_enabled INTEGER NOT NULL DEFAULT 0 CHECK (vibe_enabled IN (0, 1)),
+			image_override INTEGER CHECK (image_override IN (0, 1)),
+			video_override INTEGER CHECK (video_override IN (0, 1)),
+			vibe_override INTEGER CHECK (vibe_override IN (0, 1)),
+			shell_override INTEGER CHECK (shell_override IN (0, 1)),
 			persona TEXT NOT NULL DEFAULT '',
 			persona_set INTEGER NOT NULL DEFAULT 0 CHECK (persona_set IN (0, 1)),
 			updated_at INTEGER NOT NULL
@@ -409,10 +427,24 @@ func migrate(conn *sql.DB) error {
 			return fmt.Errorf("初始化数据库结构失败：%w", err)
 		}
 	}
+	// P2-8：结构补齐先于 registry，R4 回填依赖这里的 account_id 已存在。
+	if err := ensureSchemaColumns(conn); err != nil {
+		return err
+	}
 	if err := migrateAccountRegistry(conn); err != nil {
 		return err
 	}
+	// 放在 registry 之后：:613 的默认账号旧列回填要先落，再按身份默认换算三态列。
+	if err := migrateCapabilityOverrides(conn); err != nil {
+		return err
+	}
 	if err := ensureCompanionSchema(conn); err != nil {
+		return err
+	}
+	if err := ensureObservabilitySchema(conn); err != nil {
+		return err
+	}
+	if err := ensureLifeGoalsSchema(conn); err != nil {
 		return err
 	}
 	return ensureArtifactPathUniqueness(conn)
@@ -520,14 +552,7 @@ func migrateAccountRegistry(conn *sql.DB) error {
 		}
 	}
 
-	for _, table := range []string{"memory_entries", "kb_documents", "tasks", "checkpoints", "artifacts", "usage_events"} {
-		if hasColumn(tx, table, "account_id") {
-			continue
-		}
-		if _, err := tx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1`, table)); err != nil {
-			return fmt.Errorf("为 %s 添加账号字段失败：%w", table, err)
-		}
-	}
+	// account_id 六表补列已前移到 ensureSchemaColumns（P2-8）；此层只保留 R3 索引重建与 R4 回填。
 	if !hasColumn(tx, "kb_chunks_fts", "account_id") {
 		if _, err := tx.Exec(`CREATE VIRTUAL TABLE kb_chunks_fts_v4 USING fts5(
 			account_id UNINDEXED, user_id UNINDEXED, document_id UNINDEXED,
@@ -546,6 +571,7 @@ func migrateAccountRegistry(conn *sql.DB) error {
 			return fmt.Errorf("启用账号知识索引失败：%w", err)
 		}
 	}
+	// R4 回填仍留在本层（数据迁移）；account_id 列已由 ensureSchemaColumns 在进入前保证存在。
 	for _, table := range []string{"memory_entries", "kb_documents", "tasks", "checkpoints", "artifacts", "usage_events"} {
 		if _, err := tx.Exec(`UPDATE ` + table + ` SET account_id=CAST(substr(user_id,9,instr(substr(user_id,9),'/')-1) AS INTEGER)
 			WHERE user_id LIKE 'account:%/user:%' AND instr(substr(user_id,9),'/')>0
@@ -558,24 +584,7 @@ func migrateAccountRegistry(conn *sql.DB) error {
 		  AND account_id<>CAST(substr(user_id,9,instr(substr(user_id,9),'/')-1) AS INTEGER)`); err != nil {
 		return fmt.Errorf("回填知识索引账号字段失败：%w", err)
 	}
-	for _, column := range []string{"image_enabled", "video_enabled", "vibe_enabled"} {
-		if hasColumn(tx, "account_settings", column) {
-			continue
-		}
-		if _, err := tx.Exec(fmt.Sprintf(`ALTER TABLE account_settings ADD COLUMN %s INTEGER NOT NULL DEFAULT 0`, column)); err != nil {
-			return fmt.Errorf("为账号设置添加 %s 失败：%w", column, err)
-		}
-	}
-	if !hasColumn(tx, "account_settings", "persona") {
-		if _, err := tx.Exec(`ALTER TABLE account_settings ADD COLUMN persona TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("为账号设置添加性格失败：%w", err)
-		}
-	}
-	if !hasColumn(tx, "account_settings", "persona_set") {
-		if _, err := tx.Exec(`ALTER TABLE account_settings ADD COLUMN persona_set INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("为账号设置添加性格标记失败：%w", err)
-		}
-	}
+	// 旧三列／persona／persona_set 已前移到 ensureSchemaColumns（P2-8）；R7/R8 仍在此层。
 	if _, err := tx.Exec(`ALTER TABLE account_secrets RENAME TO account_secrets_v7`); err != nil {
 		return fmt.Errorf("重建账号密钥表失败：%w", err)
 	}
@@ -601,15 +610,7 @@ func migrateAccountRegistry(conn *sql.DB) error {
 	if _, err := tx.Exec(`UPDATE account_settings SET image_enabled=1, video_enabled=1, vibe_enabled=1 WHERE account_id=1`); err != nil {
 		return fmt.Errorf("迁移默认账号功能权限失败：%w", err)
 	}
-	for _, column := range []string{"delivery_status", "delivery_error", "result"} {
-		if hasColumn(tx, "tasks", column) {
-			continue
-		}
-		definition := "TEXT NOT NULL DEFAULT ''"
-		if _, err := tx.Exec(fmt.Sprintf(`ALTER TABLE tasks ADD COLUMN %s %s`, column, definition)); err != nil {
-			return fmt.Errorf("为任务添加 %s 失败：%w", column, err)
-		}
-	}
+	// tasks 三列已前移到 ensureSchemaColumns（P2-8），此处不再补列。
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', ?)`, strconv.Itoa(currentSchemaVersion)); err != nil {
 		return fmt.Errorf("记录数据库版本失败：%w", err)
 	}

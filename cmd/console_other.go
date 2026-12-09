@@ -1,6 +1,6 @@
 //go:build !windows
 
-package cmd
+package main
 
 // The double-click console experience is Windows-only; other platforms keep
 // the normal CLI behaviour.

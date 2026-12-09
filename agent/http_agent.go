@@ -58,17 +58,23 @@ type chatMediaURL struct {
 
 // HTTPAgent is an OpenAI-compatible chat completions API client.
 type HTTPAgent struct {
-	endpoint              string
-	protocol              string
-	apiKey                string
-	headers               map[string]string
-	model                 string
-	systemPrompt          string
-	systemPromptProvider  func() string
+	endpoint     string
+	protocol     string
+	apiKey       string
+	headers      map[string]string
+	model        string
+	systemPrompt string
+	// systemPromptProvider 是**按会话（＝user scope）取身份文本**的唯一入口（批 13B R-1）。
+	// 改口径前它是 `func() string`、全仓零调用点，账号身份只能落在构造期写死的
+	// systemPrompt 上——那是"接了但没人配"的恒哑巴形状（A16）。
+	systemPromptProvider  func(conversationID string) string
 	httpClient            *http.Client
 	mu                    sync.Mutex
 	history               map[string][]ChatMessage // conversationID -> messages
-	summaries             map[string]string
+	historyFetched        map[string]int           // conversationID -> 最近一次 RestoreHistory 传入条数（P1-27）
+	summaries             map[string]summaryState
+	summaryScope          map[string]string
+	summaryBackfill       map[string]bool
 	toolReports           map[string]ToolExecutionReport
 	turnMu                sync.Mutex
 	turns                 map[string]*conversationTurn
@@ -104,6 +110,11 @@ const DefaultHTTPTimeout = 300 * time.Second
 // Without it, multi-round shell output is never trimmed and can exhaust the
 // context budget.
 const DefaultToolResultBudget = 24000
+
+// EmptyReplyFallbackText 是模型空返回后真正发给用户的即时句。
+// 它同时写进进程内 history（见 chatWithLimit），所以只留这一份字面量，
+// 避免 messaging 的出站句与历史里的 assistant 行各说一套。
+const EmptyReplyFallbackText = "唔……模型那边刚刚卡了一下，我先应你一声，缓过来就接着说。"
 
 // HTTPAgentConfig holds configuration for the HTTP agent.
 type HTTPAgentConfig struct {
@@ -165,7 +176,10 @@ func NewHTTPAgent(cfg HTTPAgentConfig) *HTTPAgent {
 		systemPrompt:          cfg.SystemPrompt,
 		httpClient:            &http.Client{Timeout: cfg.Timeout},
 		history:               make(map[string][]ChatMessage),
-		summaries:             make(map[string]string),
+		historyFetched:        make(map[string]int),
+		summaries:             make(map[string]summaryState),
+		summaryScope:          make(map[string]string),
+		summaryBackfill:       make(map[string]bool),
 		toolReports:           make(map[string]ToolExecutionReport),
 		turns:                 make(map[string]*conversationTurn),
 		maxHistory:            cfg.MaxHistory,
@@ -342,10 +356,23 @@ func (a *HTTPAgent) SnapshotHistory(conversationID string) []ChatMessage {
 // RestoreHistory replaces the conversation history, e.g. after /resume or a
 // restart. Only plain text turns are restored; media turns cannot be rebuilt.
 func (a *HTTPAgent) RestoreHistory(conversationID string, messages []ChatMessage) {
+	a.restoreHistory(conversationID, "", messages, nil)
+}
+
+// RestoreHistoryWithMeta also receives session and message identities. The
+// summary file is only preserved for the same session, and messages older than
+// the in-memory window are folded into a traceable summary in the background.
+func (a *HTTPAgent) RestoreHistoryWithMeta(conversationID, sessionID string, messages []ChatMessage, meta []HistoryMessageMeta) {
+	a.restoreHistory(conversationID, sessionID, messages, meta)
+}
+
+func (a *HTTPAgent) restoreHistory(conversationID, sessionID string, messages []ChatMessage, meta []HistoryMessageMeta) {
 	unlock := a.acquireConversationTurn(conversationID)
 	defer unlock()
+	hasMeta := len(meta) == len(messages)
 	hist := make([]ChatMessage, 0, len(messages))
-	for _, msg := range messages {
+	histMeta := make([]HistoryMessageMeta, 0, len(messages))
+	for i, msg := range messages {
 		if msg.Role != "user" && msg.Role != "assistant" {
 			continue
 		}
@@ -354,14 +381,54 @@ func (a *HTTPAgent) RestoreHistory(conversationID string, messages []ChatMessage
 			continue
 		}
 		hist = append(hist, ChatMessage{Role: msg.Role, Content: content})
+		if hasMeta {
+			histMeta = append(histMeta, meta[i])
+		} else {
+			histMeta = append(histMeta, HistoryMessageMeta{})
+		}
 	}
+	// 同语义共三落点（AppendHistory／RestoreHistory 及 :1275 追加后裁剪）：改值须同批。
+	var older []ChatMessage
+	var olderMeta []HistoryMessageMeta
 	if len(hist) > a.maxHistory*2 {
-		hist = hist[len(hist)-a.maxHistory*2:]
+		cut := len(hist) - a.maxHistory*2
+		older = append(older, hist[:cut]...)
+		olderMeta = append(olderMeta, histMeta[:cut]...)
+		hist = hist[cut:]
+		histMeta = histMeta[cut:]
 	}
 	a.mu.Lock()
 	a.history[conversationID] = hist
+	if a.historyFetched == nil {
+		a.historyFetched = make(map[string]int)
+	}
+	a.historyFetched[conversationID] = len(messages)
 	a.mu.Unlock()
-	a.clearSummary(conversationID)
+	a.preserveSummaryForSession(conversationID, sessionID)
+	if sessionID != "" {
+		a.setSummaryScope(conversationID, sessionID)
+	}
+	// P1-27：日志打“抓到的(non-empty text)”与“实际留在内存的”成对读数，
+	// 避免 [session] restored 只报截断前条数、系统性高估上下文。
+	log.Printf("[session] restore_keep kept=%d fetched=%d cap=%d max_history=%d conversation=%s",
+		len(hist), len(messages), a.maxHistory*2, a.maxHistory, conversationID)
+	if !hasMeta {
+		olderMeta = nil
+	}
+	a.maybeBackfillSummary(conversationID, sessionID, len(hist), older, olderMeta)
+}
+
+// HistoryStats 返回最近一次恢复的读数（P1-27/P1-28）：kept=当前内存条数，
+// fetched=恢复时传入条数，cap=2*maxHistory，maxHistory 原值。
+func (a *HTTPAgent) HistoryStats(conversationID string) (kept, fetched, cap, maxHistory int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	kept = len(a.history[conversationID])
+	fetched = a.historyFetched[conversationID]
+	if fetched < kept {
+		fetched = kept
+	}
+	return kept, fetched, a.maxHistory * 2, a.maxHistory
 }
 
 // Chat sends a message to the OpenAI-compatible API and returns the response.
@@ -420,26 +487,33 @@ const chatBrevityInstruction = "【回复长度】日常聊天与角色扮演按
 
 const cohesiveReplyInstruction = "【整体回应】把本轮用户消息当成一个整体来理解，不要因为一句话里有多个分句就拆成两轮、分别回应；不要写“你后面补充的”“你刚才说”这类分句提示，除非用户确实发了多条独立消息。先理解整句意思，再给一个连贯的反应。"
 
-const rulePriorityInstruction = "【规则优先级】以上事实、整体回应和回复长度规则优先于人设；人设不得覆盖这些规则。"
+// taskReplyInstruction 是聊天链路的出站约束，不是摘要提示词里的“不要写旁白”。
+// 任务型消息（做事、查信息、排错、要结果）首句必须先给结论或必要追问；
+// 动作/表情/环境旁白只留给闲聊和角色扮演，干活时不用。
+const taskReplyInstruction = "【任务回复】当用户在让你做事、查信息、排错或要结果时，第一句先给结论或一句必要的追问，不要用“请稍等”“我马上查”这类空承诺开头；没有实际结果就先直说没查到或需要对方提供什么信息，不要编造数据；动作、表情、环境等旁白只用于闲聊和角色扮演，干活时不用写旁白。"
 
-const sceneAdvanceInstruction = "【场景推进】如果当前对话已经形成连续场景或共同行动（一起走路、吃饭、做事等），而用户只给了简短反馈、没有指定下一步，可以主动推进一小步：到达、开始做、遇到小插曲或提出选择；推进助手自己的动作和环境变化，不替用户做决定、不替用户说话。是否适用看当前对话，不需要用户先声明“角色扮演”。"
+// outboundRulePriorityInstruction 是"接 5 挡 1"口径下的规则优先级（批 7 R4）。
+// 把"人设不得覆盖这些规则"按用户口径拆成
+// 「事实与安全类规则优先于人设；语气与风格仍由人设决定」。
+const outboundRulePriorityInstruction = "【规则优先级】事实与安全类规则优先于人设；语气与风格仍由人设决定。"
 
-func (a *HTTPAgent) systemPromptText() string {
-	parts := make([]string, 0, 7)
-	if prompt := strings.TrimSpace(a.systemPrompt); prompt != "" {
-		parts = append(parts, prompt)
+// ChatWithPersona 是"不带历史的一句话"（系统正文的人设包装、走神兜底句）。
+// 身份同样走 systemIdentityText：批 13B R-1 要求运行时只有一份可调用来源，
+// 所以这里不再直接读 `a.systemPrompt` 原文；conversationID 传空串＝账号级身份
+// （没有具体用户 scope 时由 provider 侧回落到人设素材的静态适配版）。
+// ChatWithPersona 是"不带历史的一句话"（系统正文的人设包装、走神兜底句）。
+// conversationID 是必填的会话 scope（account:N/user:M）：身份按它取，
+// 传空会退回构造期原文/静态兜底——调用方必须把真实 scope 传下来（P0-11b）。
+func (a *HTTPAgent) ChatWithPersona(ctx context.Context, conversationID, message string) (string, error) {
+	assembly, err := a.promptAssembler().Build(ctx, PromptRequest{
+		ConversationID:  conversationID,
+		Content:         message,
+		OmitConstraints: true,
+	})
+	if err != nil {
+		return "", err
 	}
-	parts = append(parts, factConstraintInstruction, cohesiveReplyInstruction, sceneAdvanceInstruction, chatBrevityInstruction, rulePriorityInstruction, chineseReplyInstruction)
-	return strings.Join(parts, "\n\n")
-}
-
-func (a *HTTPAgent) ChatWithPersona(ctx context.Context, message string) (string, error) {
-	messages := make([]ChatMessage, 0, 2)
-	if a.systemPrompt != "" {
-		messages = append(messages, ChatMessage{Role: "system", Content: a.systemPrompt})
-	}
-	messages = append(messages, ChatMessage{Role: "user", Content: message})
-	return a.complete(ctx, messages)
+	return a.completeMeta(ctx, assembly.Messages, dumpSentMeta{ConversationID: conversationID, Exit: "persona", Messages: assembly.Messages})
 }
 
 // ChatClean answers a one-off prompt without the persona system prompt or
@@ -482,14 +556,25 @@ func readHTTPResponse(body io.Reader) ([]byte, error) {
 }
 
 func (a *HTTPAgent) complete(ctx context.Context, messages []ChatMessage) (string, error) {
-	res, err := a.completeOnce(ctx, messages, false)
+	return a.completeMeta(ctx, messages, dumpSentMeta{Exit: "complete", Messages: messages})
+}
+
+// completeMeta 在 dump 里带上出口与归属会话；空 conversationID 只用于无会话的一次性调用
+// （人设包装、摘要等），主聊天链一律传真实 scope（多账号隔离口径）。
+func (a *HTTPAgent) completeMeta(ctx context.Context, messages []ChatMessage, meta dumpSentMeta) (string, error) {
+	meta.Messages = messages
+	meta.BudgetClass = BudgetClassFromContext(ctx)
+	res, err := a.completeOnce(ctx, messages, false, meta)
 	if res.finishReason == "length" {
-		res.content += "\n（输出达到上限，已截断）"
+		// 只进日志，不进用户可见正文：体验底线 §1「零提示」——不得在回复里解释她自己的规则。
+		log.Printf("[agent] output hit max_tokens (model=%s completion_tokens=%d) — truncation notice suppressed", a.currentModel(), res.completionTokens)
 	}
 	if err == nil && strings.TrimSpace(res.content) == "" && len(res.toolCalls) == 0 {
 		a.dumpEmptyCompletion(res)
 		// 上游偶发空返回：最多再试两次（间隔 300ms/600ms），仍空再交给上层兜底。
-		if retried, ok := a.retryEmptyCompletion(ctx, messages, false, res); ok {
+		// complete() 的调用方（persona wrap／summary／recall）本就无会话 scope，conv 传空串，
+		// 账号归属由 messaging 侧 [empty-fallback] account_id= 那条兜住。
+		if retried, ok := a.retryEmptyCompletion(ctx, messages, false, meta.ConversationID, res); ok {
 			log.Printf("[agent] empty completion recovered by retry (first finish=%s)", res.finishReason)
 			res = retried
 		}
@@ -500,37 +585,60 @@ func (a *HTTPAgent) complete(ctx context.Context, messages []ChatMessage) (strin
 const emptyRetryAttempts = 2
 
 // retryEmptyCompletion 对空返回做有间隔的补试，降低上游偶发空包造成的“走神”。
-func (a *HTTPAgent) retryEmptyCompletion(ctx context.Context, messages []ChatMessage, withTools bool, first completion) (completion, bool) {
+// conversationID 只用于打点归属（多账号隔离口径：任何计数读数必须能落到具体账号/用户），
+// 不参与补试逻辑。
+func (a *HTTPAgent) retryEmptyCompletion(ctx context.Context, messages []ChatMessage, withTools bool, conversationID string, first completion) (completion, bool) {
 	if !retryableEmpty(first.finishReason) {
+		// P0-10 ①的“独立处置”：白名单外的空返回**不补试**（content_filter 重试不变出内容，
+		// 只白烧 300ms/600ms），但必须**可见**——否则这类吞消息在日志里等于不存在。
+		log.Printf("[agent] empty completion skipped finish=%s conv=%s retried=0", first.finishReason, conversationID)
 		return first, false
 	}
 	for attempt := 0; attempt < emptyRetryAttempts; attempt++ {
 		select {
 		case <-time.After(time.Duration(attempt+1) * 300 * time.Millisecond):
 		case <-ctx.Done():
+			log.Printf("[agent] empty completion abandoned finish=%s conv=%s retried=%d", first.finishReason, conversationID, attempt)
 			return first, false
 		}
-		got, err := a.completeOnce(ctx, messages, withTools)
+		got, err := a.completeOnce(ctx, messages, withTools, dumpSentMeta{
+			ConversationID: conversationID,
+			Exit:           "empty_retry",
+			Round:          attempt + 1,
+			Messages:       messages,
+			BudgetClass:    BudgetClassFromContext(ctx),
+		})
 		if err == nil && strings.TrimSpace(got.content) != "" {
 			return got, true
 		}
 	}
+	// 补试两次仍空：交给上层的“先应一声＋补发队列”，不得静默（P0-10 ②的入口）。
+	log.Printf("[agent] empty completion unrecovered finish=%s conv=%s retried=%d", first.finishReason, conversationID, emptyRetryAttempts)
 	return first, false
 }
 
+// retryableEmpty 决定哪些空返回值得补试（批 13H 移植现网 fix.3-①）。
+// malformed_response 是现网空返回的真实形状（上游返回 200 但没有内容），补试能拿回
+// 内容——12-05 当日 8 次空返回 8/8 全是它，旧白名单只认 ""/stop 导致"最多再试两次"
+// 对这类失败根本不执行（现网 `recovered by retry` 计数 12-04＝0、12-05＝0＝死掉的防护）。
+// content_filter 是上游主动拒绝，补试只会白烧间隔，留在白名单外（但不再是静默：见
+// retryEmptyCompletion 的 skipped 打点）。
 func retryableEmpty(finishReason string) bool {
 	reason := strings.ToLower(strings.TrimSpace(finishReason))
-	return reason == "" || reason == "stop"
+	return reason == "" || reason == "stop" || reason == "malformed_response"
 }
 
-func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, withTools bool) (completion, error) {
+func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, withTools bool, meta dumpSentMeta) (completion, error) {
+	if len(meta.Messages) == 0 {
+		meta.Messages = messages
+	}
 	globalRelease, err := concurrency.Acquire(ctx)
 	if err != nil {
 		return completion{}, fmt.Errorf("系统繁忙，请稍后重试：%w", err)
 	}
 	defer globalRelease()
 	if a.usesAnthropicMessages() {
-		return a.completeAnthropic(ctx, messages, withTools)
+		return a.completeAnthropic(ctx, messages, withTools, meta)
 	}
 	reqBody := map[string]interface{}{
 		"model":      a.currentModel(),
@@ -571,7 +679,7 @@ func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, wi
 	defer release()
 
 	start := time.Now()
-	res, err := a.doComplete(ctx, data)
+	res, err := a.doComplete(ctx, data, meta)
 	if err == nil {
 		return res, nil
 	}
@@ -581,7 +689,7 @@ func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, wi
 	if res.status == http.StatusBadRequest && strings.Contains(strings.ToLower(res.body), "max_tokens") {
 		delete(reqBody, "max_tokens")
 		data, _ = json.Marshal(reqBody)
-		res, err = a.doComplete(ctx, data)
+		res, err = a.doComplete(ctx, data, meta)
 		if err == nil {
 			return res, nil
 		}
@@ -597,7 +705,7 @@ func (a *HTTPAgent) completeOnce(ctx context.Context, messages []ChatMessage, wi
 			return completion{}, ctx.Err()
 		case <-time.After(httpRetryDelay):
 		}
-		res, err = a.doComplete(ctx, data)
+		res, err = a.doComplete(ctx, data, meta)
 		if err == nil {
 			return res, nil
 		}
@@ -621,8 +729,80 @@ func (a *HTTPAgent) SetToolOutputObserver(observer func(string, string, string))
 	a.mu.Unlock()
 }
 
-func (a *HTTPAgent) SetSystemPromptProvider(provider func() string) {
+// SetSystemPromptProvider 装配**运行时身份的唯一可调用入口**（批 13B R-1/R-5）。
+// provider 按 conversationID（聊天主链路里＝`account:N/user:M` scope）取适配版身份文本。
+// 摘掉调用点 ⇒ system 段退回 legacy `systemPrompt` ⇒ 批 13B 的 N13B-03 针变红。
+func (a *HTTPAgent) SetSystemPromptProvider(provider func(conversationID string) string) {
+	a.mu.Lock()
 	a.systemPromptProvider = provider
+	a.mu.Unlock()
+}
+
+// systemPromptProviderFor 取当前装配的 provider（可能为 nil）。
+func (a *HTTPAgent) systemPromptProviderFor() func(conversationID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.systemPromptProvider
+}
+
+// systemIdentityText 返回本轮进 system 段的身份文本。**同一时刻只允许一份可调用来源**：
+// provider 给出了非空适配版 ⇒ 只用它，构造期原文**不再叠加**上去（R-1 要防的正是两份同时在串里）；
+// provider 为空（还没提炼出 origin、或单账号 legacy 路径没有账号库）⇒ 才回落 `systemPrompt`。
+func (a *HTTPAgent) systemIdentityText(conversationID string) string {
+	if provider := a.systemPromptProviderFor(); provider != nil {
+		if text := strings.TrimSpace(provider(conversationID)); text != "" {
+			return text
+		}
+	}
+	return strings.TrimSpace(a.systemPrompt)
+}
+
+// systemIdentitySource 回答"这轮 system 段的身份来自哪一份"（A14：读数要有归属）。
+// 生产调用点只有一个：prompt-dump 的 `identity_source` 字段（dumpOutboundMessages），
+// 用来在现网直接区分"适配版进了串"与"构造期原文进了串"，不用回读代码。
+func (a *HTTPAgent) systemIdentitySource(conversationID string) string {
+	if provider := a.systemPromptProviderFor(); provider != nil {
+		if strings.TrimSpace(provider(conversationID)) != "" {
+			return "adapted"
+		}
+	}
+	if strings.TrimSpace(a.systemPrompt) != "" {
+		return "legacy_persona_raw"
+	}
+	return "none"
+}
+
+// logIdentityNoneOnOutbound 只在**请求真正发出后**补一行 none 观测。
+// 单位＝每次 outbound 请求；一次 Chat 可能因工具轮/重试产生多次请求，每请求各一条。
+// 放在 doComplete/doAnthropicComplete 的 Do 之后，避免构造期/预算装配期刷屏；
+// 依据实发 messages 的结构判断身份缺失，不再调 provider（否则 origin 分支会多打一条）。
+func (a *HTTPAgent) logIdentityNoneOnOutbound(meta dumpSentMeta) {
+	accountID, ok := accountIDFromConversation(meta.ConversationID)
+	if !ok {
+		return
+	}
+	system := sentPersonaSystem(meta.Messages)
+	if system != "" && !strings.HasPrefix(system, factConstraintInstruction) {
+		return
+	}
+	log.Printf("[identity] account_id=%d conversation=%s identity_source=none", accountID, meta.ConversationID)
+}
+
+func accountIDFromConversation(conversationID string) (int64, bool) {
+	const prefix = "account:"
+	if !strings.HasPrefix(conversationID, prefix) {
+		return 0, false
+	}
+	rest := strings.TrimPrefix(conversationID, prefix)
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return 0, false
+	}
+	accountID, err := strconv.ParseInt(rest[:slash], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return accountID, true
 }
 
 // HasCustomPersona reports whether the owner configured a character. Callers
@@ -667,13 +847,24 @@ func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID s
 		a.toolReports[conversationID] = report
 		a.mu.Unlock()
 	}()
+	estimateAssembly, err := a.promptAssembler().Build(ctx, PromptRequest{ConversationID: conversationID, SystemOnly: true})
+	if err != nil {
+		return "", err
+	}
+	estimateSystem := estimateAssembly.SystemText
 	if a.shell == nil && a.office == nil && a.knowledgeHandler() == nil && a.repo == nil && a.searchHandler == nil && a.elevationHandler == nil && a.tools == nil && a.recallHandler() == nil {
-		return a.complete(ctx, messages)
+		return a.completeMeta(ctx, messages, dumpSentMeta{ConversationID: conversationID, Exit: "no_tools", Messages: messages, EstimateSystem: estimateSystem})
 	}
 	msgs := append([]ChatMessage(nil), messages...)
 	for round := 0; round < maxRounds; round++ {
-		msgs = a.applySystemPrompt(msgs)
-		res, err := a.completeOnce(ctx, msgs, true)
+		res, err := a.completeOnce(ctx, msgs, true, dumpSentMeta{
+			ConversationID: conversationID,
+			Exit:           "tool_loop",
+			Round:          round + 1,
+			Messages:       msgs,
+			EstimateSystem: estimateSystem,
+			BudgetClass:    BudgetClassFromContext(ctx),
+		})
 		if err != nil {
 			// Some providers 400 on the tools field itself. Keep chat working by
 			// dropping the tool loop for this turn instead of failing the reply.
@@ -682,18 +873,19 @@ func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID s
 					return "", fmt.Errorf("当前模型拒绝工具调用（HTTP %d），已停止自动执行", res.status)
 				}
 				log.Printf("[shell] provider rejected tools (HTTP %d), replying without server_shell", res.status)
-				return a.complete(ctx, messages)
+				return a.completeMeta(ctx, messages, dumpSentMeta{ConversationID: conversationID, Exit: "tools_rejected", Messages: messages, EstimateSystem: estimateSystem})
 			}
 			return "", err
 		}
 		if len(res.toolCalls) == 0 {
 			if res.finishReason == "length" {
-				res.content += "\n（输出达到上限，已截断）"
+				// 同 complete()：截断提示只进日志，不进正文。
+				log.Printf("[agent] output hit max_tokens in tool loop (model=%s conversation=%s completion_tokens=%d) — truncation notice suppressed", a.currentModel(), conversationID, res.completionTokens)
 			}
 			// 工具循环里同样可能遇到上游空返回；以前直接返回 ""，用户只看到“走神了”。
 			if strings.TrimSpace(res.content) == "" {
 				a.dumpEmptyCompletion(res)
-				if retried, ok := a.retryEmptyCompletion(ctx, msgs, true, res); ok {
+				if retried, ok := a.retryEmptyCompletion(ctx, msgs, true, conversationID, res); ok {
 					log.Printf("[agent] empty completion recovered by retry (tool loop, first finish=%s)", res.finishReason)
 					return retried.content, nil
 				}
@@ -719,7 +911,7 @@ func (a *HTTPAgent) completeWithToolsLimit(ctx context.Context, conversationID s
 		Role:    "user",
 		Content: "工具调用轮次已达上限。请直接基于以上工具结果给出最终回答，不要再调用工具。",
 	})
-	if reply, err := a.complete(ctx, msgs); err == nil && strings.TrimSpace(reply) != "" {
+	if reply, err := a.completeMeta(ctx, msgs, dumpSentMeta{ConversationID: conversationID, Exit: "rounds_exhausted", Messages: msgs, EstimateSystem: estimateSystem}); err == nil && strings.TrimSpace(reply) != "" {
 		return reply, nil
 	}
 	return "", fmt.Errorf("工具调用轮数超过上限（%d）", maxRounds)
@@ -986,7 +1178,8 @@ func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolC
 	return out
 }
 
-func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, error) {
+func (a *HTTPAgent) doComplete(ctx context.Context, data []byte, meta dumpSentMeta) (completion, error) {
+	a.dumpSentRequest(meta, data)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return completion{}, fmt.Errorf("创建请求失败：%w", err)
@@ -1002,10 +1195,15 @@ func (a *HTTPAgent) doComplete(ctx context.Context, data []byte) (completion, er
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return completion{}, fmt.Errorf("模型响应超时，请稍后再试")
+			// ⚠ 必须 %w 带上 context.DeadlineExceeded（批 13 · N13-12）：
+			// 原来只返回裸文本，上层 ClassifyAgentError 的 errors.Is 判不出来，
+			// 超时永远落到 unknown ⇒「这轮等太久了…」那句永不出，用户看到的是
+			// 「这轮没跑通」。文案不变，只补回可判定的类型。
+			return completion{}, fmt.Errorf("模型响应超时，请稍后再试：%w", context.DeadlineExceeded)
 		}
 		return completion{}, fmt.Errorf("HTTP 请求失败：%w", err)
 	}
+	a.logIdentityNoneOnOutbound(meta)
 	defer resp.Body.Close()
 
 	body, err := readHTTPResponse(resp.Body)
@@ -1143,10 +1341,16 @@ func (a *HTTPAgent) chat(ctx context.Context, conversationID string, content any
 func (a *HTTPAgent) chatWithLimit(ctx context.Context, conversationID string, content any, maxRounds int) (string, error) {
 	unlock := a.acquireConversationTurn(conversationID)
 	defer unlock()
-	messages, err := a.buildMessagesWithBudget(ctx, conversationID, content)
+	assembly, err := a.promptAssembler().Build(ctx, PromptRequest{
+		ConversationID: conversationID,
+		Content:        content,
+		WithHistory:    true,
+		WithSummary:    true,
+	})
 	if err != nil {
 		return "", err
 	}
+	messages := assembly.Messages
 
 	reply, err := a.completeWithToolsLimit(ctx, conversationID, messages, maxRounds)
 	if err != nil {
@@ -1155,44 +1359,29 @@ func (a *HTTPAgent) chatWithLimit(ctx context.Context, conversationID string, co
 
 	// Save to history
 	a.mu.Lock()
-	a.history[conversationID] = append(a.history[conversationID],
-		ChatMessage{Role: "user", Content: content},
-		ChatMessage{Role: "assistant", Content: reply},
-	)
-	// Trim history
+	if strings.TrimSpace(reply) == "" {
+		// P1-30(e)：空回合只补进程内 history——user 原话 + 真正发出去的兜底句。
+		// 返回值仍是空串，让 messaging 的归档条件（handler.go:1695 非空才写）
+		// 保持 chat_archive 里没有这条兜底；也不碰 chat_session_messages。
+		// 边界：重启／/resume 后历史从持久化会话重建，这一轮仍会缺，
+		// 那层属 P1-30 的 (a)/(b)，本批不做。
+		a.history[conversationID] = append(a.history[conversationID],
+			ChatMessage{Role: "user", Content: content},
+			ChatMessage{Role: "assistant", Content: EmptyReplyFallbackText},
+		)
+	} else {
+		a.history[conversationID] = append(a.history[conversationID],
+			ChatMessage{Role: "user", Content: content},
+			ChatMessage{Role: "assistant", Content: reply},
+		)
+	}
+	// Trim history（同语义三落点之一：改值须与 AppendHistory／RestoreHistory 同批）。
 	if len(a.history[conversationID]) > a.maxHistory*2 {
 		a.history[conversationID] = a.history[conversationID][len(a.history[conversationID])-a.maxHistory*2:]
 	}
 	a.mu.Unlock()
 
 	return reply, nil
-}
-
-func (a *HTTPAgent) applySystemPrompt(messages []ChatMessage) []ChatMessage {
-	if a.systemPromptProvider == nil {
-		return messages
-	}
-	prompt := a.systemPromptProvider()
-	if prompt == "" {
-		return messages
-	}
-	for i := range messages {
-		if messages[i].Role == "system" {
-			messages[i].Content = prompt
-			return messages
-		}
-	}
-	return append([]ChatMessage{{Role: "system", Content: prompt}}, messages...)
-}
-
-func (a *HTTPAgent) buildMessages(conversationID string, content any) []ChatMessage {
-	var messages []ChatMessage
-	messages = append(messages, ChatMessage{Role: "system", Content: a.systemPromptText()})
-	if hist, ok := a.history[conversationID]; ok {
-		messages = append(messages, hist...)
-	}
-	messages = append(messages, ChatMessage{Role: "user", Content: content})
-	return messages
 }
 
 func buildNativeMediaContent(message string, attachments []Attachment) ([]chatContentPart, error) {

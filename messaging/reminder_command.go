@@ -618,28 +618,47 @@ func slashReminderArg(text string) (string, bool) {
 }
 
 func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) bool {
-	arg, ok := slashReminderArg(text)
-	if !ok {
-		return false
+	arg, slash := slashReminderArg(text)
+	if !slash {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+			return false
+		}
+		// 自然语：只有确实解析出时间表达才接管；没有时间/解析失败一律原样交回聊天模型，
+		// 不建 job、不回用法提示、不报错——否则普通叙述会被当命令拦下。
+		req, ok := parseReminderRequest(trimmed)
+		if !ok || req.Err != "" || req.Schedule == "" || req.Next.IsZero() {
+			return false
+		}
+		if h.cronStore == nil {
+			return false
+		}
+		h.scheduleReminder(ctx, client, msg, req, clientID)
+		return true
 	}
 	if strings.TrimSpace(arg) == "" {
-		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "用法：/提醒 明天9点 交报告"), msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "用法：/提醒 明天9点 交报告"), msg.ContextToken, clientID)
 		return true
 	}
 	req, ok := parseReminderRequest(reminderSlashText(arg))
 	if !ok {
-		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "没看懂这个提醒。试试：/提醒 明天9点 交报告"), msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "没看懂这个提醒。试试：/提醒 明天9点 交报告"), msg.ContextToken, clientID)
 		return true
 	}
 	if h.cronStore == nil {
-		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "定时提醒没启用（cron 存储没加载）。"), msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "定时提醒没启用（cron 存储没加载）。"), msg.ContextToken, clientID)
 		return true
 	}
 	if req.Err != "" {
-		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, req.Err), msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, req.Err), msg.ContextToken, clientID)
 		return true
 	}
+	h.scheduleReminder(ctx, client, msg, req, clientID)
+	return true
+}
 
+// scheduleReminder 是提醒落库＋回执的唯一写入口：/提醒 与自然语共用同一条路径。
+func (h *Handler) scheduleReminder(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, req reminderRequest, clientID string) {
 	job := CronJob{
 		ID:       uuid.New().String()[:8],
 		Name:     reminderJobName(req.Content),
@@ -656,8 +675,8 @@ func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Clien
 	}
 	if err := h.cronStore.Add(job); err != nil {
 		log.Printf("[reminder] failed to add job for %s: %v", msg.FromUserID, err)
-		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, "提醒没存下来，稍后再试。"), msg.ContextToken, clientID)
-		return true
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, "提醒没存下来，稍后再试。"), msg.ContextToken, clientID)
+		return
 	}
 	log.Printf("[reminder] added job %s for %s (%s)", job.ID, msg.FromUserID, req.Schedule)
 
@@ -665,10 +684,9 @@ func (h *Handler) handleReminderRequest(ctx context.Context, client *ilink.Clien
 	if req.RepeatLabel != "" {
 		when = req.RepeatLabel + "，下次 " + when
 	}
-	reply := fmt.Sprintf("好，定好了。\n\n时间：%s\n\n内容：%s\n\n任务号：%s\n\n取消：/cron delete %s\n\n到点我会像聊天一样发给你，你可以直接接着回；没收到就随便发句话，我给你补上。",
+	reply := fmt.Sprintf("好，定好了。\n\n时间：%s\n\n内容：%s\n\n任务号：%s\n\n取消：/任务 定时 delete %s\n\n到点我会像聊天一样发给你，你可以直接接着回；没收到就随便发句话，我给你补上。",
 		when, req.Content, job.ID, job.ID)
-	if err := SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, reply), msg.ContextToken, clientID); err != nil {
+	if err := SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, reply), msg.ContextToken, clientID); err != nil {
 		log.Printf("[reminder] failed to send confirmation to %s: %v", msg.FromUserID, err)
 	}
-	return true
 }

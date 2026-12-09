@@ -81,6 +81,7 @@ func TestTakeShellArtifactsDropsExpired(t *testing.T) {
 }
 
 func TestServerShellValidateWorkDir(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	sh := NewServerShell(0, 0)
 	sh.WorkDir = t.TempDir()
 	if err := sh.Validate(); err != nil {

@@ -18,6 +18,7 @@ var _ vibeSessionFactory = (*HTTPAgent)(nil)
 var _ vibeSessionFactory = (*RoutingAgent)(nil)
 
 func TestVibeSessionSearchAndElevationTools(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -54,6 +55,7 @@ func TestVibeSessionSearchAndElevationTools(t *testing.T) {
 }
 
 func TestVibeSessionUsesScopedUserIDForArtifacts(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer server.Close()
 	primary := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test"})
@@ -71,6 +73,7 @@ func TestVibeSessionUsesScopedUserIDForArtifacts(t *testing.T) {
 }
 
 func TestVibeSessionUsesDedicatedPromptAndTools(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	command := "printf vibe-ok"
 	if runtime.GOOS == "windows" {
 		command = "echo vibe-ok"

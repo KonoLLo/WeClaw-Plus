@@ -1,4 +1,4 @@
-package cmd
+package main
 
 import (
 	"errors"
@@ -155,7 +155,7 @@ var accountsDemoteCmd = &cobra.Command{
 }
 
 var accountsFeatureCmd = &cobra.Command{
-	Use:   "feature <账号编号> <image|video|vibe|all> <on|off>",
+	Use:   "feature <账号编号> <image|video|vibe|shell|all> <on|off>",
 	Short: "设置账号功能权限",
 	Args:  cobra.ExactArgs(3),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -193,10 +193,24 @@ var accountsFeatureCmd = &cobra.Command{
 			settings.VideoEnabled = enabled
 		case "vibe", "项目":
 			settings.VibeEnabled = enabled
+		case "shell", "服务器命令":
+			if err := db.SetAccountShellSwitch(id, &enabled); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "账号 %d 的 shell 已设为 %s。\n", id, map[bool]string{true: "on", false: "off"}[enabled])
+			return nil
 		case "all", "全部":
 			settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled = enabled, enabled, enabled
+			if err := db.SetAccountFeatures(id, settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled); err != nil {
+				return err
+			}
+			if err := db.SetAccountShellSwitch(id, &enabled); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "账号 %d 的 image/video/vibe/shell 已全部设为 %s。\n", id, map[bool]string{true: "on", false: "off"}[enabled])
+			return nil
 		default:
-			return fmt.Errorf("功能只能是 image、video、vibe 或 all")
+			return fmt.Errorf("功能只能是 image、video、vibe、shell 或 all")
 		}
 		if err := db.SetAccountFeatures(id, settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled); err != nil {
 			return err

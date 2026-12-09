@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,11 +25,43 @@ func (h *Handler) sessionDB() *store.DB {
 	return h.sessionStore
 }
 
+func restoreSessionHistory(snapshotter agent.HistorySnapshotter, userID, sessionID string, messages []store.ChatSessionMessage) {
+	history := make([]agent.ChatMessage, 0, len(messages))
+	meta := make([]agent.HistoryMessageMeta, 0, len(messages))
+	for _, message := range messages {
+		history = append(history, agent.ChatMessage{Role: message.Role, Content: message.Text})
+		meta = append(meta, agent.HistoryMessageMeta{ID: message.ID, CreatedAt: message.CreatedAt})
+	}
+	if restorer, ok := snapshotter.(agent.HistoryMetadataRestorer); ok {
+		restorer.RestoreHistoryWithMeta(userID, sessionID, history, meta)
+		return
+	}
+	snapshotter.RestoreHistory(userID, history)
+}
+
 func chatSessionRef(id string) string {
 	if index := strings.LastIndex(id, "-"); index >= 0 && len(id)-index > 1 {
 		return "#" + id[index+1:]
 	}
 	return "#" + id
+}
+
+// sessionReferenceIndex 只认 1-99 的纯数字；其它（含 #6b1dad）仍按 ID 前缀匹配。
+func sessionReferenceIndex(reference string) (int, bool) {
+	reference = strings.TrimSpace(reference)
+	if reference == "" || len(reference) > 2 {
+		return 0, false
+	}
+	for _, r := range reference {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	index, err := strconv.Atoi(reference)
+	if err != nil || index < 1 || index > 99 {
+		return 0, false
+	}
+	return index, true
 }
 
 func (h *Handler) sessionRestoredValue(userID string) string {
@@ -82,12 +115,8 @@ func (h *Handler) prepareChatSession(userID string, ag agent.Agent, firstMessage
 		return session.ID
 	}
 	if len(messages) > 0 {
-		history := make([]agent.ChatMessage, 0, len(messages))
-		for _, message := range messages {
-			history = append(history, agent.ChatMessage{Role: message.Role, Content: message.Text})
-		}
-		snapshotter.RestoreHistory(userID, history)
-		log.Printf("[session] restored %d messages for %s (%s)", len(history), userID, chatSessionRef(session.ID))
+		restoreSessionHistory(snapshotter, userID, session.ID, messages)
+		log.Printf("[session] restored %d messages for %s (%s)", len(messages), userID, chatSessionRef(session.ID))
 	}
 	h.markSessionRestored(userID, session.ID)
 	return session.ID
@@ -153,7 +182,7 @@ func (h *Handler) startNewChatSession(userID string) string {
 		return "已清空上下文，但新会话记录失败：" + err.Error()
 	}
 	h.markSessionRestored(userID, session.ID)
-	return fmt.Sprintf("已开启新会话 %s\n旧会话还在，可发 /sessions 查看、/resume %s 回来", chatSessionRef(session.ID), strings.TrimPrefix(chatSessionRef(session.ID), "#"))
+	return fmt.Sprintf("已开启新会话 %s\n旧会话还在，可发 /继续会话 查看、/继续会话 %s 回来", chatSessionRef(session.ID), strings.TrimPrefix(chatSessionRef(session.ID), "#"))
 }
 
 func (h *Handler) listChatSessions(userID string) string {
@@ -174,7 +203,7 @@ func (h *Handler) listChatSessions(userID string) string {
 		currentID = current.ID
 	}
 	var builder strings.Builder
-	builder.WriteString("最近会话（发 /resume 编号 切换）：\n")
+	builder.WriteString("最近会话（发 /继续会话 <会话号前 6 位> 切换；也可发序号，如 /继续会话 2）：\n")
 	for _, session := range sessions {
 		marker := ""
 		if session.ID == currentID {
@@ -194,7 +223,7 @@ func (h *Handler) resumeChatSession(userID, reference string) string {
 		return "会话持久化未启用。"
 	}
 	if reference == "" {
-		return "用法：/resume 会话编号（编号见 /sessions）"
+		return "用法：/继续会话 <会话号前 6 位>（如 /继续会话 6b1dad），也可以发序号（如 /继续会话 2）"
 	}
 	ag := h.getDefaultAgent()
 	snapshotter, ok := ag.(agent.HistorySnapshotter)
@@ -202,12 +231,23 @@ func (h *Handler) resumeChatSession(userID, reference string) string {
 		return "当前助手不支持恢复会话。"
 	}
 	accountID := h.AccountID()
-	target, found, err := db.FindChatSession(accountID, userID, reference)
-	if err != nil {
-		return err.Error()
+	var target store.ChatSession
+	found := false
+	// 纯数字优先按“列表序号”解释；超出列表长度再回落到 ID 前缀匹配。
+	if index, isIndex := sessionReferenceIndex(reference); isIndex {
+		if sessions, listErr := db.ListChatSessions(accountID, userID, 10); listErr == nil && index <= len(sessions) {
+			target, found = sessions[index-1], true
+		}
 	}
 	if !found {
-		return "没找到这个会话，发 /sessions 看看编号。"
+		var findErr error
+		target, found, findErr = db.FindChatSession(accountID, userID, reference)
+		if findErr != nil {
+			return findErr.Error()
+		}
+	}
+	if !found {
+		return "没找到这个会话，发 /继续会话 看看列表（会用 # 开头显示会话号）。"
 	}
 	if current, ok, err := db.CurrentChatSession(accountID, userID); err == nil && ok {
 		if current.ID == target.ID {
@@ -224,14 +264,10 @@ func (h *Handler) resumeChatSession(userID, reference string) string {
 	if err != nil {
 		return "读取会话内容失败：" + err.Error()
 	}
-	history := make([]agent.ChatMessage, 0, len(messages))
-	for _, message := range messages {
-		history = append(history, agent.ChatMessage{Role: message.Role, Content: message.Text})
-	}
-	snapshotter.RestoreHistory(userID, history)
+	restoreSessionHistory(snapshotter, userID, target.ID, messages)
 	h.markSessionRestored(userID, target.ID)
-	log.Printf("[session] resumed %s for %s (%d messages)", chatSessionRef(target.ID), userID, len(history))
-	return fmt.Sprintf("已回到会话 %s（%d 条消息），直接接着说就行。", chatSessionRef(target.ID), len(history))
+	log.Printf("[session] resumed %s for %s (%d messages)", chatSessionRef(target.ID), userID, len(messages))
+	return fmt.Sprintf("已回到会话 %s（%d 条消息），直接接着说就行。", chatSessionRef(target.ID), len(messages))
 }
 
 func (h *Handler) locationOrDefault() *time.Location {

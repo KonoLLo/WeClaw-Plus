@@ -38,6 +38,7 @@ type CronExecution struct {
 	ID          string    `json:"id"`
 	ScheduledAt time.Time `json:"scheduled_at"`
 	RetryAfter  time.Time `json:"retry_after,omitempty"`
+	Attempts    int       `json:"attempts,omitempty"`
 }
 
 // JobState holds runtime state for a job.
@@ -184,26 +185,6 @@ func (s *CronStore) Add(job CronJob) error {
 	return nil
 }
 
-// Delete removes a job by ID and persists.
-func (s *CronStore) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for i, j := range s.jobs {
-		if j.ID == id {
-			previous := s.jobs
-			candidate := append(append([]CronJob(nil), previous[:i]...), previous[i+1:]...)
-			s.jobs = candidate
-			if err := s.saveLocked(); err != nil {
-				s.jobs = previous
-				return err
-			}
-			return nil
-		}
-	}
-	return fmt.Errorf("找不到定时任务 %q", id)
-}
-
 // SetEnabled enables or disables a job by ID.
 func (s *CronStore) SetEnabled(id string, enabled bool) error {
 	s.mu.Lock()
@@ -301,7 +282,7 @@ func (s *CronStore) ClaimExecution(id string, execution CronExecution, next time
 }
 
 // RetryExecution keeps a pending ledger entry and schedules another attempt.
-func (s *CronStore) RetryExecution(id, executionID string, retryAt time.Time) error {
+func (s *CronStore) RetryExecution(id, executionID string, retryAt time.Time, errMsg string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -315,8 +296,16 @@ func (s *CronStore) RetryExecution(id, executionID string, retryAt time.Time) er
 		}
 		previous := job.State
 		pending := job.State.PendingExecution
-		job.State.PendingExecution = &CronExecution{ID: pending.ID, ScheduledAt: pending.ScheduledAt, RetryAfter: retryAt}
+		job.State.PendingExecution = &CronExecution{
+			ID: pending.ID, ScheduledAt: pending.ScheduledAt, RetryAfter: retryAt,
+			Attempts: pending.Attempts + 1,
+		}
 		job.State.NextRunAt = retryAt
+		// 每次失败都要落账：状态、原因、错误计数在重试期间就可查，
+		// 不再等到“永久重试”被人工发现（P0-cmd / /提醒 失败无账）。
+		job.State.LastStatus = "error"
+		job.State.LastError = errMsg
+		job.State.ErrorCount++
 		if err := s.saveLocked(); err != nil {
 			job.State = previous
 			return fmt.Errorf("保存定时任务重试状态失败 %q (%s): %w", id, executionID, err)
@@ -344,6 +333,19 @@ func (s *CronStore) FinishExecution(id, executionID, status, errMsg string, now,
 		}
 		if pending != nil && pending.ID != executionID {
 			return false, nil
+		}
+
+		// 一次性任务的终态（成功/失败/耗尽）与摘除必须同一次落盘完成：
+		// 先写 disabled 再单独 Delete 会留下「已停用残影」的崩溃窗口。
+		if job.State.DeleteAfter {
+			previous := s.jobs
+			candidate := append(append([]CronJob(nil), previous[:i]...), previous[i+1:]...)
+			s.jobs = candidate
+			if err := s.saveLocked(); err != nil {
+				s.jobs = previous
+				return false, fmt.Errorf("保存定时任务执行结果失败 %q (%s): %w", id, executionID, err)
+			}
+			return true, nil
 		}
 
 		previous := job.State

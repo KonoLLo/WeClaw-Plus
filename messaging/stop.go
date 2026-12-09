@@ -3,12 +3,14 @@ package messaging
 import (
 	"context"
 	"errors"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/commandnorm"
 )
 
 const stopAbortTimeout = 5 * time.Second
@@ -91,11 +93,11 @@ func (h *Handler) stopUserTasks(userID string) []string {
 		task.cancel()
 		if task.abort != nil {
 			abort := task.abort
-			go func() {
+			safego.SafeGo("stop:stopUserTasks", func() {
 				ctx, cancel := context.WithTimeout(context.Background(), stopAbortTimeout)
 				defer cancel()
 				abort(ctx)
-			}()
+			})
 		}
 		if task.label == "" {
 			continue
@@ -122,7 +124,7 @@ func (h *Handler) HandleUrgentMessage(ctx context.Context, client *ilink.Client,
 	if msg.FromUserID == "" || !h.isAllowed(msg.FromUserID) {
 		return
 	}
-	if !strings.EqualFold(normalizeV7Command(extractText(msg)), "/stop") {
+	if !strings.EqualFold(commandnorm.Normalize(extractText(msg)), "/stop") {
 		return
 	}
 	h.handleStopCommand(ctx, client, msg, "")

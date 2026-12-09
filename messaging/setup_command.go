@@ -12,8 +12,8 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 )
 
 const (
@@ -27,7 +27,7 @@ const (
 // Command-line setup writes the same rows, so both views stay identical.
 type AccountSetup struct {
 	DB        *store.DB
-	Vault     *vault.Vault
+	Vault     *secrets.Vault
 	Catalog   *provider.Catalog
 	AccountID int64
 	Owner     string // raw WeChat ID allowed to configure this account
@@ -237,6 +237,13 @@ func (h *Handler) advanceSetup(ctx context.Context, client *ilink.Client, msg il
 			if err := h.saveOrigin(userID, draft.origin); err != nil {
 				h.sendSetup(ctx, client, msg, "保存角色设定失败："+err.Error(), clientID)
 				return
+			}
+			// 唯一的一次性 bootstrap：/setup 首次保存 origin 后，若用户还没有
+			// persona，才把原话写进唯一权威源；其余 origin 写路径不回灌。
+			if strings.TrimSpace(h.personaMaterial()) == "" && h.savePersona != nil {
+				if err := h.savePersona(draft.origin.RawInput); err != nil {
+					log.Printf("[origin] bootstrap persona failed: %v", err)
+				}
 			}
 			h.setupDrafts.Delete(userID)
 			h.sendSetup(ctx, client, msg, "角色设定已保存。现在可以直接聊天，她会记得自己是谁。", clientID)

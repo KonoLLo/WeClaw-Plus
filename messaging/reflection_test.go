@@ -287,3 +287,74 @@ func TestReflectionExecuteWritesMemories(t *testing.T) {
 		t.Fatalf("reflection state = %+v ok=%v err=%v", state, ok, err)
 	}
 }
+
+// P1-31(a)：tick 必须补跑已经离开 dayWindow 单日候选的历史日窗。
+// 这里先用 failed/attempts=3 模拟“三次失败后搁置”，再走 /复盘 retry 的真实复位，
+// 断言下一轮 tickAt 能把 2026-11-20 那天跑完（不是只在当天候选里转圈）。
+func TestReflectionTickReplaysHistoricalDayAfterRetryReset(t *testing.T) {
+	m, db, userID, ag := newReflectionTestManager(t, `{"memories":[]}`, nil)
+	oldDay := time.Date(2026, 11, 20, 12, 0, 0, 0, time.Local)
+	if err := db.AppendArchive(1, userID, "user", "十一月二十日留下的原话", "", oldDay); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetReflectionState(1, userID, "day", "2026-11-20", "failed", reflectionMaxTries, time.Time{}, "复盘模型失败：旧错"); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.ResetReflectionFailures(1, userID); err != nil || count != 1 {
+		t.Fatalf("ResetReflectionFailures = %d, %v", count, err)
+	}
+	state, _, _ := db.GetReflectionState(1, userID, "day", "2026-11-20")
+	if state.Status != "pending" || state.Attempts != 0 || state.LastError != "" {
+		t.Fatalf("retry 复位后 state = %+v，want pending/attempts=0/last_error 清空", state)
+	}
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.Local)
+	m.tickAt(now)
+
+	state, ok, err := db.GetReflectionState(1, userID, "day", "2026-11-20")
+	if err != nil || !ok || state.Status != "done" {
+		t.Fatalf("历史日窗没有被 tickAt 重放：state=%+v ok=%v err=%v", state, ok, err)
+	}
+	found := false
+	for _, prompt := range ag.prompts {
+		if strings.Contains(prompt, "十一月二十日留下的原话") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("重放 prompt 里没有历史原话：%#v", ag.prompts)
+	}
+}
+
+// 同一宽窗也要接 pending/attempts=0 的行（不依赖 ResetReflectionFailures）。
+func TestReflectionTickReplaysHistoricalPendingDay(t *testing.T) {
+	m, db, userID, ag := newReflectionTestManager(t, `{"memories":[]}`, nil)
+	oldDay := time.Date(2026, 11, 21, 9, 0, 0, 0, time.Local)
+	if err := db.AppendArchive(1, userID, "user", "十一月二十一日留下的原话", "", oldDay); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetReflectionState(1, userID, "day", "2026-11-21", "pending", 0, time.Time{}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	m.tickAt(time.Date(2026, 12, 6, 10, 0, 0, 0, time.Local))
+
+	state, ok, err := db.GetReflectionState(1, userID, "day", "2026-11-21")
+	if err != nil || !ok || state.Status != "done" {
+		t.Fatalf("pending 历史日窗没有被重放：state=%+v ok=%v err=%v", state, ok, err)
+	}
+	if len(ag.prompts) == 0 || !strings.Contains(ag.prompts[0], "十一月二十一日留下的原话") {
+		t.Fatalf("pending 历史窗 prompt 不对：%#v", ag.prompts)
+	}
+}
+
+func TestReflectionRetryReceiptMatchesReplayBehavior(t *testing.T) {
+	if got := reflectionRetryReceipt(0); got != "没有失败中的复盘任务。" {
+		t.Fatalf("0 条回执 = %q，不能让用户以为会自动重试", got)
+	}
+	want := "已重置 2 条失败任务，下一轮复盘会自动重跑（含历史日窗）。"
+	if got := reflectionRetryReceipt(2); got != want {
+		t.Fatalf("回执 = %q，want %q", got, want)
+	}
+}

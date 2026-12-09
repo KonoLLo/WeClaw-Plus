@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"net"
 	"net/http"
@@ -87,12 +88,12 @@ func (s *Server) Run(ctx context.Context) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	go func() {
+	safego.SafeGo("server:Run", func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
-	}()
+	})
 
 	log.Printf("[api] listening on %s", s.addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

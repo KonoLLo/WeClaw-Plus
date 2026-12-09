@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/commandnorm"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"os"
 	"path/filepath"
@@ -396,7 +398,8 @@ func (m *Monitor) acceptMessages(nextBuf string, msgs []WeixinMessage) []string 
 func isStopCommand(msg WeixinMessage) bool {
 	for _, item := range msg.ItemList {
 		if item.Type == ItemTypeText && item.TextItem != nil {
-			return strings.EqualFold(strings.TrimSpace(item.TextItem.Text), "/stop")
+			// 与 handler 同一条归一链：/停止、/stop 都落到 /stop 才进 urgentQueue。
+			return strings.EqualFold(commandnorm.Normalize(item.TextItem.Text), "/stop")
 		}
 	}
 	return false
@@ -412,7 +415,7 @@ func (m *Monitor) dispatchUrgent(ctx context.Context) {
 		return
 	}
 	for _, msg := range urgent {
-		go handler(ctx, m.client, msg)
+		safego.SafeGo("monitor:dispatchUrgent:handler", func() { handler(ctx, m.client, msg) })
 	}
 }
 
@@ -443,7 +446,7 @@ func (m *Monitor) ensureWorker(ctx context.Context, userID string) {
 	wake := make(chan struct{}, 1)
 	m.workers[userID] = wake
 	m.workerWG.Add(1)
-	go m.worker(ctx, userID, wake)
+	safego.SafeGoLoop("monitor:ensureWorker:worker", func() { m.worker(ctx, userID, wake) })
 }
 
 type batchPollResult int

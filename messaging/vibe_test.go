@@ -299,6 +299,7 @@ func (a *vibeNarrateAgent) NewVibeSession(string, string, ...agent.VibeSessionOp
 // A narrated-but-unverified step must not stall the project when the system can
 // obtain the evidence itself.
 func TestVibeRunsVerificationItselfWhenModelOnlyNarrates(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
@@ -433,6 +434,7 @@ func TestVibePythonTestDirsFindsSubdirectories(t *testing.T) {
 }
 
 func TestRunVibeVerificationFallsBackToTestSubdirectory(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	python := ""
 	for _, candidate := range []string{"python3", "python"} {
 		path, err := exec.LookPath(candidate)

@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -76,6 +77,51 @@ func TestAccelerateIllnessThrottledPerDay(t *testing.T) {
 	state, _, _ = db.GetLifeState(1, "u1")
 	if state.IllnessUntilDay != "2026-12-05" {
 		t.Fatalf("next-day heal should advance once: %#v", state)
+	}
+}
+
+// R-6：病程缩短也必须“写库成功后才落 done”；失败清占位并可当天重试。
+func TestAccelerateIllnessFailureClearsClaimAndRetries(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "life-illness-retry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SaveLifeState(1, "u1", store.LifeState{
+		Illness: "fever", IllnessUntilDay: "2026-12-07", Hydration: 80, Health: 60, Fatigue: 40,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(nil, nil)
+	h.usage = db
+	h.location = time.UTC
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+
+	oldHook := lifeIllnessAccelSaveHook
+	lifeIllnessAccelSaveHook = func(int64, string, store.LifeState) error { return errors.New("save failed") }
+	t.Cleanup(func() { lifeIllnessAccelSaveHook = oldHook })
+
+	if err := h.accelerateIllness(1, "u1", now); err == nil {
+		t.Fatal("写库失败应返回错误")
+	}
+	if got := db.GetOXYZJobStatus(1, "u1", lifeIllnessAccelKind, "2026-12-03"); got != "" {
+		t.Fatalf("写库失败后不得留 done/pending：%q", got)
+	}
+	state, _, _ := db.GetLifeState(1, "u1")
+	if state.IllnessUntilDay != "2026-12-07" {
+		t.Fatalf("写库失败却改了病程：%+v", state)
+	}
+
+	lifeIllnessAccelSaveHook = nil
+	if err := h.accelerateIllness(1, "u1", now); err != nil {
+		t.Fatalf("重试应成功：%v", err)
+	}
+	state, _, _ = db.GetLifeState(1, "u1")
+	if state.IllnessUntilDay != "2026-12-06" {
+		t.Fatalf("重试没有缩短病程：%+v", state)
+	}
+	if got := db.GetOXYZJobStatus(1, "u1", lifeIllnessAccelKind, "2026-12-03"); got != "done" {
+		t.Fatalf("重试成功后应为 done：%q", got)
 	}
 }
 

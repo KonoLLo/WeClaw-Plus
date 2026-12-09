@@ -38,10 +38,10 @@ func TestOXYZSnapshotSuppressesTriggerButKeepsWeakState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	snap := h.oxyzSnapshotWithEffect(userID, "快吃药", chainTurnEffect{
+	snap, _ := h.oxyzSnapshotWithEffect(userID, "快吃药", chainTurnEffect{
 		suppressChain: true,
 		stateFact:     "Z:身体状态不佳",
-	})
+	}, snapshotClassForMessage("快吃药"))
 	if strings.Contains(snap, "嗓子疼") {
 		t.Fatalf("suppressed trigger leaked: %s", snap)
 	}
@@ -114,7 +114,7 @@ func TestAssembleSnapshotSoftToHardKeepsAll(t *testing.T) {
 		{text: strings.Repeat("软", 350), priority: 65, order: 80},
 		{text: "纠错事实", priority: 100, order: 40, hard: true},
 	}
-	out := assembleSnapshot(parts, 300, 480)
+	out, _ := assembleSnapshot(parts, 300, 480)
 	n := utf8.RuneCountInString(out)
 	if n <= 300 || n > 480 {
 		t.Fatalf("mid-range snapshot should be complete and <=480, got %d: %q", n, out)
@@ -131,7 +131,7 @@ func TestAssembleSnapshotOverHardKeepsHardAndTruncatesSoft(t *testing.T) {
 		{text: strings.Repeat("甲", 160), priority: 65, order: 80},
 		{text: "纠错事实", priority: 100, order: 40, hard: true},
 	}
-	out := assembleSnapshot(parts, 300, 480)
+	out, _ := assembleSnapshot(parts, 300, 480)
 	n := utf8.RuneCountInString(out)
 	if n > 480 {
 		t.Fatalf("snapshot over hard cap: %d", n)
@@ -202,5 +202,37 @@ func TestSnapshotMoodTierOnlyAtMidLow(t *testing.T) {
 	}
 	if strings.Contains(snap, "闷闷不乐") {
 		t.Fatalf("extreme tier should not add mid-low line: %q", snap)
+	}
+}
+
+// F3：过期事件不得再占用“现在”。ExpiresDay 一过即失活，哪怕状态仍是 active。
+func TestZEventActiveRejectsExpiredEvent(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.Local)
+	base := store.ZEvent{Status: "active", ActivateAt: now.Add(-time.Hour)}
+	expired := base
+	expired.ExpiresDay = "2026-12-04"
+	if zEventActive(expired, now) {
+		t.Fatal("过期事件仍被判为 active（F3 未修）")
+	}
+	today := base
+	today.ExpiresDay = "2026-12-05"
+	if !zEventActive(today, now) {
+		t.Fatal("当日未过期事件被误判失效")
+	}
+	noExpiry := base
+	if !zEventActive(noExpiry, now) {
+		t.Fatal("无过期日事件应保持原语义")
+	}
+	future := base
+	future.ActivateAt = now.Add(time.Hour)
+	if zEventActive(future, now) {
+		t.Fatal("未到激活时刻的事件不应算发生")
+	}
+	for _, status := range []string{"done", "cancelled"} {
+		closed := base
+		closed.Status = status
+		if zEventActive(closed, now) {
+			t.Fatalf("状态 %s 不应活跃", status)
+		}
 	}
 }

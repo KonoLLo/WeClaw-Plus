@@ -351,7 +351,8 @@ func TestMaybeLearnFromMessageEndToEnd(t *testing.T) {
 	promptMu.Lock()
 	prompt := gotPrompt
 	promptMu.Unlock()
-	if !strings.Contains(prompt, "长期记忆整理器") || !strings.Contains(prompt, "我在做一个微信机器人项目") {
+	if !strings.Contains(prompt, "长期记忆整理器") || !strings.Contains(prompt, "我在做一个微信机器人项目") ||
+		!strings.Contains(prompt, "愿望") {
 		t.Fatalf("unexpected extraction prompt: %q", prompt)
 	}
 }

@@ -60,7 +60,7 @@ jobs:
           if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
           VERSION="${RELEASE_TAG#v}"
           BINARY="WeClaw-Plus_${{ matrix.goos }}_${{ matrix.goarch }}${EXT}"
-          go build -trimpath -ldflags="-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=${VERSION}" -o "$BINARY" .
+          go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o "$BINARY" ./cmd
 
       - uses: actions/upload-artifact@v7
         with:

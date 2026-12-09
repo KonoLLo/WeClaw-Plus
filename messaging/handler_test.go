@@ -331,24 +331,32 @@ func TestHelpRegistryFormatsSectionsAsHeadingsAndCodeBlocks(t *testing.T) {
 	}
 }
 
-func TestHelpRegistryEnglishEntryUsesChineseDescriptions(t *testing.T) {
+func TestHelpRegistryEnglishEntryUsesEnglishDescriptions(t *testing.T) {
 	h := NewHandler(nil, nil)
 	h.SetAccountPolicy(AccountPolicy{Admin: true})
 	text := h.buildAccountHelp("all")
-	for _, zh := range []string{"查看命令菜单", "开始新会话", "查看角色当前状态", "后台任务与定时任务", "管理员"} {
-		if !strings.Contains(text, zh) {
-			t.Errorf("English help entry should use Chinese descriptions: %s", zh)
-		}
-	}
-	for _, en := range []string{"/help", "/new", "/stat", "/job", "/diag"} {
+	for _, en := range []string{"show this menu", "start a new conversation", "show her current state", "background and scheduled tasks", "technical status and context budget"} {
 		if !strings.Contains(text, en) {
-			t.Errorf("English help entry should keep command token %s", en)
+			t.Errorf("English help entry should use English description: %s", en)
 		}
 	}
-	for _, banned := range []string{"show this menu", "start a new conversation", "background and scheduled tasks", "technical status"} {
-		if strings.Contains(text, banned) {
-			t.Errorf("English help entry should not contain English description: %s", banned)
+	for _, token := range []string{"/help", "/new", "/stat", "/job", "/diag"} {
+		if !strings.Contains(text, token) {
+			t.Errorf("English help entry should keep command token %s", token)
 		}
+	}
+	for _, banned := range []string{"查看命令菜单", "开始新会话", "查看角色当前状态", "后台任务与定时任务", "技术状态与上下文预算"} {
+		if strings.Contains(text, banned) {
+			t.Errorf("English help entry should not contain Chinese description: %s", banned)
+		}
+	}
+
+	cn := h.buildAccountHelp("cn")
+	if !strings.Contains(cn, "查看命令菜单") {
+		t.Errorf("Chinese help should keep Chinese descriptions")
+	}
+	if strings.Contains(cn, "show this menu") {
+		t.Errorf("Chinese help should not use English descriptions")
 	}
 }
 

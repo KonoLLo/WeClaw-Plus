@@ -21,18 +21,22 @@ type LifeProfile struct {
 	Payday        int
 	IncomeLevel   string
 	WealthDay     string
-	UpdatedAt     time.Time
+	// HomeJSON 存 {"place":...,"day":...}；ItemsJSON 存 [{"name","from","day"}]。
+	// 这两个字段是“她住在哪、家里有什么、身上常用什么”的唯一权威源。
+	HomeJSON  string
+	ItemsJSON string
+	UpdatedAt time.Time
 }
 
 func (d *DB) GetLifeProfile(accountID int64, userID string) (LifeProfile, bool, error) {
 	var profile LifeProfile
 	var updated int64
 	err := d.memDB().QueryRow(`SELECT world_kind, roles_json, resources_json, needs_json, calendar_json,
-		routine_hints, wealth_state, payday, income_level, wealth_day, updated_at
+		routine_hints, wealth_state, payday, income_level, wealth_day, home_json, items_json, updated_at
 		FROM life_profile WHERE account_id=? AND user_id=?`, accountID, userID).
 		Scan(&profile.WorldKind, &profile.RolesJSON, &profile.ResourcesJSON, &profile.NeedsJSON,
 			&profile.CalendarJSON, &profile.RoutineHints, &profile.WealthState, &profile.Payday,
-			&profile.IncomeLevel, &profile.WealthDay, &updated)
+			&profile.IncomeLevel, &profile.WealthDay, &profile.HomeJSON, &profile.ItemsJSON, &updated)
 	if err == sql.ErrNoRows {
 		return LifeProfile{}, false, nil
 	}
@@ -46,17 +50,18 @@ func (d *DB) GetLifeProfile(accountID int64, userID string) (LifeProfile, bool, 
 func (d *DB) SaveLifeProfile(accountID int64, userID string, profile LifeProfile) error {
 	_, err := d.memDB().Exec(`INSERT INTO life_profile(account_id, user_id, world_kind, roles_json,
 		resources_json, needs_json, calendar_json, routine_hints, wealth_state, payday, income_level,
-		wealth_day, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		wealth_day, home_json, items_json, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, user_id) DO UPDATE SET world_kind=excluded.world_kind,
 			roles_json=excluded.roles_json, resources_json=excluded.resources_json,
 			needs_json=excluded.needs_json, calendar_json=excluded.calendar_json,
 			routine_hints=excluded.routine_hints, wealth_state=excluded.wealth_state,
 			payday=excluded.payday, income_level=excluded.income_level,
-			wealth_day=excluded.wealth_day, updated_at=excluded.updated_at`,
+			wealth_day=excluded.wealth_day, home_json=excluded.home_json,
+			items_json=excluded.items_json, updated_at=excluded.updated_at`,
 		accountID, userID, profile.WorldKind, profile.RolesJSON, profile.ResourcesJSON, profile.NeedsJSON,
 		profile.CalendarJSON, profile.RoutineHints, profile.WealthState, profile.Payday,
-		profile.IncomeLevel, profile.WealthDay, time.Now().Unix())
+		profile.IncomeLevel, profile.WealthDay, profile.HomeJSON, profile.ItemsJSON, time.Now().Unix())
 	return err
 }
 

@@ -1,8 +1,9 @@
-package cmd
+package main
 
 import (
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"net/url"
 	"os"
@@ -19,11 +20,12 @@ import (
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/fastclaw-ai/weclaw/internal/account"
+	"github.com/fastclaw-ai/weclaw/internal/policy"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
 	"github.com/fastclaw-ai/weclaw/internal/retention"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/storage"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 	"github.com/fastclaw-ai/weclaw/messaging"
 	"github.com/mdp/qrterminal/v3"
 	"github.com/spf13/cobra"
@@ -101,113 +103,29 @@ func runStart(cmd *cobra.Command, args []string) error {
 		accounts = append(accounts, localStoredCredential(creds))
 	}
 
-	// Load config and auto-detect agents
-	cfg, err := config.Load()
-	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
-	}
-	if err := requireAPIToken(); err != nil {
-		return err
-	}
-
-	ilink.ConfigureChannel(cfg.Channel.BotAgent, cfg.Channel.RouteTag)
-	ilink.ConfigureInbound(cfg.Inbound.DebounceMS, cfg.Inbound.MaxBatch, cfg.Inbound.AttachmentDebounceMS)
-	messaging.ConfigureMediaDownload(cfg.Channel.MediaDownload.TimeoutMS, cfg.Channel.MediaDownload.IdleTimeoutMS)
-	messaging.ConfigureErrorNotices(cfg.Channel.ErrorNotices)
-
-	if config.DetectAndConfigure(cfg) {
-		if err := config.Save(cfg); err != nil {
-			log.Printf("Warning: failed to save auto-detected config: %v", err)
-		} else {
-			path, _ := config.ConfigPath()
-			log.Printf("Auto-detected agents saved to %s", path)
-		}
-	}
-
-	// Log all available agents
-	if len(cfg.Agents) > 0 {
-		names := make([]string, 0, len(cfg.Agents))
-		for name := range cfg.Agents {
-			names = append(names, name)
-		}
-		log.Printf("Available agents: %v (default: %s)", names, cfg.DefaultAgent)
-	}
-
-	// Serialize runtime config writes: /model and /search source can save from
-	// separate message goroutines and must not interleave truncated writes.
-	var cfgSaveMu sync.Mutex
-	saveCfg := func(mutate func()) error {
-		cfgSaveMu.Lock()
-		defer cfgSaveMu.Unlock()
-		mutate()
-		return config.Save(cfg)
-	}
-
-	officeRoots := []string{messaging.DefaultAttachmentWorkspace()}
-	if cfg.SaveDir != "" {
-		officeRoots = append(officeRoots, cfg.SaveDir)
-	}
-	if cfg.Vibe.Root != "" {
-		officeRoots = append(officeRoots, cfg.Vibe.Root)
-	}
-	if cfg.ServerShell.WorkDir != "" {
-		officeRoots = append(officeRoots, cfg.ServerShell.WorkDir)
-	}
-	officeEditor, err := messaging.NewOfficeEditor(cfg.Office, officeRoots)
-	if err != nil {
-		log.Printf("[office] disabled: %v", err)
-	} else if officeEditor != nil {
-		log.Printf("[office] enabled roots=%v", officeRoots)
-	}
-
-	// Create handler with an agent factory for on-demand agent creation
 	var runtimeServices accountRuntimeServices
 	legacyAccount := store.Account{ID: legacyDefaultAccountID}
-	handler := messaging.NewHandler(
-		func(ctx context.Context, name string) agent.Agent {
-			admin := false
-			if runtimeServices.db != nil {
-				if current, ok, err := runtimeServices.db.GetAccount(legacyDefaultAccountID); err == nil && ok {
-					admin = current.IsAdmin
-				}
-			}
-			baseCfg, err := accountAgentBaseConfig(cfg, legacyDefaultAccountID, admin)
-			if err != nil {
-				log.Printf("[account] 主账号 OS 身份不可用：%v", err)
-				return nil
-			}
-			if runtime.GOOS != "windows" {
-				baseCfg.ServerShell.User = account.AccountUsername(legacyDefaultAccountID)
-				baseCfg.ServerShell.WorkDir = filepath.Join(account.AccountRoot(legacyDefaultAccountID), "shell")
-			}
-			persona, personaSet := accountPersona(runtimeServices, legacyDefaultAccountID)
-			applyAccountPersonaConfig(baseCfg, persona, personaSet)
-			baseCfg.ServerShell.PrivilegeChecker = func() bool { return accountIsAdminID(runtimeServices, legacyDefaultAccountID) }
-			if runtimeServices.db != nil && runtimeServices.secrets != nil && runtimeServices.catalog != nil {
-				if accountCfg, ok := accountAgentConfigFor(runtimeServices, legacyAccount, name); ok {
-					return createHTTPAgent(ctx, baseCfg, name, accountCfg, accountOfficeFor(runtimeServices, legacyDefaultAccountID))
-				}
-			}
-			return createAgentByName(ctx, baseCfg, name, accountOfficeFor(runtimeServices, legacyDefaultAccountID))
-		},
-		func(name string) error {
-			return saveCfg(func() { cfg.DefaultAgent = name })
-		},
-	)
-	handler.SetVideoAnalyzer(newGeminiVideoAnalyzer(cfg))
-	location := time.Local
-	tz := strings.TrimSpace(cfg.Timezone)
-	if tz == "" {
-		tz = strings.TrimSpace(cfg.Heartbeat.Timezone)
+	deps, err := buildApp(ctx, &runtimeServices, &legacyAccount)
+	if err != nil {
+		return err
 	}
-	if tz != "" {
-		if parsed, err := time.LoadLocation(tz); err == nil {
-			location = parsed
-		} else {
-			log.Printf("[time] invalid timezone %q, using local: %v", tz, err)
-		}
+	cfg := deps.cfg
+	saveCfg := deps.saveCfg
+	officeEditor := deps.officeEditor
+	handler := deps.handler
+	location := deps.location
+
+	// 全部有效凭据的 client 表：cron/heartbeat/主动搭话/API 四处共用这一份权威源。
+	// 必须在第一个 engine goroutine 启动之前建好。
+	var clients []*ilink.Client
+	botClients := make(map[string]*ilink.Client)
+	for _, c := range accounts {
+		client := ilink.NewClient(c.Credentials)
+		clients = append(clients, client)
+		botClients[c.Credentials.ILinkBotID] = client
 	}
-	handler.SetTimeLocation(location)
+	// legacy 默认身份在 DB 打开、账号同步之后由 resolveLegacySender 单一入口解析。
+	var firstClient *ilink.Client
 
 	dbPath, err := store.DefaultDBPath()
 	var taskCenter *messaging.TaskCenter
@@ -217,7 +135,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 	var memoryStore *messaging.MemoryStore
 	var appStore *store.DB
 	var accountStorage *storage.Manager
-	var accountVault *vault.Vault
+	var accountVault *secrets.Vault
 	var accountRoots []string
 	providerCatalog := provider.Default()
 	splitPaths, splitErr := store.SplitPaths(cfg.Storage.Split, cfg.Storage.Dir, dbPath)
@@ -231,13 +149,17 @@ func runStart(cmd *cobra.Command, args []string) error {
 		appStore = openedStore
 		accountStorage = newStorageManager(appStore)
 		defer appStore.Close()
-		go store.StartMaintenance(ctx, appStore)
-		go messaging.StartArchiveColdStorage(ctx, appStore)
-		go StartStorageRetention(ctx, appStore, accountStorage)
+		safego.SafeGoLoop("start:runStart:StartMaintenance", func() { store.StartMaintenance(ctx, appStore) })
+		safego.SafeGoLoop("start:runStart:StartArchiveColdStorage", func() { messaging.StartArchiveColdStorage(ctx, appStore) })
+		safego.SafeGoLoop("start:runStart:StartStorageRetention", func() { StartStorageRetention(ctx, appStore, accountStorage) })
 		if err := syncAccountsWithStore(appStore, accounts); err != nil {
 			log.Printf("Warning: failed to sync account registry: %v", err)
 		}
 		migrateLegacyPersona(appStore, cfg, legacyDefaultAccountID)
+		firstClient, err = resolveLegacySender(appStore, &legacyAccount, accounts)
+		if err != nil {
+			return err
+		}
 		if runtime.GOOS != "windows" {
 			registered, err := appStore.ListAccounts()
 			if err != nil {
@@ -256,7 +178,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 				}
 			}
 		}
-		secretVault, vaultErr := vault.Open(weclawDir())
+		secretVault, vaultErr := secrets.Open(weclawDir())
 		if vaultErr != nil {
 			return fmt.Errorf("账号密钥库不可用，拒绝启动：%w", vaultErr)
 		} else {
@@ -287,7 +209,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			checkpointManager.SetUserResolver(accountShellUser)
 		}
 		handler.SetCheckpointManager(checkpointManager)
-		go checkpointManager.StartCleanup(ctx)
+		safego.SafeGoLoop("start:runStart:checkpointManager.StartCleanup", func() { checkpointManager.StartCleanup(ctx) })
 		handler.SetUsageStore(appStore)
 		handler.SetSessionStore(appStore)
 		handler.SetOXYZConfig(cfg.OXYZ)
@@ -362,6 +284,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 		if err := appStore.MigrateAutoSearchDefaultOff(); err != nil {
 			log.Printf("Warning: failed to turn auto search off for existing accounts: %v", err)
 		}
+		if err := appStore.MigrateCapabilityOverrides(); err != nil {
+			log.Printf("Warning: failed to migrate capability overrides: %v", err)
+		}
 		handler.SetAccountID(legacyDefaultAccountID)
 		log.Printf("[account] main handler stores conversation state under account %d", legacyDefaultAccountID)
 	}
@@ -378,7 +303,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		if len(cfg.AllowedUsers) > 0 {
 			vibe.SetLegacyOwner(cfg.AllowedUsers[0])
 		}
-		go vibe.StartCleanup(ctx)
+		safego.SafeGoLoop("start:runStart:vibe.StartCleanup", func() { vibe.StartCleanup(ctx) })
 		log.Printf("[vibe] enabled root=%s", cfg.Vibe.Root)
 		if runtime.GOOS != "windows" {
 			vibe.SetShellUserResolver(accountShellUser)
@@ -421,6 +346,17 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}
 
 	extraMonitorBots := make(map[string]struct{})
+	// 批 13G-2（方案 A）：启动存活的装配收口到 monitorAssembly。
+	// 上一版五根针全是"本体针"——把 :674/:681/:685 三段接线整块摘掉，套件照样全绿。
+	// 守卫与 wg 的**接线**搬进本类型后，摘任一段都有针会红。判据与字面量逐字不改，
+	// 所以上线认件（双向 A/B）不用重跑。
+	monitors := &monitorAssembly{
+		closeStore: func() {
+			if appStore != nil {
+				appStore.CloseAsync(5 * time.Second)
+			}
+		},
+	}
 	var accountRuntimes *runtimeManager
 	runtimeServices = accountRuntimeServices{
 		cfg: cfg, db: appStore, secrets: accountVault, catalog: providerCatalog,
@@ -450,17 +386,11 @@ func runStart(cmd *cobra.Command, args []string) error {
 					return nil
 				}
 				botFor := func(accountID int64) string {
-					if accountID == legacyDefaultAccountID && len(accounts) > 0 {
-						return accounts[0].Credentials.ILinkBotID
-					}
-					if rt := accountRuntimes.Get(accountID); rt != nil && rt.creds != nil {
-						return rt.creds.ILinkBotID
-					}
-					return ""
+					return legacyBotFor(firstClient, legacyAccount, accountRuntimes, accountID)
 				}
 				reflection := messaging.NewReflectionManager(appStore, readDB, memoryStore, agentFor, botFor, location, cfg.Reflection.DailyTokenBudget)
 				handler.SetReflectionManager(reflection)
-				go reflection.Start(ctx)
+				safego.SafeGoLoop("start:runStart:reflection.Start", func() { reflection.Start(ctx) })
 				budget := cfg.Reflection.DailyTokenBudget
 				if budget <= 0 {
 					budget = 20000
@@ -468,23 +398,24 @@ func runStart(cmd *cobra.Command, args []string) error {
 				log.Printf("[reflection] scheduler started (day/week/month, budget=%d tokens)", budget)
 				if cfg.OXYZ.EnabledOrDefault() {
 					retellOn := cfg.OXYZ.Retell == nil || *cfg.OXYZ.Retell
-					go messaging.StartOXYZNightly(ctx, appStore, agentFor, location, retellOn, cfg.Life)
+					// 批 12（P1-23b）：签名收口为每账号 resolver；此处仍对所有账号返回同一个 cfg.Life
+					// ⇒ 行为与改前逐字相同。P2-1 落地时必须换成与聊天侧同一个三层解析 resolver，不得各写一份。
+					safego.SafeGoLoop("start:runStart:StartOXYZNightly", func() {
+						messaging.StartOXYZNightly(ctx, appStore, agentFor, location, retellOn,
+							func(int64) config.LifeConfig { return cfg.Life })
+					})
 					log.Printf("[oxyz] nightly scheduler started (retell=%v)", retellOn)
 				}
 				if cfg.OXYZ.EnabledOrDefault() && (cfg.OXYZ.Proactive == nil || *cfg.OXYZ.Proactive) {
-					sendProactive := func(accountID int64, userID, text string) error {
-						client := accountRuntimes.AccountClients()[accountID]
-						if client == nil {
-							return fmt.Errorf("账号客户端未就绪")
-						}
-						return messaging.SendTextReply(ctx, client, userID, text, "", messaging.NewClientID())
-					}
+					sendProactive := newProactiveSender(ctx, appStore, botClients)
 					allowProactive := func(id int64) bool {
 						account, ok, err := appStore.GetAccount(id)
 						return err == nil && ok && account.Status == "active"
 					}
-					go messaging.StartOXYZProactive(ctx, appStore, agentFor, botFor, sendProactive,
-						allowProactive, location)
+					safego.SafeGoLoop("start:runStart:StartOXYZProactive", func() {
+						messaging.StartOXYZProactive(ctx, appStore, agentFor, botFor, sendProactive,
+							allowProactive, location, cfg.OXYZ)
+					})
 					log.Printf("[oxyz] proactive engine started (all active accounts)")
 				}
 				messaging.StartDiskAlert(ctx, appStore, func() []messaging.DiskAlertTarget {
@@ -501,22 +432,19 @@ func runStart(cmd *cobra.Command, args []string) error {
 				})
 			}
 		}
-		legacyAccount.OwnerUserID = accounts[0].Credentials.ILinkUserID
+		// 同上：默认账号的微信主人按 DB 的 bot_id 对号，不能拿"第一条凭据"顶替。
+		// DB 已给出主人时以 DB 为准；DB 缺主人才按"实际发送身份"回落同一条凭据，
+		// 保证 client 与 openid 归属同源。
+		if strings.TrimSpace(legacyAccount.OwnerUserID) == "" {
+			legacyAccount.OwnerUserID = legacyOwnerUserID(legacyAccount, accounts, firstClient)
+		}
 		installAccountPolicy(handler, runtimeServices, legacyDefaultAccountID)
 		if dir := accountSaveDir(legacyDefaultAccountID); dir != "" {
 			handler.SetSaveDir(dir)
 		}
 		handler.SetAccountSetup(accountSetupFor(runtimeServices, legacyAccount, handler))
 		if allAccounts, err := appStore.ListAccounts(); err == nil {
-			for _, item := range allAccounts {
-				if item.ID == legacyDefaultAccountID || item.Status != "active" || item.BotID == "" {
-					continue
-				}
-				extraMonitorBots[item.BotID] = struct{}{}
-				account := item
-				go accountRuntimes.RunMonitor(ctx, account)
-				log.Printf("[account] started independent runtime for account %d (bot_id=%s)", item.ID, item.BotID)
-			}
+			monitors.wireIndependentRuntimes(ctx, allAccounts, legacyDefaultAccountID, extraMonitorBots, accountRuntimes.RunMonitor)
 		}
 		loginCallbacks := messaging.AccountLoginCallbacks{
 			FetchQR: func(loginCtx context.Context) (string, string, error) {
@@ -558,12 +486,15 @@ func runStart(cmd *cobra.Command, args []string) error {
 				if _, err := accountRuntimes.Start(ctx, registered); err != nil {
 					return 0, err
 				}
-				go accountRuntimes.RunMonitor(ctx, registered)
+				monitors.startManaged(ctx, registered, accountRuntimes.RunMonitor)
 				return registered.ID, nil
 			},
 		}
 		handler.SetAccountLoginCallbacks(loginCallbacks)
 		accountRuntimes.SetLoginCallbacks(loginCallbacks)
+	}
+	if firstClient == nil {
+		return fmt.Errorf("legacy 默认身份未解析（账号数据库不可用？）")
 	}
 
 	var metas []messaging.AgentMeta
@@ -608,8 +539,6 @@ func runStart(cmd *cobra.Command, args []string) error {
 	if cronStore != nil {
 		handler.SetCronStore(cronStore)
 
-		// Use the first account's client for sending cron messages
-		firstClient := ilink.NewClient(accounts[0].Credentials)
 		targetUser := cfg.Heartbeat.TargetUser
 
 		mainAgent := func(name string) agent.Agent {
@@ -629,27 +558,8 @@ func runStart(cmd *cobra.Command, args []string) error {
 			}
 			return handler.ScopedUser(rawUserID)
 		})
-		cronScheduler.SetRouteResolver(func(botID string) (*ilink.Client, func(string) agent.Agent, bool) {
-			if botID == firstClient.BotID() {
-				return firstClient, mainAgent, true
-			}
-			ref, ok := accountRuntimeBots(accountRuntimes)[botID]
-			if !ok {
-				return nil, nil, false
-			}
-			owned := ref.handler
-			return ref.client, func(name string) agent.Agent {
-				if name == "" {
-					return owned.GetDefaultAgent()
-				}
-				ag, err := owned.GetAgent(ctx, name)
-				if err != nil {
-					return nil
-				}
-				return ag
-			}, true
-		})
-		go cronScheduler.Start(ctx)
+		cronScheduler.SetRouteResolver(buildCronRouteDeps(ctx, firstClient, accountRuntimes, botClients, appStore, legacyDefaultAccountID, mainAgent))
+		safego.SafeGoLoop("start:runStart:cronScheduler.Start", func() { cronScheduler.Start(ctx) })
 
 		// Start heartbeat runner
 		if cfg.Heartbeat.Enabled {
@@ -657,7 +567,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				log.Printf("Warning: failed to start heartbeat runner: %v", err)
 			} else {
-				go hbRunner.Start(ctx)
+				safego.SafeGoLoop("start:runStart:hbRunner.Start", func() { hbRunner.Start(ctx) })
 			}
 		}
 	}
@@ -674,7 +584,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			}
 		}
 	}
-	go func() {
+	safego.SafeGo("start:runStart", func() {
 		if initialDefaultAgent == "" {
 			log.Println("No default agent configured, staying in echo mode")
 			return
@@ -691,16 +601,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 		} else {
 			handler.SetDefaultAgent(initialDefaultAgent, ag)
 		}
-	}()
+	})
 
 	// Start HTTP API server for sending messages
-	var clients []*ilink.Client
-	botClients := make(map[string]*ilink.Client)
-	for _, c := range accounts {
-		client := ilink.NewClient(c.Credentials)
-		clients = append(clients, client)
-		botClients[c.Credentials.ILinkBotID] = client
-	}
 	// Resolve API addr: flag > env/config > default
 	apiAddr := cfg.APIAddr // already includes env override from loadEnv
 	if apiAddrFlag != "" {
@@ -720,11 +623,11 @@ func runStart(cmd *cobra.Command, args []string) error {
 		client, ok := botClients[botID]
 		return client, handler.ContextTokens(), ok
 	})
-	go func() {
+	safego.SafeGo("start:runStart+2", func() {
 		if err := apiServer.Run(ctx); err != nil {
 			log.Printf("API server error: %v", err)
 		}
-	}()
+	})
 
 	for _, c := range clients {
 		if err := c.NotifyStart(ctx); err != nil {
@@ -742,27 +645,279 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}()
 
 	// Start monitors immediately — they will use echo mode until agent is ready
-	go handler.StartMediaCleanup(ctx)
+	safego.SafeGoLoop("start:runStart:StartMediaCleanup", func() { handler.StartMediaCleanup(ctx) })
 	log.Printf("Starting message bridge for %d account(s)...", len(accounts))
 
-	var wg sync.WaitGroup
 	for _, creds := range accounts {
 		if _, managed := extraMonitorBots[creds.Credentials.ILinkBotID]; managed {
 			continue
 		}
-		wg.Add(1)
-		go func(c *ilink.Credentials) {
-			defer wg.Done()
-			runMonitorWithRestart(ctx, c, handler)
-		}(creds.Credentials)
+		monitors.startUnmanaged(creds.Credentials, func(c *ilink.Credentials) { runMonitorWithRestart(ctx, c, handler) })
 	}
-
-	wg.Wait()
-	if appStore != nil {
-		appStore.CloseAsync(5 * time.Second)
+	if err := monitors.await(ctx, len(accounts)); err != nil {
+		return err
 	}
 	log.Println("All monitors stopped")
 	return nil
+}
+
+// resolveCronRoute 是 cron/heartbeat 路由的唯一解析点：
+// 先 managed runtime（账号自己的 handler），再全部有效凭据（未纳管账号走
+// legacy handler），两者都没有才判不可用。顺序与 API 层同一权威源。
+func resolveCronRoute(ctx context.Context, firstClient *ilink.Client, runtimes *runtimeManager, botClients map[string]*ilink.Client, isManaged func(string) bool, mainAgent func(string) agent.Agent) func(string) (*ilink.Client, func(string) agent.Agent, bool) {
+	return func(botID string) (*ilink.Client, func(string) agent.Agent, bool) {
+		if ref, ok := accountRuntimeBots(runtimes)[botID]; ok {
+			owned := ref.handler
+			return ref.client, func(name string) agent.Agent {
+				if name == "" {
+					return owned.GetDefaultAgent()
+				}
+				ag, err := owned.GetAgent(ctx, name)
+				if err != nil {
+					return nil
+				}
+				return ag
+			}, true
+		}
+		// 兜底只服务"本来就未纳管"的账号。已注册的独立账号若 runtime 没起来，
+		// 借用 legacy handler 等于拿账号 1 的人设/助手、用别人的 bot 发出去；
+		// 宁可让这条失败落账（F2 有 3 次上限），也不跨账号借身份。
+		// isManaged=nil 是装配错误（未知归属），同样按拒绝处理，不允许 fail-open。
+		refused, reason := false, "unavailable"
+		if client, ok := botClients[botID]; ok {
+			if isManaged != nil && !isManaged(botID) {
+				return client, mainAgent, true
+			}
+			refused = true
+			if isManaged == nil {
+				reason = "nil_isManaged"
+			} else {
+				reason = "managed_missing_runtime"
+			}
+		}
+		runtimeKeys := make([]string, 0)
+		for key := range accountRuntimeBots(runtimes) {
+			runtimeKeys = append(runtimeKeys, key)
+		}
+		sort.Strings(runtimeKeys)
+		firstBot := ""
+		if firstClient != nil {
+			firstBot = firstClient.BotID()
+		}
+		log.Printf("[cron] route unavailable: bot=%q firstClient=%q runtimeKeys=%v botClients=%d managedFallbackRefused=%t reason=%s",
+			botID, firstBot, runtimeKeys, len(botClients), refused, reason)
+		return nil, nil, false
+	}
+}
+
+// legacyBotFor 是默认账号发送身份的单一判定：复盘与主动搭话都靠它拿 bot。
+// 必须用实际发送 client（firstClient）的身份；firstClient 未就绪才退回 DB 身份。
+// 读 legacyAccount.BotID 零值正是 P1-23 的形状，此函数是防回归针的落点。
+func legacyBotFor(firstClient *ilink.Client, legacyAccount store.Account, runtimes *runtimeManager, accountID int64) string {
+	if accountID == legacyDefaultAccountID {
+		if firstClient != nil {
+			return firstClient.BotID()
+		}
+		return legacyAccount.BotID
+	}
+	if runtimes != nil {
+		if rt := runtimes.Get(accountID); rt != nil && rt.creds != nil {
+			return rt.creds.ILinkBotID
+		}
+	}
+	return ""
+}
+
+// legacyOwnerUserID 决定入站白名单兜底用的主人 openid：DB 已给出主人必须保留；
+// DB 缺主人才按实际发送 client 的 bot 在凭据表里对号取 openid，
+// 保证 client 与 openid 归属同源，禁止拿“第一条凭据”猜主人。
+func legacyOwnerUserID(legacyAccount store.Account, accounts []ilink.StoredCredential, sender *ilink.Client) string {
+	if strings.TrimSpace(legacyAccount.OwnerUserID) != "" {
+		return legacyAccount.OwnerUserID
+	}
+	if len(accounts) == 0 || accounts[0].Credentials == nil {
+		return ""
+	}
+	ownerCreds := accounts[0].Credentials
+	if sender != nil {
+		for _, c := range accounts {
+			if c.Credentials != nil && c.Credentials.ILinkBotID == sender.BotID() {
+				ownerCreds = c.Credentials
+				break
+			}
+		}
+	}
+	return ownerCreds.ILinkUserID
+}
+
+// resolveLegacySender 是 legacy 默认身份的单一装配入口：
+// 先从 DB 装载默认账号（BotID/OwnerUserID 的唯一权威源），再解析发送 client。
+// 禁止在别处零值构造后再各自补字段——那正是 P1-23 的形状。
+func resolveLegacySender(db *store.DB, account *store.Account, accounts []ilink.StoredCredential) (*ilink.Client, error) {
+	if db != nil {
+		if current, ok, err := db.GetAccount(account.ID); err == nil && ok {
+			*account = current
+		}
+	}
+	return resolveLegacyClient(accounts, account.BotID, account.ID)
+}
+
+// resolveLegacyClient 决定 legacy 默认身份的发送 client：
+// 先按 DB 默认账号的 bot_id 在凭据表里对号；DB 未绑定才回落第一条凭据（必打 Warning）。
+// 启动行 `[start] legacy default account %d routed via bot %q` 也在这里打，
+// 它是上线冒烟的最快判据。
+func resolveLegacyClient(accounts []ilink.StoredCredential, legacyBotID string, legacyAccountID int64) (*ilink.Client, error) {
+	if legacyBotID != "" {
+		for _, c := range accounts {
+			if c.Credentials != nil && c.Credentials.ILinkBotID == legacyBotID {
+				client := ilink.NewClient(c.Credentials)
+				log.Printf("[start] legacy default account %d routed via bot %q", legacyAccountID, client.BotID())
+				return client, nil
+			}
+		}
+	}
+	if len(accounts) == 0 || accounts[0].Credentials == nil {
+		return nil, fmt.Errorf("没有可用的机器人凭据")
+	}
+	log.Printf("Warning: legacy default account has no bound credential (db_bot_id=%q); falling back to first stored credential %q",
+		legacyBotID, accounts[0].Credentials.ILinkBotID)
+	client := ilink.NewClient(accounts[0].Credentials)
+	log.Printf("[start] legacy default account %d routed via bot %q", legacyAccountID, client.BotID())
+	return client, nil
+}
+
+// buildCronRouteDeps 是 cron 路由的实参装配点（唯一）：把 isManaged 的判定
+// 与三层解析一起收进来，测试直接打这个构造，改错实参即红。
+func buildCronRouteDeps(ctx context.Context, firstClient *ilink.Client, runtimes *runtimeManager, botClients map[string]*ilink.Client, db *store.DB, legacyAccountID int64, mainAgent func(string) agent.Agent) func(string) (*ilink.Client, func(string) agent.Agent, bool) {
+	isManaged := func(botID string) bool {
+		if db == nil {
+			return false
+		}
+		account, ok, err := db.GetAccountByBotID(botID)
+		return err == nil && ok && account.Status == "active" && account.ID != legacyAccountID
+	}
+	return resolveCronRoute(ctx, firstClient, runtimes, botClients, isManaged, mainAgent)
+}
+
+// newProactiveSender 是主动搭话的发送工厂（唯一）：与 cron 共用凭据表。
+func newProactiveSender(ctx context.Context, db *store.DB, botClients map[string]*ilink.Client) func(accountID int64, userID, text string) error {
+	return func(accountID int64, userID, text string) error {
+		client, botID := resolveProactiveClient(db, accountID, botClients)
+		if client == nil {
+			return fmt.Errorf("账号客户端未就绪（account=%d bot=%q）", accountID, botID)
+		}
+		return messaging.SendTextReply(ctx, client, userID, text, "", messaging.NewClientID())
+	}
+}
+
+// resolveProactiveClient 与 cron 同一权威源：按账号的 bot_id 查全部凭据，
+// 不再只看 managed runtime（未纳管账号的主动搭话此前必然"客户端未就绪"）。
+func resolveProactiveClient(db *store.DB, accountID int64, botClients map[string]*ilink.Client) (*ilink.Client, string) {
+	if db == nil {
+		return nil, ""
+	}
+	account, ok, err := db.GetAccount(accountID)
+	if err != nil || !ok {
+		return nil, ""
+	}
+	return botClients[account.BotID], account.BotID
+}
+
+// monitorAssembly 是"启动存活"这条链的单一装配点（批 13G-2 方案 A）。
+// 里面装 1.6.3-fix.1 的全部判据：两类 monitor 的登记、守卫 1、启动行、wg.Wait、守卫 2、脏退出关库。
+// 搬动只改位置，**判据与字面量逐字同 v1** ⇒ 现网取证与二进制认件（双向 A/B）不必重跑。
+type monitorAssembly struct {
+	wg        sync.WaitGroup
+	managed   int
+	unmanaged int
+	// closeStore 在守卫命中（脏退出）与正常收尾时都必须被调用。
+	// 注入而非直调 appStore：否则"守卫红了但库没关"这种脏退出无针可查（13G-2 第六根针）。
+	closeStore func()
+}
+
+// startManaged 把一个独立账号 runtime 纳入 wg（fix.1 ②③ 的收口点，两个调用点共用）。
+// 运行期打点 `managed monitor added` 是给登录回调那个调用点用的替身防线：
+// 启动期那行 waiting 汇总只打一次，登录账号进没进 wg 在那行上看不出来（评审 13G-2 指出）。
+func (a *monitorAssembly) startManaged(ctx context.Context, account store.Account, run func(context.Context, store.Account)) {
+	a.wg.Add(1)
+	a.managed++
+	log.Printf("[start] managed monitor added (account=%d, total=%d)", account.ID, a.managed)
+	safego.Run1("start:startManaged", account, func(acct store.Account) {
+		defer a.wg.Done()
+		run(ctx, acct)
+	})
+}
+
+// startUnmanaged 把一条未被独立 runtime 接管的凭据纳入 wg（fix.1 ③）。
+// ctx 由调用方在 run 闭包里绑好（runMonitorWithRestart 需要 handler，签名不收 ctx）。
+func (a *monitorAssembly) startUnmanaged(creds *ilink.Credentials, run func(*ilink.Credentials)) {
+	a.wg.Add(1)
+	a.unmanaged++
+	safego.Run1("start:startUnmanaged", creds, func(c *ilink.Credentials) {
+		defer a.wg.Done()
+		run(c)
+	})
+}
+
+// wireIndependentRuntimes 是启动期"给已有账号补独立 runtime"那段循环的装配（fix.1 ②）。
+// 抽出来是为了让"这里改成裸 goroutine"这种回退**能被针打到**；跳过条件与日志文案原样保留。
+func (a *monitorAssembly) wireIndependentRuntimes(ctx context.Context, accounts []store.Account, skipAccountID int64, extra map[string]struct{}, run func(context.Context, store.Account)) int {
+	added := 0
+	for _, item := range accounts {
+		if item.ID == skipAccountID || item.Status != "active" || item.BotID == "" {
+			continue
+		}
+		extra[item.BotID] = struct{}{}
+		account := item
+		a.startManaged(ctx, account, run)
+		log.Printf("[account] started independent runtime for account %d (bot_id=%s)", item.ID, item.BotID)
+		added++
+	}
+	return added
+}
+
+// await 是三段守卫的**接线**：守卫 1 → 启动行 → wg.Wait → 守卫 2 → 收尾关库。
+// 任何一段被摘，13G-2 的接线针必须红（13G 那版只有本体针，摘整块接线照样绿）。
+func (a *monitorAssembly) await(ctx context.Context, credentials int) error {
+	// 守卫 1（fix.1 ④）：无 monitor 可跑时必须可见 FATAL ＋ 非 0 退出码，
+	// 否则进程静默秒退，而 unit 是 Restart=always ⇒ 变成看不见的重启循环。
+	if err := noMonitorToRunError(a.managed, a.unmanaged, credentials); err != nil {
+		log.Printf("[start] FATAL: %v", err)
+		a.closeStore()
+		return err
+	}
+	log.Print(waitingOnMonitorsLine(a.managed, a.unmanaged))
+	a.wg.Wait()
+	// 守卫 2（fix.1 ⑥）：wg 全部返回但 ctx 没被取消 ⇒ 不是正常停服，是 monitor 集体退出。
+	if err := monitorsExitedWithoutShutdown(ctx, a.managed, a.unmanaged); err != nil {
+		log.Printf("[start] FATAL: %v", err)
+		a.closeStore()
+		return err
+	}
+	a.closeStore()
+	return nil
+}
+
+// noMonitorToRunError 是 fix.1 守卫 1 的判据本体。字面量必须与 v1 逐字同形：
+// 现网取证与二进制认件（字面量双向 A/B）都按这几串搜。
+func noMonitorToRunError(managed, unmanaged, credentials int) error {
+	if managed+unmanaged != 0 {
+		return nil
+	}
+	return fmt.Errorf("no monitor to run (managed=%d, credentials=%d)", managed, credentials)
+}
+
+// monitorsExitedWithoutShutdown 是 fix.1 守卫 2 的判据本体。
+func monitorsExitedWithoutShutdown(ctx context.Context, managed, unmanaged int) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	return fmt.Errorf("all monitors exited without shutdown request (managed=%d, unmanaged=%d)", managed, unmanaged)
+}
+
+// waitingOnMonitorsLine 把启动期的"有多少 monitor 在跑"落成一行可读日志（fix.1 ⑤）。
+func waitingOnMonitorsLine(managed, unmanaged int) string {
+	return fmt.Sprintf("[start] waiting on %d managed-account monitor(s) + %d unmanaged credential(s)", managed, unmanaged)
 }
 
 // runMonitorWithRestart runs a monitor with automatic restart on failure.
@@ -957,18 +1112,74 @@ func newVideoGen(cfg *config.Config) *agent.VideoGen {
 	return g
 }
 
-// createAgentByName creates and starts an agent by its config name.
-// Returns nil if the agent is not configured or fails to start.
-func createAgentByName(ctx context.Context, cfg *config.Config, name string, office *messaging.OfficeEditor) agent.Agent {
-	return createAgentByNameWithCwd(ctx, cfg, name, "", office)
+// logNoFallbackConfigured 是 B4-① 的唯一出口：哪些账号在单点裸跑必须一条 grep 可答。
+func logNoFallbackConfigured(agentName string, accountID int64, providers int) {
+	log.Printf("[agent] no fallback configured (agent=%q, account_id=%d, providers=%d)", agentName, accountID, providers)
 }
 
-func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd string, office *messaging.OfficeEditor) agent.Agent {
+func enabledProviderCount(db *store.DB, accountID int64) int {
+	if db == nil {
+		return 0
+	}
+	providers, err := db.ListAccountProviders(accountID)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, p := range providers {
+		if p.Enabled {
+			n++
+		}
+	}
+	return n
+}
+
+// accountShellChecker 是 P1-13 的三层解析：全局"装没装" AND（账号三态 → 身份默认）。
+// 返回的闭包给 ServerShell.CapabilityChecker 用：false 时命令被显式拒绝、回执可见。
+func accountShellChecker(services accountRuntimeServices, accountID int64) func() bool {
+	return func() bool {
+		if services.cfg == nil || !services.cfg.ServerShell.Enabled {
+			return false
+		}
+		if services.db == nil {
+			return policy.IdentityDefault(accountIsAdminID(services, accountID))
+		}
+		settings, err := services.db.GetAccountSettings(accountID)
+		if err != nil {
+			return policy.IdentityDefault(accountIsAdminID(services, accountID))
+		}
+		return settings.ShellEnabled
+	}
+}
+
+func countHTTPAgents(cfg *config.Config) int {
+	n := 0
+	for _, c := range cfg.Agents {
+		if c.Type == "http" {
+			n++
+		}
+	}
+	return n
+}
+
+// createAgentByName creates and starts an agent by its config name.
+// Returns nil if the agent is not configured or fails to start.
+// 批 8 R9：persona/personaSet 由调用方传入，在这里——**最终消费点**——由
+// withAccountPersona 统一写入。收口前人设是在 baseCfg.Agents 上整体覆写的
+// （applyAccountPersonaConfig），与账号路径的 cfg.SystemPrompt 是两个构造点。
+// ⚠ 传 ("", false) 表示「未设置」，此时保留 AgentConfig 原有的 SystemPrompt
+// （全局 config 的 legacy 兜底），与收口前 set==false 的行为逐字一致。
+func createAgentByName(ctx context.Context, cfg *config.Config, name string, office *messaging.OfficeEditor, persona string, personaSet bool, accountID int64, shellAllowed func() bool) agent.Agent {
+	return createAgentByNameWithCwd(ctx, cfg, name, "", office, persona, personaSet, accountID, shellAllowed)
+}
+
+func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd string, office *messaging.OfficeEditor, persona string, personaSet bool, accountID int64, shellAllowed func() bool) agent.Agent {
 	agCfg, ok := cfg.Agents[name]
 	if !ok {
 		log.Printf("[agent] %q not found in config", name)
 		return nil
 	}
+	agCfg = withAccountPersona(agCfg, persona, personaSet)
 	workDir := agCfg.Cwd
 	if cwd != "" {
 		workDir = cwd
@@ -1005,7 +1216,7 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 		log.Printf("[agent] created CLI agent: %s (command=%s, type=%s, model=%s)", name, agCfg.Command, agCfg.Type, agCfg.Model)
 		return ag
 	case "http":
-		primary := createHTTPAgent(ctx, cfg, name, agCfg, office)
+		primary := createHTTPAgent(ctx, cfg, name, agCfg, office, shellAllowed)
 		if primary == nil {
 			return nil
 		}
@@ -1015,7 +1226,11 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 			if !ok || fallbackCfg.Type != "http" {
 				continue
 			}
-			if fallback := createHTTPAgent(ctx, cfg, fallbackName, fallbackCfg, office); fallback != nil {
+			// 批 8 R9：fallback agent 也必须走唯一写入点——旧实现是整体覆写
+			// baseCfg.Agents，覆盖面包含 fallback；只套主 agent 会让 fallback
+			// 拿不到人设（行为变更）。
+			fallbackCfg = withAccountPersona(fallbackCfg, persona, personaSet)
+			if fallback := createHTTPAgent(ctx, cfg, fallbackName, fallbackCfg, office, shellAllowed); fallback != nil {
 				fallbacks[fallbackName] = fallback
 			}
 		}
@@ -1023,6 +1238,8 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 			log.Printf("[agent] model fallback routing enabled for %q: %v", name, agCfg.FallbackAgents)
 			return agent.NewRoutingAgent(primary, fallbacks, agCfg.FallbackAgents)
 		}
+		// 空集必须留痕：否则"配了 fallback 却一个都没构造出来"与"根本没配"在日志上不可区分。
+		logNoFallbackConfigured(name, accountID, countHTTPAgents(cfg))
 		return primary
 	default:
 		log.Printf("[agent] unknown type %q for %q", agCfg.Type, name)
@@ -1030,7 +1247,7 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 	}
 }
 
-func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg config.AgentConfig, office *messaging.OfficeEditor) *agent.HTTPAgent {
+func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg config.AgentConfig, office *messaging.OfficeEditor, shellAllowed func() bool) *agent.HTTPAgent {
 	if agCfg.Endpoint == "" {
 		log.Printf("[agent] HTTP agent %q has no endpoint", name)
 		return nil
@@ -1047,6 +1264,7 @@ func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg
 			shell = agent.NewServerShell(cfg.ServerShell.TimeoutSeconds, cfg.ServerShell.MaxOutputKB, cfg.ServerShell.User)
 			shell.AllowPrivileged = cfg.ServerShell.AllowPrivileged
 			shell.PrivilegeChecker = cfg.ServerShell.PrivilegeChecker
+			shell.CapabilityChecker = shellAllowed
 			shell.WorkDir = strings.TrimSpace(cfg.ServerShell.WorkDir)
 			if err := shell.Validate(); err != nil {
 				log.Printf("[agent] server shell NOT enabled: %v", err)

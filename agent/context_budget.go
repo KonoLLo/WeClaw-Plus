@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/internal/atomicfile"
 )
@@ -164,38 +165,118 @@ func (a *HTTPAgent) summaryPath(conversationID string) string {
 	return filepath.Join(home, ".weclaw", "context", a.stateKey+"-"+hex.EncodeToString(sum[:8])+".json")
 }
 
-func (a *HTTPAgent) loadSummary(conversationID string) string {
-	a.mu.Lock()
-	summary, ok := a.summaries[conversationID]
-	a.mu.Unlock()
-	if ok {
-		return summary
+// summaryState is both the persisted summary and its audit trail. Old files
+// contain only a JSON string; loadSummaryState accepts that form and upgrades
+// it in memory without discarding the text.
+type summaryState struct {
+	Text                 string `json:"text"`
+	SessionID            string `json:"session_id,omitempty"`
+	CoveredFromMessageID int64  `json:"covered_from_message_id,omitempty"`
+	CoveredToMessageID   int64  `json:"covered_to_message_id,omitempty"`
+	CoveredFromUnix      int64  `json:"covered_from_unix,omitempty"`
+	CoveredToUnix        int64  `json:"covered_to_unix,omitempty"`
+	CoveredMessages      int    `json:"covered_messages,omitempty"`
+	Attempts             int    `json:"attempts,omitempty"`
+	ErrorCount           int    `json:"error_count,omitempty"`
+	LastError            string `json:"last_error,omitempty"`
+	LastAttemptUnix      int64  `json:"last_attempt_unix,omitempty"`
+	UpdatedUnix          int64  `json:"updated_unix,omitempty"`
+}
+
+func (a *HTTPAgent) loadSummaryStateLocked(conversationID string) summaryState {
+	if a.summaries == nil {
+		a.summaries = make(map[string]summaryState)
+	}
+	if state, ok := a.summaries[conversationID]; ok {
+		return state
 	}
 	data, err := os.ReadFile(a.summaryPath(conversationID))
 	if err != nil {
-		return ""
+		return summaryState{}
 	}
-	var stored string
-	if json.Unmarshal(data, &stored) != nil {
-		return ""
+	var stored summaryState
+	if json.Unmarshal(data, &stored) == nil {
+		a.summaries[conversationID] = stored
+		return stored
 	}
-	a.mu.Lock()
-	a.summaries[conversationID] = stored
-	a.mu.Unlock()
+	var legacy string
+	if json.Unmarshal(data, &legacy) != nil {
+		return summaryState{}
+	}
+	stored.Text = legacy
+	if stored.Text != "" {
+		a.summaries[conversationID] = stored
+	}
 	return stored
 }
 
-func (a *HTTPAgent) saveSummary(conversationID, summary string) {
+func (a *HTTPAgent) loadSummaryState(conversationID string) summaryState {
 	a.mu.Lock()
-	a.summaries[conversationID] = summary
-	a.mu.Unlock()
-	data, _ := json.Marshal(summary)
-	if err := atomicfile.WriteFile(a.summaryPath(conversationID), data, 0o600); err != nil {
+	defer a.mu.Unlock()
+	return a.loadSummaryStateLocked(conversationID)
+}
+
+func (a *HTTPAgent) loadSummary(conversationID string) string {
+	return a.loadSummaryState(conversationID).Text
+}
+
+// writeSummaryFile and writeSummaryMemory are package seams for the lock
+// boundary tests; production always uses the real atomic writer and map.
+var writeSummaryFile = atomicfile.WriteFile
+
+var writeSummaryMemory = func(a *HTTPAgent, conversationID string, state summaryState) {
+	if a.summaries == nil {
+		a.summaries = make(map[string]summaryState)
+	}
+	a.summaries[conversationID] = state
+}
+
+// updateSummaryState is the only write entry for summary state. The whole
+// load -> mutate -> memory -> disk cycle runs under a.mu, so a stale snapshot
+// cannot overwrite a newer one. Callers must do model/network work before
+// entering here; mutate must not call back into the agent.
+func (a *HTTPAgent) updateSummaryState(conversationID string, mutate func(*summaryState)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state := a.loadSummaryStateLocked(conversationID)
+	mutate(&state)
+	writeSummaryMemory(a, conversationID, state)
+	data, _ := json.Marshal(state)
+	if err := writeSummaryFile(a.summaryPath(conversationID), data, 0o600); err != nil {
 		log.Printf("[context] failed to persist summary for %s: %v", conversationID, err)
 	}
 }
 
-func (a *HTTPAgent) compactHistory(ctx context.Context, conversationID string, older []ChatMessage, existing string) (string, error) {
+// mergeSummaryText lets the caller's freshly generated summary win only when
+// nobody changed this state while its model call was in flight. CoveredTo is
+// the durable cursor; UpdatedUnix/Text also catch a live compaction, which
+// updates text without moving the backfill cursor.
+func mergeSummaryText(dst *summaryState, base summaryState, text string) {
+	if dst.CoveredToMessageID > base.CoveredToMessageID ||
+		dst.UpdatedUnix > base.UpdatedUnix ||
+		dst.Text != base.Text {
+		return
+	}
+	dst.Text = text
+}
+
+// mergeSummaryCoverage only moves the traceability window forward. CoveredFrom
+// is filled once, CoveredTo takes the max, and message count accumulates.
+func mergeSummaryCoverage(dst *summaryState, first, last HistoryMessageMeta, count int) {
+	if first.ID > 0 && dst.CoveredFromMessageID == 0 {
+		dst.CoveredFromMessageID = first.ID
+		dst.CoveredFromUnix = first.CreatedAt
+	}
+	if last.ID > 0 && last.ID > dst.CoveredToMessageID {
+		dst.CoveredToMessageID = last.ID
+		dst.CoveredToUnix = last.CreatedAt
+	}
+	if count > 0 {
+		dst.CoveredMessages += count
+	}
+}
+
+func (a *HTTPAgent) summarizeOlder(ctx context.Context, existing string, older []ChatMessage) (string, error) {
 	if len(older) == 0 {
 		return existing, nil
 	}
@@ -217,9 +298,56 @@ func (a *HTTPAgent) compactHistory(ctx context.Context, conversationID string, o
 	if summary == "" {
 		return existing, fmt.Errorf("模型返回了空摘要")
 	}
-	summary = truncateToTokens(summary, 1800)
-	a.saveSummary(conversationID, summary)
-	return summary, nil
+	return truncateToTokens(summary, 1800), nil
+}
+
+func (a *HTTPAgent) compactHistory(ctx context.Context, conversationID string, older []ChatMessage, existing string) (string, error) {
+	if len(older) == 0 {
+		return existing, nil
+	}
+	base := a.loadSummaryState(conversationID)
+	baseText := base.Text
+	if baseText == "" {
+		baseText = existing
+	}
+	summary, err := a.summarizeOlder(ctx, baseText, older)
+	now := time.Now().Unix()
+	var finalText string
+	var attempts, errors int
+	var lastError string
+	a.updateSummaryState(conversationID, func(state *summaryState) {
+		state.Attempts++
+		if err != nil {
+			state.ErrorCount++
+			state.LastError = truncateToRunes(err.Error(), 200)
+		} else {
+			mergeSummaryText(state, base, summary)
+			state.LastError = ""
+		}
+		state.LastAttemptUnix = now
+		state.UpdatedUnix = now
+		finalText = state.Text
+		attempts = state.Attempts
+		errors = state.ErrorCount
+		lastError = state.LastError
+	})
+	if err != nil {
+		log.Printf("[context] summary_failed conversation=%s attempts=%d errors=%d err=%s",
+			conversationID, attempts, errors, lastError)
+		return finalText, err
+	}
+	return finalText, nil
+}
+
+func truncateToRunes(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit])
 }
 
 // summaryPrompt keeps two audiences apart: chat summaries preserve feelings,
@@ -233,93 +361,15 @@ func summaryPrompt(style, input string) string {
 		"不要罗列文件路径等技术细节（除非用户自己在意），不要写旁白，不超过 1200 字。\n\n" + input
 }
 
-func (a *HTTPAgent) buildMessagesWithBudget(ctx context.Context, conversationID string, content any) ([]ChatMessage, error) {
-	limit := a.currentLimit()
-	systemTokens := EstimateTokens(a.systemPromptText())
-	if a.shell != nil || a.office != nil || a.knowledgeHandler() != nil {
-		systemTokens += toolDefinitionTokenReserve
-	}
-	currentTokens := estimateContentTokens(content)
-	available := limit.MaxInputTokens - systemTokens - currentTokens - limit.ReserveOutputTokens
-	if available < 0 {
-		maxCurrent := limit.MaxInputTokens - systemTokens - limit.ReserveOutputTokens
-		if maxCurrent <= 0 {
-			return nil, fmt.Errorf("当前请求超出模型上下文预算")
-		}
-		switch value := content.(type) {
-		case string:
-			content = truncateToTokens(value, maxCurrent)
-		case []chatContentPart:
-			parts := append([]chatContentPart(nil), value...)
-			for i := range parts {
-				if parts[i].Type == "text" {
-					parts[i].Text = truncateToTokens(parts[i].Text, maxCurrent)
-				}
-			}
-			content = parts
-		default:
-			return nil, fmt.Errorf("当前请求超出模型上下文预算")
-		}
-		currentTokens = estimateContentTokens(content)
-		available = limit.MaxInputTokens - systemTokens - currentTokens - limit.ReserveOutputTokens
-		if available < 0 {
-			return nil, fmt.Errorf("当前附件或请求超出模型上下文预算")
-		}
-	}
-
-	a.mu.Lock()
-	history := append([]ChatMessage(nil), a.history[conversationID]...)
-	a.mu.Unlock()
-	existingSummary := a.loadSummary(conversationID)
-	historyBudget := limit.HistoryBudgetTokens
-	if historyBudget > available {
-		historyBudget = available
-	}
-	recent, older := splitHistoryByBudget(history, historyBudget)
-	summary := existingSummary
-	if len(older) > 0 {
-		compacted, err := a.compactHistory(ctx, conversationID, older, summary)
-		if err != nil {
-			log.Printf("[context] compaction failed for %s: %v", conversationID, err)
-		} else {
-			summary = compacted
-		}
-	}
-
-	messages := make([]ChatMessage, 0, len(recent)+3)
-	if a.systemPrompt != "" {
-		messages = append(messages, ChatMessage{Role: "system", Content: a.systemPrompt})
-	}
-	if summary != "" {
-		messages = append(messages, ChatMessage{Role: "system", Content: "以下是早期对话摘要：\n" + summary})
-	}
-	messages = append(messages, recent...)
-	messages = append(messages, ChatMessage{Role: "user", Content: content})
-
-	for estimateMessagesTokens(messages) > limit.MaxInputTokens-limit.ReserveOutputTokens && len(recent) > 0 {
-		recent = recent[1:]
-		messages = messages[:0]
-		if a.systemPrompt != "" {
-			messages = append(messages, ChatMessage{Role: "system", Content: a.systemPrompt})
-		}
-		if summary != "" {
-			messages = append(messages, ChatMessage{Role: "system", Content: "以下是早期对话摘要：\n" + summary})
-		}
-		messages = append(messages, recent...)
-		messages = append(messages, ChatMessage{Role: "user", Content: content})
-	}
-	return messages, nil
-}
+// summarySystemPrefix 标记"早期对话摘要"那一段 system，dump 靠它把人设段与摘要段分开。
+const summarySystemPrefix = "以下是早期对话摘要：\n"
 
 func (a *HTTPAgent) ContextStatus(conversationID string) string {
 	limit := a.currentLimit()
 	a.mu.Lock()
 	historyTokens := estimateMessagesTokens(a.history[conversationID])
-	summary := a.summaries[conversationID]
 	a.mu.Unlock()
-	if summary == "" {
-		summary = a.loadSummary(conversationID)
-	}
+	summary := a.loadSummary(conversationID)
 	return fmt.Sprintf("模型：%s\n输入预算：%d Token\n输出上限：%d Token\n历史预算：%d Token\n当前历史：%d Token\n摘要：%d Token\nRPM/TPM/RPD：%d/%d/%d\n并发上限：%d",
 		a.currentModel(), limit.MaxInputTokens, limit.MaxOutputTokens, limit.HistoryBudgetTokens,
 		historyTokens, EstimateTokens(summary), limit.RPM, limit.TPM, limit.RPD, limit.MaxConcurrency)
@@ -340,6 +390,22 @@ func (a *HTTPAgent) CompactNow(ctx context.Context, conversationID string) error
 func (a *HTTPAgent) clearSummary(conversationID string) {
 	a.mu.Lock()
 	delete(a.summaries, conversationID)
+	delete(a.summaryScope, conversationID)
 	a.mu.Unlock()
 	_ = os.Remove(a.summaryPath(conversationID))
+}
+
+func (a *HTTPAgent) setSummaryScope(conversationID, sessionID string) {
+	a.mu.Lock()
+	if a.summaryScope == nil {
+		a.summaryScope = make(map[string]string)
+	}
+	a.summaryScope[conversationID] = sessionID
+	a.mu.Unlock()
+}
+
+func (a *HTTPAgent) summaryScopeMatches(conversationID, sessionID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.summaryScope[conversationID] == sessionID
 }

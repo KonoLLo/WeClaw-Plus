@@ -22,7 +22,7 @@ func TestCronStore_AddListDelete(t *testing.T) {
 		t.Fatal("expected empty store")
 	}
 
-	job := CronJob{Name: "test", Enabled: true, Schedule: "every:5m", Message: "hello"}
+	job := CronJob{Name: "test", Enabled: true, Schedule: "every:5m", Message: "hello", UserID: "u", BotID: "b"}
 	if err := store.Add(job); err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestCronStore_AddListDelete(t *testing.T) {
 	}
 
 	// Delete
-	if err := store.Delete(jobs[0].ID); err != nil {
+	if err := store.DeleteOwned(jobs[0].ID, "u", "b"); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.List()) != 0 {
@@ -86,7 +86,7 @@ func TestCronStore_DeleteNotFound(t *testing.T) {
 	store := NewCronStore(filepath.Join(dir, "jobs.json"))
 	_ = store.Load()
 
-	if err := store.Delete("nonexistent"); err == nil {
+	if err := store.DeleteOwned("nonexistent", "u", "b"); err == nil {
 		t.Fatal("expected error for nonexistent ID")
 	}
 }
@@ -370,7 +370,7 @@ func TestCronStoreMutationFailureRollsBackMemory(t *testing.T) {
 	if err := store.Add(CronJob{ID: "ghost"}); err == nil {
 		t.Fatal("add should fail when persistence fails")
 	}
-	if err := store.Delete("keep"); err == nil {
+	if err := store.DeleteOwned("keep", "u", "b"); err == nil {
 		t.Fatal("delete should fail when persistence fails")
 	}
 	if err := store.SetEnabled("keep", false); err == nil {
@@ -524,7 +524,7 @@ func TestCronRetryWaitsUntilRetryAfter(t *testing.T) {
 	job := <-s.workers
 	s.running.Delete(job.ID)
 	retryAt := time.Now().Add(time.Hour)
-	if err := store.RetryExecution(job.ID, job.State.PendingExecution.ID, retryAt); err != nil {
+	if err := store.RetryExecution(job.ID, job.State.PendingExecution.ID, retryAt, "测试重试"); err != nil {
 		t.Fatal(err)
 	}
 	s.tick(context.Background())
@@ -629,5 +629,48 @@ func TestRecurringJobKeptAfterSuccess(t *testing.T) {
 	}
 	if got.State.NextRunAt.IsZero() {
 		t.Fatal("recurring job should get a next run time")
+	}
+}
+
+// F2：重试必须有限次、每次失败都落账（Attempts/ErrorCount/LastError），
+// 到顶后转终态 error 并停止每 30 秒永久刷。
+func TestCronRetryIsBoundedAndRecorded(t *testing.T) {
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	job := CronJob{
+		ID: "bounded", Name: "提醒：喝水", Enabled: true, Schedule: "every:1h",
+		Message: "喝水", UserID: "u", BotID: "missing-bot", Direct: true,
+		State: JobState{
+			NextRunAt:        time.Now().Add(-time.Minute),
+			PendingExecution: &CronExecution{ID: "e1", ScheduledAt: time.Now()},
+		},
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	s := NewCronScheduler(store, nil, "", nil)
+	for i := 0; i < cronMaxRetryAttempts; i++ {
+		cur, ok := store.Get("bounded")
+		if !ok {
+			t.Fatal("job disappeared during retry")
+		}
+		s.executeJob(context.Background(), cur)
+	}
+	cur, _ := store.Get("bounded")
+	if cur.State.PendingExecution == nil || cur.State.PendingExecution.Attempts != cronMaxRetryAttempts {
+		t.Fatalf("attempts=%+v, want %d", cur.State.PendingExecution, cronMaxRetryAttempts)
+	}
+	if cur.State.ErrorCount != cronMaxRetryAttempts || cur.State.LastStatus != "error" || cur.State.LastError == "" {
+		t.Fatalf("重试期间未落账：%+v", cur.State)
+	}
+	s.executeJob(context.Background(), cur)
+	final, _ := store.Get("bounded")
+	if final.State.PendingExecution != nil {
+		t.Fatalf("到顶后仍保留待重试：%+v", final.State.PendingExecution)
+	}
+	if final.State.LastStatus != "error" || final.State.LastError == "" {
+		t.Fatalf("到顶后未转终态错误：%+v", final.State)
 	}
 }

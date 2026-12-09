@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -132,12 +133,12 @@ func (a *HTTPAgent) ProbeModels(ctx context.Context) []ModelProbe {
 	var wg sync.WaitGroup
 	for i, m := range list {
 		wg.Add(1)
-		go func(i int, m string) {
+		safego.Run2("model_pool:ProbeModels", i, m, func(i int, m string) {
 			defer wg.Done()
 			pctx, pcancel := context.WithTimeout(ctx, probePerModelTimeout)
 			defer pcancel()
 			out[i] = a.probeOne(pctx, m)
-		}(i, m)
+		})
 	}
 	wg.Wait()
 	return out

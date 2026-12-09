@@ -294,6 +294,20 @@ func ensureCompanionSchema(conn *sql.DB) error {
 			updated_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS life_social_ties_user ON life_social_ties(account_id, user_id, id)`,
+		// life_social_events 是“她和某个具体的人之间发生过什么”的唯一权威源：
+		// ties 只存关系属性与待办义务，memory_entries 存用户视角的回忆，三者不互抄。
+		`CREATE TABLE IF NOT EXISTS life_social_events (
+			account_id INTEGER NOT NULL,
+			user_id TEXT NOT NULL,
+			day TEXT NOT NULL,
+			tie_name TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL,
+			source TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY(account_id, user_id, day, tie_name, kind, summary)
+		)`,
+		`CREATE INDEX IF NOT EXISTS life_social_events_day ON life_social_events(account_id, user_id, day)`,
 		`CREATE TABLE IF NOT EXISTS life_private_facts (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			account_id INTEGER NOT NULL,
@@ -1002,9 +1016,33 @@ func (d *DB) ListReflectionStates(accountID int64, userID string, limit int) ([]
 	return out, rows.Err()
 }
 
+// ListDueReflectionDayKeys returns historical day windows that still owe a run
+// and whose retry time has passed. The scheduler uses it to replay days that
+// fell out of the single "yesterday" candidate (P1-31).
+func (d *DB) ListDueReflectionDayKeys(accountID int64, userID string, now time.Time) ([]string, error) {
+	rows, err := d.memDB().Query(`SELECT period_key FROM reflection_state
+		WHERE account_id=? AND user_id=? AND kind='day'
+		  AND status IN ('pending','failed') AND attempts<3
+		  AND (next_retry_at=0 OR next_retry_at<=?)
+		ORDER BY period_key ASC`, accountID, userID, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
 // ResetReflectionFailures re-arms failed reflection tasks for one user.
 func (d *DB) ResetReflectionFailures(accountID int64, userID string) (int64, error) {
-	res, err := d.memDB().Exec(`UPDATE reflection_state SET status='pending', attempts=0, next_retry_at=0, updated_at=?
+	res, err := d.memDB().Exec(`UPDATE reflection_state SET status='pending', attempts=0, next_retry_at=0, last_error='', updated_at=?
 		WHERE account_id=? AND user_id=? AND status='failed'`, time.Now().Unix(), accountID, userID)
 	if err != nil {
 		return 0, err

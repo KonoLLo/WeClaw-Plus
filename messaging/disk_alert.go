@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"time"
 
@@ -28,7 +29,7 @@ func StartDiskAlert(ctx context.Context, db *store.DB, targets func() []DiskAler
 	if db == nil || targets == nil {
 		return
 	}
-	go func() {
+	safego.SafeGoLoop("disk_alert:StartDiskAlert", func() {
 		alerted := make(map[string]time.Time)
 		check := func() {
 			size, err := db.DatabaseBytes()
@@ -64,5 +65,5 @@ func StartDiskAlert(ctx context.Context, db *store.DB, targets func() []DiskAler
 				check()
 			}
 		}
-	}()
+	})
 }

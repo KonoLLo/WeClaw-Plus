@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"runtime/debug"
 	"strconv"
@@ -35,7 +36,30 @@ var lifePreSettleModules = []lifeTickModule{
 	{name: "economy", run: runLifeEconomyTick},
 }
 
-var lifePostTickModules []lifeTickModule
+var lifePostTickModules = []lifeTickModule{
+	{name: "work_missed_wage", run: runLifeWorkMissedWage},
+	{name: "post_tick", run: runLifePostTickSettle},
+}
+
+// lifePostTickSettleHook is nil in production; tests use it to force a failed
+// settlement without corrupting the ledger.
+var lifePostTickSettleHook func(accountID int64, userID, day string) error
+
+// runLifePostTickSettle 是每天的收尾补跑：先占住当天 post_tick 键，再补一次
+// 经济结算；只有结算成功才把键落成 done，失败会清掉占位，当天仍可重试。
+func runLifePostTickSettle(ctx context.Context, db *store.DB, cfg config.LifeConfig, accountID int64, userID string, now time.Time) (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	day := now.Format("2006-01-02")
+	return db.RunClaimedOXYZJobAt(accountID, userID, "post_tick", day, now, func() error {
+		if lifePostTickSettleHook != nil {
+			return lifePostTickSettleHook(accountID, userID, day)
+		}
+		_, err := runLifeEconomyTick(ctx, db, cfg, accountID, userID, now)
+		return err
+	})
+}
 
 func runLifePreSettle(ctx context.Context, db *store.DB, cfg config.LifeConfig, accountID int64, userID string, now time.Time) lifeTickOutcome {
 	return runLifeModules(ctx, db, cfg, accountID, userID, now, lifePreSettleModules)
@@ -90,6 +114,46 @@ func runLifeLedgerReplay(ctx context.Context, db *store.DB, cfg config.LifeConfi
 		log.Printf("[life-ledger] replay account:%d/user:%s done=%d alert=%d", accountID, userID, done, alerts)
 	}
 	return false, nil
+}
+
+const (
+	lifeCareMedicineKind    = "care_medicine"
+	lifeCareMedicineCents   = int64(2000) // 20 元/次
+	lifeCareLedgerTimeout   = 5 * time.Second
+	lifeCareMedicineRefPref = ":care:medicine"
+)
+
+// applyLifeImmediateCare charges one medicine fee per day after a heal/close
+// signal has already been applied. It first claims the day key atomically, so
+// concurrent heals never reach the ledger and never manufacture CAS conflicts
+// or dead letters. Any ledger error is parked in the dead-letter queue for the
+// nightly replay; this never blocks or delays the reply.
+func (h *Handler) applyLifeImmediateCare(accountID int64, userID string, now time.Time) {
+	if h == nil || h.usage == nil || !h.lifeSettings().Economy {
+		return
+	}
+	day := now.Format("2006-01-02")
+	claimed, err := h.usage.TryMarkOXYZJobAt(accountID, userID, lifeCareMedicineKind, day, "claimed", now)
+	if err != nil || !claimed {
+		return
+	}
+	entry := store.LifeLedgerEntry{
+		Day:         day,
+		AmountCents: -lifeCareMedicineCents,
+		Category:    "medicine",
+		Description: "买药",
+		Source:      "immediate",
+		RefKey:      day + lifeCareMedicineRefPref,
+		StrictDebit: true,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lifeCareLedgerTimeout)
+	defer cancel()
+	if _, _, err := h.usage.ApplyLifeLedger(ctx, accountID, userID, entry); err != nil {
+		if enqueueErr := h.usage.EnqueueLifeDeadletter(ctx, accountID, userID, entry, err.Error()); enqueueErr != nil {
+			log.Printf("[life-ledger] deadletter enqueue failed account:%d/user:%s ref=%s: %v (ledger err: %v)",
+				accountID, userID, entry.RefKey, enqueueErr, err)
+		}
+	}
 }
 
 // runLifeEconomyTick settles yesterday for a user who already has an active
@@ -234,7 +298,7 @@ func (h *Handler) maybeHealLifeTick(userID string) {
 	if _, loaded := lifeHealInFlight.LoadOrStore(key, struct{}{}); loaded {
 		return
 	}
-	go func() {
+	safego.SafeGo("life_engine:maybeHealLifeTick", func() {
 		defer lifeHealInFlight.Delete(key)
 		now := time.Now().In(h.timeLocation())
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -246,5 +310,5 @@ func (h *Handler) maybeHealLifeTick(userID string) {
 		}
 		outcome := runLifePreSettle(ctx, db, cfg, accountID, userID, now)
 		recordLifeTickResult(db, accountID, userID, outcome, now)
-	}()
+	})
 }

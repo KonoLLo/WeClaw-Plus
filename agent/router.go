@@ -85,6 +85,33 @@ func (a *RoutingAgent) ResetSession(ctx context.Context, conversationID string) 
 	return "", nil
 }
 
+// SetSystemPromptProvider 把运行时身份入口同时挂到主/备用 agent，避免账号路径
+// 因启用 fallback 而退回构造期原文（与 HTTPAgent 的单入口语义一致）。
+func (a *RoutingAgent) SetSystemPromptProvider(provider func(string) string) {
+	a.primary.SetSystemPromptProvider(provider)
+	for _, fallback := range a.fallbacks {
+		fallback.SetSystemPromptProvider(provider)
+	}
+}
+
+func (a *RoutingAgent) SnapshotHistory(conversationID string) []ChatMessage {
+	return a.active().SnapshotHistory(conversationID)
+}
+
+func (a *RoutingAgent) RestoreHistory(conversationID string, messages []ChatMessage) {
+	a.primary.RestoreHistory(conversationID, messages)
+	for _, fallback := range a.fallbacks {
+		fallback.RestoreHistory(conversationID, messages)
+	}
+}
+
+func (a *RoutingAgent) RestoreHistoryWithMeta(conversationID, sessionID string, messages []ChatMessage, meta []HistoryMessageMeta) {
+	a.primary.RestoreHistoryWithMeta(conversationID, sessionID, messages, meta)
+	for _, fallback := range a.fallbacks {
+		fallback.RestoreHistoryWithMeta(conversationID, sessionID, messages, meta)
+	}
+}
+
 func (a *RoutingAgent) Models() []string     { return a.primary.Models() }
 func (a *RoutingAgent) CurrentModel() string { return a.primary.CurrentModel() }
 func (a *RoutingAgent) SetModel(name string) error {
@@ -112,8 +139,9 @@ func (a *RoutingAgent) ChatClean(ctx context.Context, message string) (string, e
 	return a.chat(ctx, "clean", "clean", message, nil)
 }
 
-func (a *RoutingAgent) ChatWithPersona(ctx context.Context, message string) (string, error) {
-	return a.chat(ctx, "persona", "persona", message, nil)
+// ChatWithPersona 把真实会话 scope 透传下去（P0-11b：按会话取身份）。
+func (a *RoutingAgent) ChatWithPersona(ctx context.Context, conversationID, message string) (string, error) {
+	return a.chat(ctx, conversationID, "persona_scoped", message, nil)
 }
 
 func (a *RoutingAgent) NewVibeSession(workDir, shellUser string, options ...VibeSessionOptions) (VibeChatter, error) {
@@ -126,7 +154,7 @@ func (a *RoutingAgent) chat(ctx context.Context, conversationID, kind string, co
 		return reply, err
 	}
 	fallbackErr := a.newFallbackError(a.active(), err)
-	if conversationID != "clean" && conversationID != "persona" {
+	if conversationID != "clean" && conversationID != "persona" && kind != "persona_scoped" {
 		a.stageFallback(conversationID, kind, content, attachments, fallbackErr)
 	}
 	return "", fallbackErr
@@ -140,22 +168,21 @@ func (a *RoutingAgent) call(ctx context.Context, target *HTTPAgent, conversation
 	case "clean":
 		message, _ := content.(string)
 		return target.ChatClean(ctx, message)
-	case "persona":
+	case "persona_scoped":
 		message, _ := content.(string)
-		return target.ChatWithPersona(ctx, message)
+		return target.ChatWithPersona(ctx, conversationID, message)
 	default:
 		message, _ := content.(string)
 		return target.Chat(ctx, conversationID, message)
 	}
 }
 
+// isModelUnavailable 与 messaging 侧的分类同源（批 13 · A13）：
+// 判据本体只有 ClassifyAgentError 一处，这里不再各写一份「类型 + 状态码」判断。
+// 语义逐字不变：只有 429 / >=500 / *RateLimitError 算「模型不可用」。
 func isModelUnavailable(err error) bool {
-	var statusErr *HTTPStatusError
-	if errors.As(err, &statusErr) {
-		return statusErr.Status == 429 || statusErr.Status >= 500
-	}
-	var rateErr *RateLimitError
-	return errors.As(err, &rateErr)
+	retryable, _ := ClassifyAgentError(err)
+	return retryable
 }
 
 func (a *RoutingAgent) newFallbackError(target *HTTPAgent, cause error) *FallbackRequiredError {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"log"
 	"net/url"
@@ -101,7 +102,7 @@ func cloneGitHubRepository(ctx context.Context, repoURL, target, username string
 	}
 	var exceeded atomic.Bool
 	done := make(chan struct{})
-	go func() {
+	safego.SafeGoLoop("workspace_import:cloneGitHubRepository", func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -122,7 +123,7 @@ func cloneGitHubRepository(ctx context.Context, repoURL, target, username string
 				}
 			}
 		}
-	}()
+	})
 	err = cmd.Wait()
 	close(done)
 	if exceeded.Load() {

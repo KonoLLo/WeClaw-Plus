@@ -93,7 +93,8 @@ func TestEventSampling365DayProfile(t *testing.T) {
 		}
 	}
 	total := float64(counts[0] + counts[1] + counts[2])
-	for i, want := range []float64{0.55, 0.35, 0.10} {
+	// P1-12 需求变更：日事件条数分布由 55/35/10 调整为 30/55/15。
+	for i, want := range []float64{0.30, 0.55, 0.15} {
 		got := float64(counts[i]) / total
 		if got < want-0.07 || got > want+0.07 {
 			t.Fatalf("count=%d day ratio %.3f want %.2f±0.07", i, got, want)

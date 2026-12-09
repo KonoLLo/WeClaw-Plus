@@ -7,8 +7,8 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 )
 
 // MigrationResult reports what was copied from the legacy global config. It
@@ -22,7 +22,7 @@ type MigrationResult struct {
 	PrimaryAgent string
 }
 
-func MigrateLegacyAgents(db *store.DB, secretVault *vault.Vault, catalog *provider.Catalog, cfg *config.Config, accountID int64) (MigrationResult, error) {
+func MigrateLegacyAgents(db *store.DB, secretVault *secrets.Vault, catalog *provider.Catalog, cfg *config.Config, accountID int64) (MigrationResult, error) {
 	var result MigrationResult
 	if db == nil || secretVault == nil || catalog == nil || cfg == nil || accountID <= 0 {
 		return result, errors.New("账号配置迁移参数不完整")
@@ -102,12 +102,10 @@ func MigrateLegacyAgents(db *store.DB, secretVault *vault.Vault, catalog *provid
 		}
 	}
 	if result.PrimaryAgent != "" {
-		settings, err := db.GetAccountSettings(accountID)
-		if err != nil {
-			return result, err
-		}
-		settings.DefaultAgent = result.PrimaryAgent
-		if err := db.SetAccountSettings(accountID, settings); err != nil {
+		// P2-9：启动期迁移只写默认助手一个字段。整份 SetAccountSettings 会把
+		// nil override 经 explicitOverride 物化成解析值（admin⇒1），使三态列的
+		// NULL 语义每次启动被破坏。
+		if err := db.SetAccountDefaultAgent(accountID, result.PrimaryAgent); err != nil {
 			return result, err
 		}
 	}

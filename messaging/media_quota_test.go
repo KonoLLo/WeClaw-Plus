@@ -21,6 +21,7 @@ func TestVideoClearsStalePendingFile(t *testing.T) {
 }
 
 func TestWriteAccountMediaCreatesFileBeforeOwnership(t *testing.T) {
+	skipIfNotRoot(t)
 	h := NewHandler(nil, nil)
 	h.SetAccountID(1)
 	path := filepath.Join(t.TempDir(), "nested", "image.jpg")

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"net"
 	"net/http"
@@ -178,6 +179,9 @@ func truncateText(s string, max int) string {
 type pageResolver struct {
 	allowPrivate bool
 	lookupIPAddr func(context.Context, string) ([]net.IPAddr, error)
+	// dial 只给测试注入用（nil＝生产默认 net.Dialer）。B3-b 的"一路 panic 必须能被判定"针
+	// 需要一个可控的 panic 源，否则只能靠真实网络偶发。
+	dial func(context.Context, string, string) (net.Conn, error)
 }
 
 func (r *pageResolver) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -211,12 +215,34 @@ func (r *pageResolver) DialContext(ctx context.Context, network, address string)
 		err  error
 	}
 	results := make(chan dialResult, len(ips))
-	dialer := &net.Dialer{Timeout: pageFetchTimeout, KeepAlive: 30 * time.Second}
+	// 批 B3-b：投递放进 defer。消费方是 `for ; remaining > 0; remaining--` 计数式收，
+	// 一路 panic 就永远少一次接收 ⇒ 整页抓取挂死。这里让"中断"也投一条可判定的 error。
+	dial := r.dial
+	if dial == nil {
+		dialer := &net.Dialer{Timeout: pageFetchTimeout, KeepAlive: 30 * time.Second}
+		dial = dialer.DialContext
+	}
 	for _, ip := range ips {
-		go func(ip net.IP) {
-			conn, err := dialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+		safego.Run1("page_text:DialContext", ip, func(ip net.IP) {
+			delivered := false
+			defer func() {
+				if delivered {
+					return
+				}
+				rec := recover()
+				reason := "提前返回"
+				if rec != nil {
+					reason = fmt.Sprintf("panic: %v", rec)
+				}
+				results <- dialResult{err: fmt.Errorf("拨号这一路中断（%s）", reason)}
+				if rec != nil {
+					panic(rec) // 保留原语义：交 safego 记一行 [panic-guard]
+				}
+			}()
+			conn, err := dial(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			delivered = true
 			results <- dialResult{conn: conn, err: err}
-		}(ip)
+		})
 	}
 
 	remaining := len(ips)

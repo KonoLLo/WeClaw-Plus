@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"strings"
 	"sync"
@@ -99,7 +100,7 @@ func (t *TaskCenter) Begin(ctx context.Context, userID, kind, label, payload str
 		}
 		t.mu.Unlock()
 		if shouldCleanup {
-			go t.Cleanup()
+			safego.SafeGo("task_center:Begin:Cleanup", func() { t.Cleanup() })
 		}
 	}
 	if t != nil && t.db != nil {
@@ -255,11 +256,11 @@ func (t *TaskCenter) stopOne(id, status, message string) bool {
 	task.mu.Unlock()
 	task.cancel()
 	if task.abort != nil {
-		go func() {
+		safego.SafeGo("task_center:stopOne", func() {
 			ctx, cancel := context.WithTimeout(context.Background(), stopAbortTimeout)
 			defer cancel()
 			task.abort(ctx)
-		}()
+		})
 	}
 	if t.db != nil {
 		finished := time.Now().UTC()

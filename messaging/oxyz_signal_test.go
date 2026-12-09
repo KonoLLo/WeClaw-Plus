@@ -363,7 +363,7 @@ func TestChainSignalHealUnlocksSecretBeforeSnapshot(t *testing.T) {
 	effect := h.applyChainSignal(context.Background(), userID, "快吃药", chainSignalStub{
 		reply: `{"chain_id":"c1","signal":"heal","confidence":0.9}`,
 	})
-	snap := h.oxyzSnapshotWithEffect(userID, "快吃药", effect)
+	snap, _ := h.oxyzSnapshotWithEffect(userID, "快吃药", effect, snapshotClassForMessage("快吃药"))
 	if !strings.Contains(snap, "她欠了三个月房租") {
 		t.Fatalf("unlocked secret should be readable in the same-turn snapshot: %s", snap)
 	}
@@ -452,6 +452,151 @@ func TestChainHurtImpulseOverwritesAfterCooldown(t *testing.T) {
 	}
 	if storedUntil != secondUntil.Unix() {
 		t.Fatalf("until=%d, want refreshed %d, not accumulated", storedUntil, secondUntil.Unix())
+	}
+}
+
+// 装配测试：药费必须经 applyChainSignal 的 heal 分支真正落到账本与死信表。
+// 摘掉 oxyz_signal.go 里 applyLifeImmediateCare 那行调用，本组测试必须变红。
+func newCareSignalHandler(t *testing.T) (*Handler, *store.DB, string) {
+	t.Helper()
+	h, db, userID := newSnapshotHandler(t)
+	h.SetLifeConfig(config.LifeConfig{Enabled: boolPointer(true)})
+	saveLifeProfile(t, db, userID, "comfortable")
+	now := time.Now().In(h.timeLocation())
+	today := now.Format("2006-01-02")
+	profile, _, err := db.GetLifeProfile(1, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnsureLifeWallet(1, userID, profile, today); err != nil {
+		t.Fatal(err)
+	}
+	return h, db, userID
+}
+
+func insertCareChains(t *testing.T, db *store.DB, userID, today string) {
+	t.Helper()
+	if err := db.InsertZEvents(1, userID, []store.ZEvent{
+		{Day: today, Title: "嗓子疼", Stage: "trigger", Kind: "health", ChainID: "c1", ChainOpen: true, ExpiresDay: today},
+		{Day: today, Title: "头疼", Stage: "trigger", Kind: "health", ChainID: "c2", ChainOpen: true, ExpiresDay: today},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChainHealChargesMedicineOncePerDay(t *testing.T) {
+	h, db, userID := newCareSignalHandler(t)
+	now := time.Now().In(h.timeLocation())
+	today := now.Format("2006-01-02")
+	before, _, err := db.GetLifeWallet(1, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertCareChains(t, db, userID, today)
+
+	h.applyChainSignal(context.Background(), userID, "快吃药", chainSignalStub{
+		reply: `{"chain_id":"c1","signal":"heal","confidence":0.9}`,
+	})
+	h.applyChainSignal(context.Background(), userID, "多休息", chainSignalStub{
+		reply: `{"chain_id":"c2","signal":"heal","confidence":0.9}`,
+	})
+
+	txs, err := db.ListLifeTransactions(1, userID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(txs) != 1 || txs[0].Category != "medicine" || txs[0].AmountCents != -lifeCareMedicineCents {
+		t.Fatalf("want exactly one medicine debit, got %#v", txs)
+	}
+	if txs[0].RefKey != today+lifeCareMedicineRefPref || txs[0].Source != "immediate" {
+		t.Fatalf("ref/source wrong: %#v", txs[0])
+	}
+	after, _, err := db.GetLifeWallet(1, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.BalanceCents != before.BalanceCents-lifeCareMedicineCents {
+		t.Fatalf("balance=%d, want %d", after.BalanceCents, before.BalanceCents-lifeCareMedicineCents)
+	}
+	if pending, alerts, err := db.CountLifeDeadletters(1, userID); err != nil || pending != 0 || alerts != 0 {
+		t.Fatalf("successful charge must not leave dead letters: pending=%d alert=%d err=%v", pending, alerts, err)
+	}
+	if other, ok, _ := db.GetLifeWallet(2, userID); ok {
+		t.Fatalf("wallet leaked across accounts: %+v", other)
+	}
+}
+
+func TestChainHealInsufficientBalanceEnqueuesDeadletterThenReplays(t *testing.T) {
+	h, db, userID := newCareSignalHandler(t)
+	now := time.Now().In(h.timeLocation())
+	today := now.Format("2006-01-02")
+	wallet, _, err := db.GetLifeWallet(1, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wallet.BalanceCents = 0
+	if err := db.SaveLifeWallet(1, userID, wallet); err != nil {
+		t.Fatal(err)
+	}
+	insertCareChains(t, db, userID, today)
+
+	h.applyChainSignal(context.Background(), userID, "快吃药", chainSignalStub{
+		reply: `{"chain_id":"c1","signal":"heal","confidence":0.9}`,
+	})
+
+	if txs, _ := db.ListLifeTransactions(1, userID, 10); len(txs) != 0 {
+		t.Fatalf("insufficient balance must not write a transaction: %#v", txs)
+	}
+	if after, _, _ := db.GetLifeWallet(1, userID); after.BalanceCents != 0 {
+		t.Fatalf("balance must stay 0 (no partial debit, no debt): %d", after.BalanceCents)
+	}
+	pending, alerts, err := db.CountLifeDeadletters(1, userID)
+	if err != nil || pending != 1 || alerts != 0 {
+		t.Fatalf("/诊断 死信计数应为 pending=1 alert=0: pending=%d alert=%d err=%v", pending, alerts, err)
+	}
+
+	// 补足余额后，夜间重放应把这行变成 done 并真正扣款。
+	wallet.BalanceCents = 10000
+	if err := db.SaveLifeWallet(1, userID, wallet); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runLifeLedgerReplay(context.Background(), db, config.LifeConfig{}, 1, userID, now); err != nil {
+		t.Fatal(err)
+	}
+	pending, alerts, err = db.CountLifeDeadletters(1, userID)
+	if err != nil || pending != 0 || alerts != 0 {
+		t.Fatalf("replay should clear the dead letter: pending=%d alert=%d err=%v", pending, alerts, err)
+	}
+	txs, err := db.ListLifeTransactions(1, userID, 10)
+	if err != nil || len(txs) != 1 || txs[0].Category != "medicine" {
+		t.Fatalf("replay must write the medicine debit: %#v err=%v", txs, err)
+	}
+	after, _, err := db.GetLifeWallet(1, userID)
+	if err != nil || after.BalanceCents != 10000-lifeCareMedicineCents {
+		t.Fatalf("balance after replay=%+v err=%v, want %d", after, err, 10000-lifeCareMedicineCents)
+	}
+}
+
+func TestChainHealMedicineSkippedWhenEconomyOff(t *testing.T) {
+	h, db, userID := newCareSignalHandler(t)
+	off := false
+	h.SetLifeConfig(config.LifeConfig{Enabled: boolPointer(true), Economy: &off})
+	now := time.Now().In(h.timeLocation())
+	today := now.Format("2006-01-02")
+	insertCareChains(t, db, userID, today)
+
+	h.applyChainSignal(context.Background(), userID, "快吃药", chainSignalStub{
+		reply: `{"chain_id":"c1","signal":"heal","confidence":0.9}`,
+	})
+
+	if txs, _ := db.ListLifeTransactions(1, userID, 10); len(txs) != 0 {
+		t.Fatalf("economy off must not charge: %#v", txs)
+	}
+	if pending, alerts, err := db.CountLifeDeadletters(1, userID); err != nil || pending != 0 || alerts != 0 {
+		t.Fatalf("economy off must not enqueue: pending=%d alert=%d err=%v", pending, alerts, err)
+	}
+	if status := db.GetOXYZJobStatus(1, userID, lifeCareMedicineKind, today); status != "" {
+		t.Fatalf("economy off must not claim the day key: %q", status)
 	}
 }
 

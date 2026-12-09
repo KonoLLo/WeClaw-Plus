@@ -43,7 +43,7 @@ func TestAnthropicProtocolRequestAndToolResponse(t *testing.T) {
 	res, err := ag.completeOnce(context.Background(), []ChatMessage{
 		{Role: "system", Content: "你是测试助手"},
 		{Role: "user", Content: "运行测试"},
-	}, true)
+	}, true, dumpSentMeta{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestAnthropicProtocolDoesNotUseOpenAIAuthOnly(t *testing.T) {
 	}))
 	defer server.Close()
 	ag := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Protocol: "anthropic", APIKey: "secret", Model: "m", Timeout: 5e9})
-	res, err := ag.completeOnce(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, false)
+	res, err := ag.completeOnce(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, false, dumpSentMeta{})
 	if err != nil || res.content != "ok" {
 		t.Fatalf("res=%#v err=%v", res, err)
 	}
@@ -189,7 +189,7 @@ func TestAnthropicCompleteRejectsVideoBeforeRequest(t *testing.T) {
 			Type:     "video_url",
 			VideoURL: &chatMediaURL{URL: "data:video/mp4;base64,dmlkZW8="},
 		}},
-	}}, false)
+	}}, false, dumpSentMeta{})
 	if err == nil || !strings.Contains(err.Error(), "不支持视频附件") {
 		t.Fatalf("error=%v, want explicit video attachment error", err)
 	}

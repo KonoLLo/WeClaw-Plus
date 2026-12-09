@@ -67,8 +67,12 @@ type OXYZConfig struct {
 	ChainSignal          *bool `json:"chain_signal,omitempty"`            // 用户文本反向联动（Enabled 时默认开）
 	CrisisMode           *bool `json:"crisis_mode,omitempty"`             // 危机安抚前缀（未实现）
 	LegalGuard           *bool `json:"legal_guard,omitempty"`             // 法律红线（未实现）
-	SnapshotMaxRunes     int   `json:"snapshot_max_runes,omitempty"`      // 软目标，默认 300
-	SnapshotHardMaxRunes int   `json:"snapshot_hard_max_runes,omitempty"` // 硬上限，默认 480；超出才压缩软事实
+	SnapshotMaxRunes     int   `json:"snapshot_max_runes,omitempty"`      // 日常聊天封顶，默认 642
+	SnapshotHardMaxRunes int   `json:"snapshot_hard_max_runes,omitempty"` // 写库类（门禁）封顶，默认 662；低于 soft 时抬平
+
+	// 主动询问阈值：显式 0 是合法值（永远够格／无最小间隔），nil 才回落代码默认值。
+	ProactiveAskScore      *int `json:"proactive_ask_score,omitempty"`       // 默认 3
+	ProactiveMinGapMinutes *int `json:"proactive_min_gap_minutes,omitempty"` // 默认 360（6 小时）
 }
 
 // EnabledOrDefault keeps OXYZ on unless the config explicitly turns it off.

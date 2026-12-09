@@ -97,9 +97,26 @@ type Agent interface {
 // HistorySnapshotter exposes the in-memory conversation so the bridge can
 // persist sessions and rebuild the short-term context after /resume or a
 // restart.
+// Both methods must stay on this interface: dropping either one makes the
+// type assertions at messaging/sessions.go:76/:219 fail as a whole and
+// silently disables history restore (the P1-17 regression channel).
 type HistorySnapshotter interface {
 	SnapshotHistory(conversationID string) []ChatMessage
 	RestoreHistory(conversationID string, messages []ChatMessage)
+}
+
+// HistoryMessageMeta identifies one persisted turn so summaries can say which
+// messages and time range they cover. Optional: plain HistorySnapshotter
+// implementations keep working without it.
+type HistoryMessageMeta struct {
+	ID        int64
+	CreatedAt int64
+}
+
+// HistoryMetadataRestorer is implemented when the agent can use message
+// metadata for traceable summary backfill after /resume or a restart.
+type HistoryMetadataRestorer interface {
+	RestoreHistoryWithMeta(conversationID, sessionID string, messages []ChatMessage, meta []HistoryMessageMeta)
 }
 
 // CleanChatter answers one-off prompts without persona or history. Internal
@@ -111,7 +128,7 @@ type CleanChatter interface {
 // PersonaChatter answers a one-off prompt with the agent's configured system
 // prompt, but without conversation history or server tools.
 type PersonaChatter interface {
-	ChatWithPersona(ctx context.Context, message string) (string, error)
+	ChatWithPersona(ctx context.Context, conversationID, message string) (string, error)
 }
 
 // VibeChatter is a bounded tool-using session for one confirmed project.

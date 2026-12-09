@@ -27,10 +27,11 @@ func TestSampleDailyEventCountWeights(t *testing.T) {
 		}
 		counts[n]++
 	}
+	// P1-12 需求变更：空窗日修复把日事件条数分布由 55/35/10 调整为 30/55/15。
 	zero := float64(counts[0]) / 20000
 	one := float64(counts[1]) / 20000
 	two := float64(counts[2]) / 20000
-	if zero < 0.52 || zero > 0.58 || one < 0.32 || one > 0.38 || two < 0.07 || two > 0.13 {
+	if zero < 0.27 || zero > 0.33 || one < 0.52 || one > 0.58 || two < 0.12 || two > 0.18 {
 		t.Fatalf("weights drifted: 0=%.3f 1=%.3f 2=%.3f", zero, one, two)
 	}
 }

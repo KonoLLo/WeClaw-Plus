@@ -151,7 +151,7 @@ func (h *Handler) switchSearchTimeRange(v string) string {
 		return "当前搜索源不支持时间范围（只有 SearXNG 支持）"
 	}
 	if strings.TrimSpace(v) == "" {
-		return "当前时间范围：" + searchTimeRangeLabel(tr.TimeRange()) + "\n用 /search time day|week|month|year|off 切换"
+		return "当前时间范围：" + searchTimeRangeLabel(tr.TimeRange()) + "\n用 /搜索 time day|week|month|year|off 切换"
 	}
 	if err := tr.SetTimeRange(v); err != nil {
 		return "设置失败：" + err.Error()

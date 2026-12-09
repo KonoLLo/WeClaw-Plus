@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"log"
 	"net"
@@ -134,10 +135,10 @@ func startOfficeWorker(python, script string) (*officeWorker, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	go func() {
+	safego.SafeGo("office_worker:startOfficeWorker", func() {
 		_ = cmd.Wait()
 		close(w.done)
-	}()
+	})
 
 	deadline := time.Now().Add(officeWorkerStartTimeout)
 	for {

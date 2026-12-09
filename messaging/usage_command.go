@@ -73,7 +73,7 @@ func (h *Handler) handleUsageCommand(ctx context.Context, client *ilink.Client, 
 			lines = append(lines, fmt.Sprintf("- %s：请求 %d，失败 %d，输入 %s，输出 %s", model.Model, model.Requests, model.Failures, formatTokens(model.InputTokens), formatTokens(model.OutputTokens)))
 		}
 	}
-	_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 	return true
 }
 

@@ -1,6 +1,8 @@
 package messaging
 
 import (
+	"bytes"
+	"log"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -949,11 +951,11 @@ func TestOXYZSnapshotSuppressesNegativeDramaOnComfort(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	snap := h.oxyzSnapshotWithEffect(userID, "别硬撑了", chainTurnEffect{suppressNegativeDrama: true})
+	snap, _ := h.oxyzSnapshotWithEffect(userID, "别硬撑了", chainTurnEffect{suppressNegativeDrama: true}, snapshotClassDaily)
 	if strings.Contains(snap, "眼睛发酸") {
 		t.Fatalf("comfort turn leaked negative drama: %s", snap)
 	}
-	snap = h.oxyzSnapshotWithEffect(userID, "别硬撑了", chainTurnEffect{})
+	snap, _ = h.oxyzSnapshotWithEffect(userID, "别硬撑了", chainTurnEffect{}, snapshotClassDaily)
 	if !strings.Contains(snap, "眼睛发酸") {
 		t.Fatalf("normal turn should keep fatigue drama: %s", snap)
 	}
@@ -975,5 +977,77 @@ func TestLifeSnapshotCoversEveningGap(t *testing.T) {
 	line := h.lifeSnapshotLine(1, userID, now)
 	if !strings.Contains(line, "19:30 "+expected) || strings.Contains(line, "在家") {
 		t.Fatalf("evening snapshot should use the stable fallback %q: %q", expected, line)
+	}
+}
+
+// 批 8：lifeSettings 零值三态必须可区分且可打印。
+//
+// ⚠ A10 形状防御：三个状态各用一条**值断言**，不许只断 "!= nil" 或 "== true"。
+// 批 9 §3 实测的缺陷：从未调 SetLifeConfig 的 handler，h.life 是零值 {Enabled:false}，
+// 与「调过但显式关掉」在结构上同形 ⇒ 「没配」与「配了关掉」无法区分。
+func TestLifeSettingsTriStateIsDistinguishable(t *testing.T) {
+	// 状态一：未配置（从未调 SetLifeConfig）
+	unset := NewHandler(nil, nil)
+	src, enabled, economy, blocks := unset.LifeConfigSource()
+	if src != "unset" {
+		t.Fatalf("未配置来源应标 unset，实际 %q", src)
+	}
+	if enabled || economy || blocks != 0 {
+		t.Fatalf("未配置必须是零值：enabled=%v economy=%v blocks=%d", enabled, economy, blocks)
+	}
+
+	// 状态二：显式关闭
+	off := false
+	disabled := NewHandler(nil, nil)
+	disabled.SetLifeConfigFrom(config.LifeConfig{Enabled: &off, MaxScheduleBlock: 8}, "account")
+	src, enabled, economy, blocks = disabled.LifeConfigSource()
+	if src != "account" {
+		t.Fatalf("显式关来源应标 account，实际 %q", src)
+	}
+	if enabled {
+		t.Fatal("显式关必须 Enabled=false")
+	}
+	if blocks != 8 {
+		t.Fatalf("显式关仍须保留 MaxScheduleBlock=8，实际 %d", blocks)
+	}
+
+	// 状态三：显式开启
+	on := true
+	enabledHandler := NewHandler(nil, nil)
+	enabledHandler.SetLifeConfigFrom(config.LifeConfig{Enabled: &on, MaxScheduleBlock: 8}, "account")
+	src, enabled, economy, blocks = enabledHandler.LifeConfigSource()
+	if src != "account" || !enabled || blocks != 8 {
+		t.Fatalf("显式开应读回 {account,true,_,8}，实际 {%s,%v,%v,%d}", src, enabled, economy, blocks)
+	}
+
+	// 三态两两可区分（这是本测试的核心：不能有两个状态读数相同）
+	if src == "" {
+		t.Fatal("来源标签不得为空串")
+	}
+}
+
+// 批 8 补件一：配置日志必须由 LifeConfigSource() 供给（真生产读者）。
+//
+// ⚠ 补件前日志直接用局部 settings，而 LifeConfigSource() 只有测试在调
+// ⇒ 改坏它日志照样正确（测零件不等于测装配）。本测试断言**日志内容本身**。
+func TestLifeConfigLogIsFedByLifeConfigSource(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	}()
+
+	h := NewHandler(nil, nil)
+	on := true
+	h.SetLifeConfigFrom(config.LifeConfig{Enabled: &on, MaxScheduleBlock: 8}, "account")
+
+	got := buf.String()
+	const want = "[life] config applied: source=account enabled=true economy=true max_schedule_blocks=8"
+	if !strings.Contains(got, want) {
+		t.Fatalf("配置日志必须由 LifeConfigSource 供给，期望含 %q，实际 %q", want, got)
 	}
 }

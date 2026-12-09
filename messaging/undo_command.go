@@ -122,6 +122,8 @@ func (h *Handler) sendCheckpointList(ctx context.Context, client *ilink.Client, 
 		}
 		lines = append(lines, fmt.Sprintf("%s · %s · %s", shortTaskID(item.ID), item.CreatedAt.Format("01-02 15:04"), item.Label+"（"+kind+"）"))
 	}
-	lines = append(lines, "恢复：/undo <编号>", "创建：/undo create <名称>")
-	_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+	if h.AccountPolicy().Admin {
+		lines = append(lines, "恢复：/文件 撤销 <编号>", "创建：/文件 撤销 create <名称>")
+	}
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 }

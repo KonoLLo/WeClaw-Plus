@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"os"
 	"strings"
@@ -177,7 +178,7 @@ func expandRecallQuery(ctx context.Context, chatter memoryCleanChatter, text str
 // recallSnippet 依次执行多个检索词，去重后最多取 4 条；整体有硬超时。
 func (h *Handler) recallSnippet(accountID int64, userID string, queries []string, since time.Time, budget time.Duration) string {
 	ch := make(chan string, 1)
-	go func() {
+	safego.SafeGo("recall_chat:recallSnippet", func() {
 		var b strings.Builder
 		seen := map[string]bool{}
 		count := 0
@@ -218,7 +219,7 @@ func (h *Handler) recallSnippet(accountID int64, userID string, queries []string
 			}
 		}
 		ch <- b.String()
-	}()
+	})
 	select {
 	case got := <-ch:
 		return got

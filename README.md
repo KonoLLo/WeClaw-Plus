@@ -11,9 +11,9 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.6.3** · 最新 Release：**v1.6.3** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前版本：**1.7.0** · 最新 Release：**v1.7.0** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
 >
-> 1.6.3 已包含 OXYZ 陪伴状态、人生底座、事件生命周期、复盘归属约束、短期记忆可见性、v7 中英双语命令系统与 `/setup` 多模型配置。
+> 1.7.0 为重构版：装配与权威源收口到单点、出站文本统一收口（不再泄露内心戏）、提醒与定时任务生命周期完善、补发通知显示真实产生时间。1.6.3 的 OXYZ 陪伴状态、人生底座、事件生命周期、复盘归属约束、短期记忆可见性、v7 中英双语命令系统与 `/setup` 多模型配置全部保留。
 
 ## 简介
 
@@ -58,8 +58,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.3/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.6.3/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.0/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.0/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -96,11 +96,11 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=1.6.3" -o weclaw .
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.0" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
-只执行 `go build -o weclaw .` 时版本显示 `dev`，功能不受影响。
+只执行 `go build -o weclaw ./cmd` 时版本显示 `dev`，功能不受影响。
 
 ### 首次配置
 
@@ -209,8 +209,8 @@ go test -race ./...
 交叉构建：
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o weclaw .
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o weclaw.exe .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o weclaw ./cmd
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o weclaw.exe ./cmd
 ```
 
 ### GitHub Actions
@@ -230,14 +230,14 @@ Fork 后启用 Actions：
 触发发布：
 
 ```bash
-git tag -a v1.6.3 -m "WeClaw·Plus 1.6.3"
-git push origin v1.6.3
+git tag -a v1.7.0 -m "WeClaw·Plus 1.7.0"
+git push origin v1.7.0
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流（目标标签必须已存在）：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.6.3
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.7.0
 ```
 
 排障：

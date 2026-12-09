@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"os"
 	"path/filepath"
@@ -85,7 +86,7 @@ func NewHeartbeatRunner(cfg config.HeartbeatConfig, client *ilink.Client, target
 func (r *HeartbeatRunner) Start(ctx context.Context) {
 	log.Printf("[heartbeat] runner started (interval=%s, activeHours=%s)", r.interval, r.cfg.ActiveHours)
 	// 启动后先等 systemd 状态稳定，再触发一次真实检查，便于部署后立即验收。
-	go func() {
+	safego.SafeGoLoop("heartbeat:Start", func() {
 		timer := time.NewTimer(15 * time.Second)
 		defer timer.Stop()
 		select {
@@ -94,7 +95,7 @@ func (r *HeartbeatRunner) Start(ctx context.Context) {
 		case <-timer.C:
 			r.tick(ctx)
 		}
-	}()
+	})
 
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()

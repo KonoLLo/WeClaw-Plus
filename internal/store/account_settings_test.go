@@ -40,6 +40,79 @@ func TestOpenRejectsNewerSchemaWithoutSchemaWrites(t *testing.T) {
 	}
 }
 
+func TestP136SetAccountSettingsKeepsExistingPersonaOnOmittedField(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	account, err := db.RegisterAccount("bot-p136", "wx-p136", "P136", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const longPersona = "你是长期陪伴型助手。说话简洁，先给结论，再给两点依据；用户烦躁时先接住情绪，不急着讲道理。"
+	if err := db.SetAccountPersona(account.ID, longPersona); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := db.GetAccountSettings(account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Persona = ""
+	settings.PersonaSet = false
+	settings.ImageEnabled = true
+	if err := db.SetAccountSettings(account.ID, settings); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetAccountSettings(account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Persona != longPersona || !got.PersonaSet {
+		t.Fatalf("SetAccountSettings cleared persona: persona=%q persona_set=%v", got.Persona, got.PersonaSet)
+	}
+	if !got.ImageEnabled {
+		t.Fatalf("SetAccountSettings stopped updating other fields: %#v", got)
+	}
+	if err := db.SetAccountPersona(account.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.GetAccountSettings(account.ID)
+	if err != nil || got.Persona != "" || !got.PersonaSet {
+		t.Fatalf("explicit clear still must work: persona=%q persona_set=%v err=%v", got.Persona, got.PersonaSet, err)
+	}
+}
+
+func TestP115bSetAccountSettingsNeverWritesPersona(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	account, err := db.RegisterAccount("bot-p115b", "wx-p115b", "P115B", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAccountPersona(account.ID, "旧人设"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := db.GetAccountSettings(account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Persona = "新人设"
+	if err := db.SetAccountSettings(account.ID, settings); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetAccountSettings(account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Persona != "旧人设" {
+		t.Fatalf("SetAccountSettings 仍在写 persona: %q", got.Persona)
+	}
+}
+
 func TestAccountFeatureDefaults(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "weclaw.db"))
 	if err != nil {

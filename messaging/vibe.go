@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"io/fs"
 	"log"
@@ -97,6 +98,8 @@ type VibeManager struct {
 	shellUserResolver  func(string) string
 	privilegedResolver func(string) bool
 	featureGate        func() bool
+	adminGate          func() bool
+	counter            func(string)
 	mu                 sync.Mutex
 	tasks              map[string]*vibeTask
 	userLocks          sync.Map
@@ -232,6 +235,11 @@ func (m *VibeManager) SetQuotaChecker(checker func(userID string, bytes int64) e
 
 // SetFeatureGate installs the account policy check used before a bare
 // confirmation advances an existing task.
+// isAdmin 只决定是否展示管理员侧命令（/文件 产物、/文件 撤销），不改变功能开关。
+func (m *VibeManager) isAdmin() bool {
+	return m != nil && m.adminGate != nil && m.adminGate()
+}
+
 func (m *VibeManager) SetFeatureGate(gate func() bool) {
 	if m == nil {
 		return
@@ -492,6 +500,8 @@ func (m *VibeManager) StartCleanup(ctx context.Context) {
 func (h *Handler) SetVibeManager(manager *VibeManager) {
 	h.vibe = manager
 	if manager != nil {
+		manager.counter = h.countOutbound
+		manager.adminGate = func() bool { return h.AccountPolicy().Admin }
 		// Turning Vibe off must also stop existing tasks from being advanced by
 		// a bare 确认/同意, not just block new /vibe commands.
 		manager.SetFeatureGate(func() bool { return h.AccountPolicy().CanVibe() })
@@ -843,7 +853,7 @@ func (m *VibeManager) startProject(ctx context.Context, client *ilink.Client, ms
 		_ = SendTextReply(ctx, client, msg.FromUserID, "项目初始化失败："+err.Error(), msg.ContextToken, clientID)
 	}
 	_ = SendTextReply(ctx, client, msg.FromUserID, "已立项，正在生成方案……", msg.ContextToken, clientID)
-	go m.planTask(taskCtx, userID, task, defaultAgent)
+	safego.SafeGo("vibe:startProject:planTask", func() { m.planTask(taskCtx, userID, task, defaultAgent) })
 }
 
 func vibeProjectName(requirement, id string) string {
@@ -1064,7 +1074,7 @@ func (m *VibeManager) confirmTask(ctx context.Context, client *ilink.Client, msg
 	m.saveMeta(task)
 	m.appendDevlog(task, "## 执行开始\n\n用户已确认方案。")
 	_ = SendTextReply(ctx, client, msg.FromUserID, "方案已确认，开始执行。", msg.ContextToken, clientID)
-	go m.runTask(runCtx, task.meta.UserID, task, defaultAgent, resumeFrom)
+	safego.SafeGo("vibe:confirmTask:runTask", func() { m.runTask(runCtx, task.meta.UserID, task, defaultAgent, resumeFrom) })
 }
 
 func (m *VibeManager) RetryProject(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, projectID, clientID string, accountID int64, defaultAgent agent.Agent) bool {
@@ -1128,7 +1138,7 @@ func (m *VibeManager) RetryProject(ctx context.Context, client *ilink.Client, ms
 		m.saveMeta(task)
 		m.appendDevlog(task, "## 从失败步骤重试")
 		_ = SendTextReply(ctx, client, msg.FromUserID, "已从失败步骤重新启动 Vibe 项目。", msg.ContextToken, clientID)
-		go m.runTask(runCtx, task.meta.UserID, task, defaultAgent, resumeFrom)
+		safego.SafeGo("vibe:RetryProject:runTask", func() { m.runTask(runCtx, task.meta.UserID, task, defaultAgent, resumeFrom) })
 		return true
 	}
 	_ = SendTextReply(ctx, client, msg.FromUserID, "未找到 Vibe 项目 "+projectID+"。", msg.ContextToken, clientID)
@@ -1184,7 +1194,7 @@ func (m *VibeManager) retryTask(ctx context.Context, client *ilink.Client, msg i
 	m.saveMeta(task)
 	m.appendDevlog(task, "## 从失败、暂停或中断状态重试")
 	_ = SendTextReply(ctx, client, msg.FromUserID, "已从当前步骤重新启动 Vibe 项目。", msg.ContextToken, clientID)
-	go m.runTask(runCtx, task.meta.UserID, task, defaultAgent, resumeFrom)
+	safego.SafeGo("vibe:retryTask:runTask", func() { m.runTask(runCtx, task.meta.UserID, task, defaultAgent, resumeFrom) })
 }
 
 func (m *VibeManager) sendVibeLog(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, task *vibeTask, clientID string) {
@@ -1403,7 +1413,9 @@ func (m *VibeManager) switchProject(ctx context.Context, client *ilink.Client, m
 	case "failed", "stopped", "interrupted":
 		guidance += "\n继续：/vibe retry"
 	case "done", "completed":
-		guidance += "\n项目已完成，可用 /artifacts 查看或重新发送产出物"
+		if m.isAdmin() {
+			guidance += "\n项目已完成，可用 /文件 产物 查看或重新发送产出物"
+		}
 	}
 	_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("已切换到项目 %s · %s（状态：%s）。\n%s", projectID, target.Name, target.Status, guidance), msg.ContextToken, clientID)
 }
@@ -1753,7 +1765,11 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	shell := m.newShell(userID, workDir)
 	shell.OnDestructive = func(count int, removedBytes int64, sample []string) {
 		m.appendDevlog(task, fmt.Sprintf("## 删除告警\n\n本轮删除了 %d 个文件（%d KB），示例：%s", count, removedBytes>>10, strings.Join(sample, "、")))
-		_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("注意：本轮删除了 %d 个文件（%d KB）。如非预期，可回复 /undo 回滚到上一个检查点。", count, removedBytes>>10), msg.ContextToken, clientID)
+		notice := fmt.Sprintf("注意：本轮删除了 %d 个文件（%d KB）。", count, removedBytes>>10)
+		if m.isAdmin() {
+			notice += "如非预期，可回复 /文件 撤销 回滚到上一个检查点。"
+		}
+		_ = SendTextReply(ctx, client, msg.FromUserID, notice, msg.ContextToken, clientID)
 	}
 	for i, step := range plan.Steps {
 		if i < startStep {
@@ -1817,7 +1833,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 				task.mu.Unlock()
 				m.saveMeta(task)
 				m.appendDevlog(task, "## 模型限流，任务暂停\n\n"+err.Error())
-				_ = SendTextReply(ctx, client, msg.FromUserID, "模型暂时不可用，Vibe 任务已暂停。请用 /model 切换模型或稍后回复 /vibe confirm 继续。", msg.ContextToken, clientID)
+				_ = SendTextReply(ctx, client, msg.FromUserID, "模型暂时不可用，Vibe 任务已暂停。请用 /模型 切换模型或稍后回复 /vibe confirm 继续。", msg.ContextToken, clientID)
 				return
 			}
 			if m.circuitBreakerTripped(task, fmt.Sprintf("步骤%d", i+1), "", err) {
@@ -1826,7 +1842,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 			m.failTask(task, fmt.Sprintf("步骤 %d 执行失败：%v", i+1, err))
 			return
 		}
-		m.appendDevlog(task, "#### 执行结果\n\n"+reply)
+		m.appendDevlog(task, "#### 执行结果\n\n"+vibeStepResult(reply))
 		if canProduceOffice {
 			m.sendVibeOfficeArtifacts(ctx, task, workDir, officeProducer.TakeOfficeArtifacts())
 		}
@@ -1971,7 +1987,7 @@ func (m *VibeManager) runTask(ctx context.Context, userID string, task *vibeTask
 	if err := deliverTaskResult(ctx, m.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
 		MediaPath: mediaPath,
 		Text:      deliveryText,
-	}); err != nil {
+	}, m.counter); err != nil {
 		task.mu.Lock()
 		task.meta.LastError = "项目已完成，但回复投递失败：" + err.Error()
 		task.mu.Unlock()
@@ -2663,6 +2679,20 @@ func (m *VibeManager) initDevlog(task *vibeTask) error {
 	return writeVibeProjectFile(meta.WorkDir, "DEVLOG.md", []byte(content))
 }
 
+// vibeStepResult 把模型这一步的原始输出收口成可以写进 DEVLOG 的文本。
+// DEVLOG.md 会被 /vibe log 原样发回用户（sendVibeLog），所以它就是一条出站路径，
+// 必须过唯一收口 modelOutboundText，否则 <thought> 会随日志泄露。
+func vibeStepResult(raw string) string {
+	visible, thought, stripped := modelOutboundText(raw)
+	if stripped {
+		log.Printf("[vibe] stripped inner monologue (%d rune) from step result before devlog", len([]rune(thought)))
+	}
+	if visible == "" {
+		return "（本步骤没有可展示的执行结果）"
+	}
+	return visible
+}
+
 func (m *VibeManager) appendDevlog(task *vibeTask, text string) {
 	task.mu.Lock()
 	workDir := task.meta.WorkDir
@@ -2705,7 +2735,7 @@ func (m *VibeManager) sendProjects(ctx context.Context, client *ilink.Client, ms
 		return
 	}
 	lines = append(lines, "", "切换：/vibe switch <项目ID>", "运行中的项目需先 /vibe pause 或 /vibe stop。")
-	_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 }
 
 func (m *VibeManager) keepProject(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, id, clientID string, accountID int64) {

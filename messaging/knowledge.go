@@ -221,6 +221,22 @@ func chunkKnowledge(content string) []store.KnowledgeChunk {
 	return chunks
 }
 
+// 资料库属管理员侧能力（/文件 子命令只对管理员开放），引导串按角色分支，
+// 不能让普通账号收到自己发出去必然撞墙的命令。
+func (h *Handler) knowledgeUsage() string {
+	if !h.AccountPolicy().Admin {
+		return "知识库仅管理员可用。"
+	}
+	return "用法：/文件 资料 add、/文件 资料 search <关键词>、/文件 资料 list、/文件 资料 delete <编号>"
+}
+
+func (h *Handler) knowledgeSearchUsage() string {
+	if !h.AccountPolicy().Admin {
+		return "知识库仅管理员可用。"
+	}
+	return "用法：/文件 资料 search <关键词>"
+}
+
 func (h *Handler) handleKnowledgeCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
 	isCommand := trimmed == "/kb" || strings.HasPrefix(trimmed, "/kb ")
 	if !isCommand {
@@ -233,7 +249,7 @@ func (h *Handler) handleKnowledgeCommand(ctx context.Context, client *ilink.Clie
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/kb"))
 	fields := strings.Fields(arg)
 	if len(fields) == 0 {
-		_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/kb add、/kb search <关键词>、/kb list、/kb delete <编号>", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.knowledgeUsage(), msg.ContextToken, clientID)
 		return true
 	}
 	userID := h.dataUser(msg.FromUserID)
@@ -253,7 +269,7 @@ func (h *Handler) handleKnowledgeCommand(ctx context.Context, client *ilink.Clie
 	case "search":
 		query := strings.TrimSpace(strings.TrimPrefix(arg, fields[0]))
 		if query == "" {
-			_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/kb search <关键词>", msg.ContextToken, clientID)
+			_ = SendTextReply(ctx, client, msg.FromUserID, h.knowledgeSearchUsage(), msg.ContextToken, clientID)
 			return true
 		}
 		result, err := h.knowledge.SearchKnowledge(ctx, userID, query, 5)
@@ -276,7 +292,7 @@ func (h *Handler) handleKnowledgeCommand(ctx context.Context, client *ilink.Clie
 		for _, document := range documents {
 			lines = append(lines, fmt.Sprintf("%s · %s", shortTaskID(document.ID), document.Name))
 		}
-		_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+		_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 	case "delete":
 		id := strings.TrimSpace(strings.TrimPrefix(arg, fields[0]))
 		ok, err := h.knowledge.Delete(userID, id)
@@ -286,7 +302,7 @@ func (h *Handler) handleKnowledgeCommand(ctx context.Context, client *ilink.Clie
 		}
 		_ = SendTextReply(ctx, client, msg.FromUserID, "资料已删除。", msg.ContextToken, clientID)
 	default:
-		_ = SendTextReply(ctx, client, msg.FromUserID, "用法：/kb add、/kb search <关键词>、/kb list、/kb delete <编号>", msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.knowledgeUsage(), msg.ContextToken, clientID)
 	}
 	return true
 }
@@ -295,7 +311,11 @@ func (h *Handler) addPendingKnowledgeFile(ctx context.Context, client *ilink.Cli
 	userID := h.dataUser(msg.FromUserID)
 	pending, ok := h.currentPendingIncomingFile(userID)
 	if !ok {
-		_ = SendTextReply(ctx, client, msg.FromUserID, "先发一个文件，再回复 /kb add；也可以直接 /kb add <文字内容>。", msg.ContextToken, clientID)
+		reply := "知识库仅管理员可用。"
+		if h.AccountPolicy().Admin {
+			reply = "先发一个文件，再回复 /文件 资料 add；也可以直接 /文件 资料 add <文字内容>。"
+		}
+		_ = SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID)
 		return
 	}
 	document, err := h.knowledge.AddFile(userID, pending.Path, pending.Name)

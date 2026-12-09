@@ -97,6 +97,53 @@ func TestStopCommandBypassesSenderQueue(t *testing.T) {
 	}
 }
 
+// P1-49：中文别名 /停止 必须与 /stop 同样被判为 urgent。
+func TestIsStopCommandRecognizesAliases(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"/stop", true},
+		{"/停止", true},
+		{"/status", false},
+	}
+	for _, tc := range cases {
+		if got := isStopCommand(textMessage(1, "user-a", tc.text)); got != tc.want {
+			t.Fatalf("isStopCommand(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+// 端到端：/停止 必须绕过 per-sender 队列，直接进 urgentQueue。
+func TestChineseStopCommandBypassesSenderQueue(t *testing.T) {
+	m := testMonitor(t)
+	got := make(chan WeixinMessage, 1)
+	m.SetUrgentHandler(func(ctx context.Context, client *Client, msg WeixinMessage) {
+		got <- msg
+	})
+
+	users := m.acceptMessages("buf-stop-zh", []WeixinMessage{textMessage(42, "user-a", "/停止")})
+	if len(users) != 0 {
+		t.Fatalf("stop command should not wake sender worker, got users=%v", users)
+	}
+	if len(m.pending["user-a"]) != 0 {
+		t.Fatalf("stop command was queued: %+v", m.pending["user-a"])
+	}
+	if _, ok := m.seen["id:42"]; !ok {
+		t.Fatal("stop command should be marked seen")
+	}
+
+	m.dispatchUrgent(context.Background())
+	select {
+	case msg := <-got:
+		if msg.MessageID != 42 {
+			t.Fatalf("urgent message id = %d", msg.MessageID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("urgent handler was not called")
+	}
+}
+
 func TestAcceptMessagesPersistsAndDeduplicates(t *testing.T) {
 	m := testMonitor(t)
 	msg := textMessage(1, "user-a", "hello")

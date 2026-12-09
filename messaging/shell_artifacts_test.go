@@ -60,7 +60,7 @@ func TestArtifactSendRequiresSlashCommand(t *testing.T) {
 	h := NewHandler(nil, nil)
 	msg := ilink.WeixinMessage{FromUserID: "artifact-intent-user"}
 	work := t.TempDir()
-	err := agent.CaptureShellArtifacts("artifact-intent-user", work, func() error {
+	_, err := agent.CaptureShellArtifacts("artifact-intent-user", work, func() error {
 		return os.WriteFile(filepath.Join(work, "result.txt"), []byte("hi"), 0o600)
 	})
 	if err != nil {
@@ -77,6 +77,62 @@ func TestArtifactSendRequiresSlashCommand(t *testing.T) {
 		t.Fatalf("registration should stay untouched, got %d", len(artifacts))
 	}
 	agent.TakeShellArtifacts("artifact-intent-user")
+}
+
+// B5b：真实执行链产出文件 → /send → 出站消息里必须看到这个文件（用户屏幕那一层）。
+func TestArtifactSendDeliversFileToUser(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
+	const conv = "conv-b5b-send"
+	agent.TakeShellArtifacts(conv) // 清掉可能残留的登记
+	defer agent.TakeShellArtifacts(conv)
+
+	dir := t.TempDir()
+	sh := agent.NewServerShell(0, 0)
+	sh.WorkDir = dir
+	sh.CapabilityChecker = func() bool { return true }
+	if _, err := sh.RunFor(context.Background(), conv, "echo hi > out.txt"); err != nil {
+		t.Fatalf("shell command failed: %v", err)
+	}
+
+	var uploaded []byte
+	var sent ilink.SendMessageRequest
+	var serverURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ilink/bot/getuploadurl":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ret":0,"upload_full_url":"`+serverURL+`/upload"}`)
+		case "/upload":
+			uploaded, _ = io.ReadAll(r.Body)
+			w.Header().Set("X-Encrypted-Param", "dl-param")
+			w.WriteHeader(http.StatusOK)
+		default:
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ret":0}`)
+		}
+	}))
+	defer server.Close()
+	serverURL = server.URL
+
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "token", ILinkBotID: "bot", BaseURL: server.URL})
+	h := NewHandler(nil, nil)
+	msg := ilink.WeixinMessage{FromUserID: conv, ContextToken: "ctx"}
+	if !h.handleArtifactSendRequest(context.Background(), client, msg, "client", "/send") {
+		t.Fatal("/send must be handled")
+	}
+	if len(uploaded) == 0 {
+		t.Fatal("文件内容没有上传到 CDN（用户收不到文件）")
+	}
+	if len(sent.Msg.ItemList) == 0 || sent.Msg.ItemList[0].FileItem == nil {
+		t.Fatalf("出站消息里没有文件项：%+v", sent.Msg.ItemList)
+	}
+	if got := sent.Msg.ItemList[0].FileItem.FileName; got != "out.txt" {
+		t.Fatalf("出站文件名 = %q, want out.txt", got)
+	}
+	if got := sent.Msg.ItemList[0].FileItem.Media.EncryptQueryParam; got != "dl-param" {
+		t.Fatalf("媒体下载参数 = %q, want dl-param", got)
+	}
 }
 
 func TestUnknownFormatIsSentAsFile(t *testing.T) {

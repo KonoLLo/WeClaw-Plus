@@ -67,12 +67,17 @@ func (a *HTTPAgent) SetRecallHandler(fn RecallHandler) {
 
 // RewriteWithRecall asks the model to regenerate a reply with the archive
 // evidence in hand. It never touches history; the caller swaps the reply.
-func (a *HTTPAgent) RewriteWithRecall(ctx context.Context, userMessage, originalReply, recallText string) (string, error) {
-	msgs := []ChatMessage{
-		{Role: "system", Content: a.systemPromptText()},
-		{Role: "user", Content: buildRecallRewritePrompt(userMessage, originalReply, recallText)},
+// 批 7 R4：system 段走唯一 PromptAssembler，与日常聊天同源（不含场景推进）。
+// 批 13B R-1：身份仍只从 systemIdentityText 那一份取，所以这里必须带会话 id。
+func (a *HTTPAgent) RewriteWithRecall(ctx context.Context, conversationID, userMessage, originalReply, recallText string) (string, error) {
+	assembly, err := a.promptAssembler().Build(ctx, PromptRequest{
+		ConversationID: conversationID,
+		Content:        buildRecallRewritePrompt(userMessage, originalReply, recallText),
+	})
+	if err != nil {
+		return "", err
 	}
-	return a.complete(ctx, msgs)
+	return a.complete(ctx, assembly.Messages)
 }
 
 func buildRecallRewritePrompt(userMessage, originalReply, recallText string) string {

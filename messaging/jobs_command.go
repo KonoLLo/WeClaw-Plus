@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"strings"
 	"time"
@@ -79,8 +80,8 @@ func (h *Handler) sendJobsList(ctx context.Context, client *ilink.Client, msg il
 		}
 		lines = append(lines, line)
 	}
-	lines = append(lines, "查看详情：/jobs <编号>", "补发结果：/jobs resend <编号>", "安全重试：/jobs retry <编号>", "停止任务：/jobs stop <编号>")
-	_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+	lines = append(lines, "查看详情：/任务 <编号>", "补发结果：/任务 resend <编号>", "安全重试：/任务 retry <编号>", "停止任务：/任务 stop <编号>")
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 }
 
 func (h *Handler) sendJobDetail(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string) {
@@ -98,12 +99,12 @@ func (h *Handler) sendJobDetail(ctx context.Context, client *ilink.Client, msg i
 		lines = append(lines, "错误："+task.Error)
 	}
 	if task.DeliveryStatus == taskDeliveryFailed {
-		lines = append(lines, "回复投递：失败（"+task.DeliveryError+"）", "可用 /jobs resend "+shortTaskID(task.ID)+" 只补发结果")
+		lines = append(lines, "回复投递：失败（"+task.DeliveryError+"）", "可用 /任务 resend "+shortTaskID(task.ID)+" 只补发结果")
 	}
 	if task.Retryable {
-		lines = append(lines, "可用 /jobs retry "+shortTaskID(task.ID)+" 安全重试")
+		lines = append(lines, "可用 /任务 retry "+shortTaskID(task.ID)+" 安全重试")
 	}
-	_ = SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 }
 
 func (h *Handler) resendJob(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, id, clientID string) {
@@ -122,7 +123,7 @@ func (h *Handler) resendJob(ctx context.Context, client *ilink.Client, msg ilink
 		_ = SendTextReply(ctx, client, msg.FromUserID, "这个任务正在补发或没有待补发结果。", msg.ContextToken, clientID)
 		return
 	}
-	if err := resendTaskResult(ctx, h.taskCenter, client, msg, task, clientID); err != nil {
+	if err := resendTaskResult(ctx, h.taskCenter, client, msg, task, clientID, h.countOutbound); err != nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "补发失败："+err.Error(), msg.ContextToken, clientID)
 		return
 	}
@@ -152,7 +153,7 @@ func (h *Handler) retryJob(ctx context.Context, client *ilink.Client, msg ilink.
 	baseCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	retryCtx := context.WithValue(baseCtx, retryTaskIDKey{}, task.ID)
 	synthetic := ilink.WeixinMessage{FromUserID: msg.FromUserID, ContextToken: msg.ContextToken}
-	go func() {
+	safego.SafeGo("jobs_command:retryJob", func() {
 		defer cancel()
 		defer func() {
 			if err := h.taskCenter.FinishRetry(userID, task.ID, taskStatusFailed, fmt.Errorf("重试未创建新任务")); err != nil {
@@ -222,6 +223,6 @@ func (h *Handler) retryJob(ctx context.Context, client *ilink.Client, msg ilink.
 		default:
 			_ = SendTextReply(retryCtx, client, msg.FromUserID, "这个任务类型暂不支持自动重试。", msg.ContextToken, clientID)
 		}
-	}()
+	})
 	_ = SendTextReply(retryCtx, client, msg.FromUserID, "已接受重试，正在创建新任务。", msg.ContextToken, clientID)
 }

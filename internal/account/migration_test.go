@@ -7,8 +7,8 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 )
 
 func TestMigrateLegacyAgentsCopiesToAccountOne(t *testing.T) {
@@ -20,7 +20,7 @@ func TestMigrateLegacyAgentsCopiesToAccountOne(t *testing.T) {
 	if _, err := db.RegisterAccount("bot-1", "wx-1", "Owner", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	secretVault, err := vault.Open(t.TempDir())
+	secretVault, err := secrets.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestMigrateLegacyAgentsIsIdempotent(t *testing.T) {
 	if _, err := db.RegisterAccount("bot-1", "wx-1", "Owner", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	secretVault, err := vault.Open(t.TempDir())
+	secretVault, err := secrets.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,4 +91,51 @@ func TestMigrateLegacyAgentsIsIdempotent(t *testing.T) {
 	if len(result.Copied) != 0 || len(result.Existing) != 1 {
 		t.Fatalf("second migration=%#v", result)
 	}
+}
+
+// P2-9：启动期迁移只写默认助手，不得把三态 override 的 NULL 物化成显式值。
+// 旧实现走整份 SetAccountSettings，explicitOverride 对 nil 写解析值（管理员⇒1），
+// 每次启动都会把 NULL 语义覆盖掉。
+func TestMigrateLegacyAgentsKeepsOverridesNull(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.RegisterAccount("bot-1", "wx-1", "Owner", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// 先落一行设置：管理员身份默认三开、override 全 NULL（模拟老库）。
+	if err := db.SetAccountAutoSearch(1, false); err != nil {
+		t.Fatal(err)
+	}
+	secretVault, err := secrets.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{DefaultAgent: "glm", Agents: map[string]config.AgentConfig{
+		"glm": {Type: "http", Endpoint: "https://open.bigmodel.cn/api/paas/v4/chat/completions", APIKey: "zhipu-key", Model: "glm-free"},
+	}}
+	check := func(stage string) {
+		t.Helper()
+		s, err := db.GetAccountSettings(1)
+		if err != nil {
+			t.Fatalf("%s: %v", stage, err)
+		}
+		if s.DefaultAgent != "zhipu" {
+			t.Fatalf("%s: default_agent=%q, want zhipu", stage, s.DefaultAgent)
+		}
+		if s.ImageOverride != nil || s.VideoOverride != nil || s.VibeOverride != nil || s.ShellOverride != nil {
+			t.Fatalf("%s: override 被物化 image=%v video=%v vibe=%v shell=%v（P2-9 未修）",
+				stage, s.ImageOverride, s.VideoOverride, s.VibeOverride, s.ShellOverride)
+		}
+	}
+	if _, err := MigrateLegacyAgents(db, secretVault, provider.Default(), cfg, 1); err != nil {
+		t.Fatal(err)
+	}
+	check("首启")
+	if _, err := MigrateLegacyAgents(db, secretVault, provider.Default(), cfg, 1); err != nil {
+		t.Fatal(err)
+	}
+	check("重启")
 }

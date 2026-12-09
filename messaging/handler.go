@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/fastclaw-ai/weclaw/internal/account"
+	"github.com/fastclaw-ai/weclaw/internal/commandnorm"
 	"github.com/fastclaw-ai/weclaw/internal/storage"
 	"github.com/fastclaw-ai/weclaw/internal/store"
 	"github.com/google/uuid"
@@ -107,6 +109,10 @@ type Handler struct {
 	life            lifeSettings
 	oxyzEmotionAt   map[string]time.Time
 	oxyzOriginTried sync.Map // userID -> time.Time
+
+	// personaReextractPending 是 `/人设 重抽` 的两段式确认态：accountID -> 到期时刻。
+	// 只在进程内、一次性消费；不落库、不进 config。
+	personaReextractPending sync.Map
 }
 
 func (h *Handler) SetStorageManager(manager *storage.Manager) {
@@ -388,6 +394,7 @@ func (h *Handler) SetDefaultAgent(name string, ag agent.Agent) {
 	defer h.mu.Unlock()
 	h.agents[name] = ag
 	h.attachKnowledgeTool(ag)
+	h.attachIdentityProvider(ag)
 	if h.defaultName == "" || h.defaultName == name {
 		h.defaultName = name
 		log.Printf("[handler] default agent ready: %s (%s)", name, ag.Info())
@@ -405,6 +412,7 @@ func (h *Handler) getAgent(ctx context.Context, name string) (agent.Agent, error
 	h.mu.RUnlock()
 	if ok {
 		h.attachKnowledgeTool(ag)
+		h.attachIdentityProvider(ag)
 		return ag, nil
 	}
 
@@ -429,6 +437,7 @@ func (h *Handler) getAgent(ctx context.Context, name string) (agent.Agent, error
 
 	h.agents[name] = ag
 	h.attachKnowledgeTool(ag)
+	h.attachIdentityProvider(ag)
 	log.Printf("[handler] agent started on demand: %s (%s)", name, ag.Info())
 	return ag, nil
 }
@@ -616,7 +625,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)
-		go h.cleanSeenMsgs()
+		safego.SafeGo("handler:HandleMessage:cleanSeenMsgs", func() { h.cleanSeenMsgs() })
 	}
 
 	// Store context token for this user
@@ -653,7 +662,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		log.Printf("[handler] failed to save context token for %s: %v", msg.FromUserID, err)
 	}
 	// Deliver any notifications queued while the reply context was expired.
-	go FlushPendingNotifications(ctx, client, msg.FromUserID, msg.ContextToken)
+	safego.SafeGo("handler:HandleMessage:FlushPendingNotifications", func() { FlushPendingNotifications(ctx, client, msg.FromUserID, msg.ContextToken) })
 
 	// Extract text from item list (text message or voice transcription)
 	text := extractText(msg)
@@ -712,7 +721,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	// Generate a clientID for this reply (used to correlate typing → finish)
 	clientID := NewClientID()
 
-	trimmed := normalizeV7Command(strings.TrimSpace(text))
+	trimmed := commandnorm.Normalize(strings.TrimSpace(text))
 
 	// The monitor normally delivers /stop out of band; this is the fallback for
 	// callers that invoke the handler directly.
@@ -815,9 +824,8 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if h.handleMemoryCommand(ctx, client, msg, trimmed, clientID) {
 		return
 	}
-	if h.handleKnowledgeCommand(ctx, client, msg, trimmed, clientID) {
-		return
-	}
+	// 知识库属管理员侧能力，唯一入口是 /文件 资料（file_command.go，内含 admin 检查）；
+	// 这里不再直接派发 /kb，避免将来别名接通后绕过权限。
 	if h.handleReminderRequest(ctx, client, msg, trimmed, clientID) {
 		return
 	}
@@ -825,7 +833,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	// and "/search source 2" are configuration, not queries.
 	if _, ok := parseSearchEngineArgs(trimmed); ok {
 		reply := h.handleSearchEngineCommand(trimmed)
-		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
+		if err := SendMarkdownReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send /search reply: %v", err)
 		}
 		return
@@ -849,7 +857,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}
 	if trimmed == "/model" || strings.HasPrefix(trimmed, "/model ") {
 		reply := h.handleModCommand(ctx, trimmed)
-		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
+		if err := SendMarkdownReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send /model reply: %v", err)
 		}
 		return
@@ -938,11 +946,11 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}
 
 	// Send typing indicator
-	go func() {
+	safego.SafeGo("handler:HandleMessage", func() {
 		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
 			log.Printf("[handler] failed to send typing state: %v", typingErr)
 		}
-	}()
+	})
 
 	if len(knownNames) == 1 {
 		// Single agent
@@ -1063,7 +1071,7 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 			log.Printf("[handler] failed to save context token for %s: %v", anchor.FromUserID, err)
 		}
 	}
-	go FlushPendingNotifications(ctx, client, anchor.FromUserID, anchor.ContextToken)
+	safego.SafeGo("handler:handleMergedMessages:FlushPendingNotifications", func() { FlushPendingNotifications(ctx, client, anchor.FromUserID, anchor.ContextToken) })
 
 	var textParts []string
 	var attachments []agent.Attachment
@@ -1098,11 +1106,11 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 	}
 	log.Printf("[handler] merged %d messages from %s: %q (%d image(s))", len(msgs), anchor.FromUserID, truncate(mergedText, 120), len(attachments))
 
-	go func() {
+	safego.SafeGo("handler:handleMergedMessages", func() {
 		if err := SendTypingState(ctx, client, anchor.FromUserID, anchor.ContextToken); err != nil {
 			log.Printf("[handler] failed to send typing state: %v", err)
 		}
-	}()
+	})
 
 	h.mu.RLock()
 	defaultName := h.defaultName
@@ -1118,7 +1126,11 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 				log.Printf("[handler] merged turn canceled for %s", anchor.FromUserID)
 				return
 			}
-			reply = friendlyAgentError(err)
+			if handled, notice := h.agentErrorReply(ctx, client, anchor, agentErrorPointMergedBatch, err); handled {
+				return
+			} else {
+				reply = notice
+			}
 		}
 	} else if len(attachments) > 0 {
 		reply = "图片收到了，但我这会儿还没完全启动好，等我缓过来你再发一次？"
@@ -1132,11 +1144,11 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 
 // sendToDefaultAgent sends the message to the default agent and replies.
 func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) {
-	go func() {
+	safego.SafeGo("handler:sendToDefaultAgent", func() {
 		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
 			log.Printf("[handler] failed to send typing state: %v", typingErr)
 		}
-	}()
+	})
 
 	h.mu.RLock()
 	defaultName := h.defaultName
@@ -1153,7 +1165,11 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 				log.Printf("[handler] turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = friendlyAgentError(err)
+			if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointDefaultAgent, err); handled {
+				return
+			} else {
+				reply = notice
+			}
 		}
 	} else {
 		log.Printf("[handler] agent not ready for %s", msg.FromUserID)
@@ -1179,7 +1195,11 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 			log.Printf("[handler] turn canceled for %s (agent %s)", msg.FromUserID, name)
 			return
 		}
-		reply = friendlyAgentError(err)
+		if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointNamedAgent, err); handled {
+			return
+		} else {
+			reply = notice
+		}
 	}
 	h.deliverChatTaskResult(ctx, client, msg, name, reply, clientID, taskID)
 }
@@ -1192,34 +1212,64 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		reply    string
 		taskID   string
 		canceled bool
+		// silent：这一路已按「模型暂时不可用」静默 + 入待发队列，不发任何文本。
+		silent bool
 	}
 
 	ch := make(chan result, len(names))
 
 	for _, name := range names {
-		go func(n string) {
+		safego.Run1("handler:broadcastToAgents", name, func(n string) {
+			delivered := false
+			emit := func(res result) {
+				delivered = true
+				ch <- res
+			}
+			// 批 B3-b：panic 被吞后这一路仍必须**交一条结果**，否则外层
+			// `for range names { r := <-ch }` 永远等不到（旧形状＝整进程崩，吵闹但可见）。
+			// 交 silent：本回合不为该路补发任何文本，丢失一事由 [panic-guard] 那行记录。
+			defer func() {
+				if delivered {
+					return
+				}
+				rec := recover()
+				ch <- result{name: n, silent: true}
+				if rec != nil {
+					panic(rec)
+				}
+			}()
 			ag, err := h.getAgent(ctx, n)
 			if err != nil {
-				ch <- result{name: n, reply: friendlyAgentError(err)}
-				return
+				if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointBroadcastLookup, err); handled {
+					emit(result{name: n, silent: true})
+					return
+				} else {
+					emit(result{name: n, reply: notice})
+					return
+				}
 			}
 			reply, err, taskID := h.chatWithAgent(ctx, ag, client, msg, message)
 			if err != nil {
 				if canceledReply(err) {
-					ch <- result{name: n, canceled: true}
+					emit(result{name: n, canceled: true})
 					return
 				}
-				ch <- result{name: n, reply: friendlyAgentError(err)}
-				return
+				if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointBroadcastChat, err); handled {
+					emit(result{name: n, silent: true})
+					return
+				} else {
+					emit(result{name: n, reply: notice})
+					return
+				}
 			}
-			ch <- result{name: n, reply: reply, taskID: taskID}
-		}(name)
+			emit(result{name: n, reply: reply, taskID: taskID})
+		})
 	}
 
 	// Send replies as they arrive
 	for range names {
 		r := <-ch
-		if r.canceled {
+		if r.canceled || r.silent {
 			continue
 		}
 		reply := fmt.Sprintf("[%s] %s", r.name, r.reply)
@@ -1232,8 +1282,10 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) error {
 	imageURLs := ExtractImageURLs(reply)
 	attachmentPaths := extractLocalAttachmentPaths(reply)
+	fallbackUsed := false
 	if strings.TrimSpace(reply) == "" && len(imageURLs) == 0 && len(attachmentPaths) == 0 {
-		reply = h.emptyReplyFallback(ctx)
+		reply = h.emptyReplyFallback(ctx, client, msg)
+		fallbackUsed = true
 	}
 	allowedRoots := h.allowedAttachmentRoots(agentName, h.dataUser(msg.FromUserID))
 	var sendErr error
@@ -1254,6 +1306,7 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 			}
 			continue
 		}
+		h.countOutbound(outboundMediaKind(attachmentPath))
 		sentPaths = append(sentPaths, attachmentPath)
 	}
 
@@ -1262,13 +1315,20 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 	}
 	reply = rewriteReplyWithAttachmentResults(reply, sentPaths, failedPaths)
 
+	textSent := false
 	if strings.TrimSpace(reply) != "" {
 		if err := SendTextReply(ctx, client, msg.FromUserID, sanitizeUserReply(reply), msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 			if sendErr == nil {
 				sendErr = err
 			}
+		} else {
+			h.countOutbound("text")
+			textSent = true
 		}
+	}
+	if fallbackUsed && !textSent {
+		h.enqueueRetryOnSendFailure(client.BotID(), msg.FromUserID, "send_reply_with_media")
 	}
 
 	for _, imgURL := range imageURLs {
@@ -1277,9 +1337,22 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 			if sendErr == nil {
 				sendErr = err
 			}
+			continue
 		}
+		h.countOutbound(outboundMediaKind(imgURL))
 	}
 	return sendErr
+}
+
+// outboundMediaKind 按扩展名区分图/视频；扩展名不可靠时归到 image（图占多数）。
+func outboundMediaKind(pathOrURL string) string {
+	lower := strings.ToLower(pathOrURL)
+	for _, ext := range []string{".mp4", ".mov", ".webm", ".m4v", ".avi"} {
+		if strings.Contains(lower, ext) {
+			return "video"
+		}
+	}
+	return "image"
 }
 
 func (h *Handler) allowedAttachmentRoots(agentName, userID string) []string {
@@ -1375,6 +1448,27 @@ func (h *Handler) finalizeAgentReply(ag agent.Agent, userID, reply string, hadBe
 }
 
 // chatWithAgent sends a message to an agent and returns the reply, with logging.
+// stripInnerMonologue 无条件剥离模型输出里的内心戏标签，只把用户可见正文留下。
+// 抽成方法是为了能直接做行为断言：OXYZ 关闭时也必须剥（批5b §4.3 判定的泄露面）。
+func (h *Handler) stripInnerMonologue(userID, reply string, oxyzThought bool) string {
+	if strings.TrimSpace(reply) == "" {
+		return reply
+	}
+	clean, thought, stripped := modelOutboundText(reply)
+	if !stripped {
+		return clean
+	}
+	if clean == "" {
+		// 标签在、但剥不出任何正文：走 OXYZ 角色化兜底，绝不把独白原样发出去。
+		log.Printf("[oxyz] thought parse failed for %s: no visible reply (oxyzThought=%v)", userID, oxyzThought)
+		return h.oxyzFallbackReply(userID)
+	}
+	if thought != "" && h.usage != nil {
+		_ = h.usage.AppendInnerMonologue(h.AccountID(), userID, thought)
+	}
+	return clean
+}
+
 func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, client *ilink.Client, msg ilink.WeixinMessage, message string) (string, error, string) {
 	return h.chatWithAgentAttachments(ctx, ag, client, msg, message, nil)
 }
@@ -1476,13 +1570,20 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 			if h.usage != nil {
 				advanceZEventLifecycle(h.usage, h.AccountID(), userID, time.Now().In(h.timeLocation()))
 			}
+			// 把本轮预算档位带进实发 dump（同一判据只算一次，快照封顶与 dump 字段必须同源）。
+			budgetClass := snapshotClassForMessage(rawUserMessage)
+			taskCtx = agent.WithBudgetClass(taskCtx, budgetClass)
 			effect := chainTurnEffect{}
 			if settings.ChainSignal {
 				if chatter, ok := ag.(agent.CleanChatter); ok {
 					effect = h.applyChainSignal(taskCtx, userID, rawUserMessage, chatter)
 				}
 			}
-			if snapshot := h.oxyzSnapshotWithEffect(userID, rawUserMessage, effect); snapshot != "" {
+			snapshot, snapStats := h.oxyzSnapshotWithEffect(userID, rawUserMessage, effect, budgetClass)
+			kept, fetched, historyCap, maxHistory, historyOK := snapshotHistoryStats(ag, userID)
+			// 带附件那一轮（len(attachments)>0）不进本分支、不打读数行——已知结构性缺口。
+			log.Printf("%s", snapshotReadoutLine(h.AccountID(), userID, budgetClass, kept, fetched, historyCap, maxHistory, snapStats, snapshotWired(historyOK, snapStats)))
+			if snapshot != "" {
 				message = snapshot + "\n\n" + message
 			}
 			if settings.Thought {
@@ -1525,29 +1626,9 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 		return "", err, taskID
 	}
 
-	// 内心戏剥离：无论模型是否按格式输出，都先做一次安全截断；残缺标签走兜底。
-	if h.oxyzSettings().Enabled && strings.TrimSpace(reply) != "" && len(attachments) == 0 {
-		thought, clean, splitErr := splitThoughtReply(reply)
-		switch {
-		case splitErr != nil && (strings.Contains(reply, "<thought") || oxyzThought):
-			log.Printf("[oxyz] thought parse failed for %s: %v", userID, splitErr)
-			salvagedThought, salvagedReply := salvageThoughtReply(reply)
-			if salvagedReply != "" {
-				reply = salvagedReply
-				if salvagedThought != "" && h.usage != nil {
-					_ = h.usage.AppendInnerMonologue(h.AccountID(), userID, salvagedThought)
-				}
-				log.Printf("[oxyz] salvaged reply from malformed thought tags for %s", userID)
-			} else {
-				reply = h.oxyzFallbackReply(userID)
-			}
-		case splitErr == nil:
-			reply = clean
-			if thought != "" && h.usage != nil {
-				_ = h.usage.AppendInnerMonologue(h.AccountID(), userID, thought)
-			}
-		}
-	}
+	// 内心戏剥离：无条件执行（不再依赖 OXYZ 开关，也不再跳过带附件的轮次）。
+	// 模型在 OXYZ 关闭或带图轮同样可能自发输出标签，漏剥就是泄露。
+	reply = h.stripInnerMonologue(userID, reply, oxyzThought)
 
 	reply, _, toolReport = h.finalizeAgentReply(ag, userID, reply, hadBefore, stagedBefore)
 	if len(attachments) > 0 {
@@ -1566,17 +1647,17 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 				recallText = text
 			}
 		}
-		go func() {
+		safego.SafeGo("handler:chatWithAgentAttachments", func() {
 			if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
 				log.Printf("[evidence] typing hint failed: %v", typingErr)
 			}
-		}()
+		})
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		rewritten := false
 		if rewriter, ok := ag.(interface {
-			RewriteWithRecall(context.Context, string, string, string) (string, error)
+			RewriteWithRecall(context.Context, string, string, string, string) (string, error)
 		}); ok {
-			regenerated, rewriteErr := rewriter.RewriteWithRecall(rctx, rawUserMessage, original, recallText)
+			regenerated, rewriteErr := rewriter.RewriteWithRecall(rctx, userID, rawUserMessage, original, recallText)
 			if rewriteErr != nil {
 				log.Printf("[evidence] rewrite failed for %s: %v", userID, rewriteErr)
 			} else if strings.TrimSpace(regenerated) != "" {
@@ -1761,8 +1842,8 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 // handleCwd handles the /cwd command. It updates the working directory for all running agents.
 func (h *Handler) handleCwd(ctx context.Context, userID string, trimmed string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cd"))
-	if arg == "" {
-		// No path provided — show current cwd of default agent
+	if arg == "" || isReadOnlyIntent(arg) {
+		// No path (or an explicit read-only word) — show current cwd of default agent
 		ag := h.getDefaultAgent()
 		if ag == nil {
 			return "当前没有正在运行的助手。"
@@ -1904,7 +1985,7 @@ func (h *Handler) handleAgentCommand(ctx context.Context, client *ilink.Client, 
 			lines = append(lines, name+mark)
 		}
 		lines = append(lines, "用法：/agent <名称> 切换；@名称 消息 定向发送")
-		SendTextReply(ctx, client, msg.FromUserID, strings.Join(lines, "\n"), msg.ContextToken, clientID)
+		SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 		return true
 	}
 	name := strings.Fields(arg)[0]
@@ -2023,11 +2104,11 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 		text = "请分析我发来的图片。"
 	}
 
-	go func() {
+	safego.SafeGo("handler:handleImageMessage", func() {
 		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
 			log.Printf("[handler] failed to send typing state: %v", typingErr)
 		}
-	}()
+	})
 
 	h.mu.RLock()
 	defaultName := h.defaultName
@@ -2044,7 +2125,11 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 				log.Printf("[handler] media turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = friendlyAgentError(err)
+			if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointImage, err); handled {
+				return
+			} else {
+				reply = notice
+			}
 		}
 	} else {
 		reply = "图片收到了，但我这会儿还没完全启动好，等我缓过来你再发一次？"
@@ -2168,11 +2253,11 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 		text = "请看看这个视频，说说什么内容。"
 	}
 
-	go func() {
+	safego.SafeGo("handler:handleVideoMessage", func() {
 		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
 			log.Printf("[handler] failed to send typing state: %v", typingErr)
 		}
-	}()
+	})
 
 	h.mu.RLock()
 	defaultName := h.defaultName
@@ -2195,7 +2280,11 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 					if canceledReply(err) {
 						return
 					}
-					reply = friendlyAgentError(err)
+					if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointVideoNative, err); handled {
+						return
+					} else {
+						reply = notice
+					}
 				}
 			} else {
 				reply = analysis
@@ -2231,7 +2320,11 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 				log.Printf("[handler] media turn canceled for %s", msg.FromUserID)
 				return
 			}
-			reply = friendlyAgentError(err)
+			if handled, notice := h.agentErrorReply(ctx, client, msg, agentErrorPointVideoKeyframes, err); handled {
+				return
+			} else {
+				reply = notice
+			}
 		}
 	} else {
 		reply = "视频收到了，但我这会儿还没完全启动好，等我缓过来你再发一次？"

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"io"
 	"log"
 	"net/http"
@@ -263,7 +264,7 @@ func readAllWithIdleTimeout(body io.ReadCloser, idle time.Duration) ([]byte, err
 	}
 	activity := make(chan struct{}, 1)
 	done := make(chan readResult, 1)
-	go func() {
+	safego.SafeGo("cdn:readAllWithIdleTimeout", func() {
 		var buf bytes.Buffer
 		chunk := make([]byte, 32*1024)
 		for {
@@ -288,7 +289,7 @@ func readAllWithIdleTimeout(body io.ReadCloser, idle time.Duration) ([]byte, err
 				return
 			}
 		}
-	}()
+	})
 
 	timer := time.NewTimer(idle)
 	defer timer.Stop()

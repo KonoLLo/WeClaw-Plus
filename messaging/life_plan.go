@@ -55,6 +55,16 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 			profile.RoutineHints = truncateRunes(strings.TrimSpace(out.RoutineHints), 80)
 			changed = true
 		}
+		if merged := store.MergeLifeHome(profile.HomeJSON, out.Home, day); merged != profile.HomeJSON {
+			profile.HomeJSON = merged
+			changed = true
+		}
+		if len(out.Items) > 0 {
+			if merged := store.MergeLifeItems(profile.ItemsJSON, out.Items, "own", day); merged != profile.ItemsJSON {
+				profile.ItemsJSON = merged
+				changed = true
+			}
+		}
 	}
 	if profile.WorldKind == "" {
 		profile.WorldKind = "custom"
@@ -99,7 +109,7 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 			var missed bool
 			blocks, missed = ensureLifeWorkBlock(blocks, job, dayTime)
 			if missed {
-				_ = db.MarkOXYZJobAt(accountID, userID, "work_missed", day, "sleep_overlap", now)
+				_ = db.MarkOXYZJobAt(accountID, userID, store.LifeWorkMissedKind, day, store.LifeWorkMissedSleep, now)
 			}
 		}
 	}
@@ -116,6 +126,26 @@ func saveLifePlan(db *store.DB, accountID int64, userID, day string, plan zPlanO
 			return fmt.Errorf("保存社会关系失败：%w", err)
 		}
 		changed = true
+	}
+	// 社交事件的权威源是 life_social_events；这里只把“答应过的具体事”和
+	// 模型当天写出的社交小事落进去，不再往 memory_entries 抄一份。
+	for _, tie := range plan.SocialTies {
+		summary := strings.TrimSpace(tie.Obligation)
+		if summary == "" {
+			continue
+		}
+		eventDay := day
+		if at := parseLifeObligationAt(tie.ObligationAt, now); !at.IsZero() {
+			eventDay = at.In(now.Location()).Format("2006-01-02")
+		}
+		if _, err := db.RecordLifeSocialEvent(accountID, userID, eventDay, tie.Name, "obligation", summary, "plan", now); err != nil {
+			return fmt.Errorf("保存社交事件失败：%w", err)
+		}
+	}
+	for _, event := range plan.SocialEvents {
+		if _, err := db.RecordLifeSocialEvent(accountID, userID, day, event.Tie, event.Kind, event.Summary, "plan", now); err != nil {
+			return fmt.Errorf("保存社交事件失败：%w", err)
+		}
 	}
 	oldFacts, _ := db.ListLifePrivateFacts(accountID, userID)
 	newFacts := normalizeLifePrivateFacts(plan.PrivateFacts)

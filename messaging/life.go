@@ -12,14 +12,46 @@ import (
 	"github.com/fastclaw-ai/weclaw/internal/store"
 )
 
+// 生活引擎配置的三态来源（批 8）。
+//
+// ⚠ 批 9 §3 实测的形状缺陷：handler 从没调 SetLifeConfig 时 h.life 是零值
+// {Enabled:false}，与「调过但显式关掉」在结构上**同形** ⇒ 「没配」与「配了关掉」
+// 无法区分，而 advanceLife 的 `!h.lifeSettings().Enabled` 短路会让生活行恒空，测试却不报警。
+//
+// 修法：加 Source 字段。**不拿 Enabled 的零值当「没配」**。
+const (
+	lifeSourceUnset   = "unset"   // 从未调过 SetLifeConfig（零值 handler）
+	lifeSourceConfig  = "config"  // 由全局 config.LifeConfig 注入（legacy 路径）
+	lifeSourceAccount = "account" // 由账号路径注入（cmd/deps.go applyDeps）
+)
+
 type lifeSettings struct {
 	Enabled           bool
 	Economy           bool
 	MaxScheduleBlocks int
+	// Source 记录这份配置从哪来；零值（空串）经 sourceLabel() 归一为 lifeSourceUnset。
+	// ⚠ 不用它做门控——门控仍只看 Enabled，避免把「可观测性」变成「行为变更」。
+	Source string
 }
 
+// sourceLabel 把零值/未知来源归一成可打印的标签（供日志与测试断言）。
+func (s lifeSettings) sourceLabel() string {
+	switch s.Source {
+	case lifeSourceConfig, lifeSourceAccount:
+		return s.Source
+	default:
+		return lifeSourceUnset
+	}
+}
+
+// SetLifeConfig 保持原签名与原语义（全局 config 来源），供 legacy 路径使用。
 func (h *Handler) SetLifeConfig(cfg config.LifeConfig) {
-	settings := lifeSettings{Enabled: true, Economy: true, MaxScheduleBlocks: 16}
+	h.SetLifeConfigFrom(cfg, lifeSourceConfig)
+}
+
+// SetLifeConfigFrom 注入配置并记录来源。source 只用于可观测性，不参与门控。
+func (h *Handler) SetLifeConfigFrom(cfg config.LifeConfig, source string) {
+	settings := lifeSettings{Enabled: true, Economy: true, MaxScheduleBlocks: 16, Source: source}
 	if cfg.Enabled != nil {
 		settings.Enabled = *cfg.Enabled
 	}
@@ -30,6 +62,19 @@ func (h *Handler) SetLifeConfig(cfg config.LifeConfig) {
 	h.mu.Lock()
 	h.life = settings
 	h.mu.Unlock()
+	// 来源可从日志读出来（批 8 要求：三态可区分且可打印）。
+	// 批 8 补件一：日志的四个值**必须走 LifeConfigSource()**（真生产读者）——
+	// 补件前这里直接用局部 settings，而 LifeConfigSource 只有测试在调
+	// ⇒ 改坏它日志照样正确（测零件不等于测装配）。
+	src, enabled, economy, blocks := h.LifeConfigSource()
+	log.Printf("[life] config applied: source=%s enabled=%v economy=%v max_schedule_blocks=%d",
+		src, enabled, economy, blocks)
+}
+
+// LifeConfigSource 返回当前生活引擎配置的来源标签与生效值（可打印，供测试与 dump 断言）。
+func (h *Handler) LifeConfigSource() (source string, enabled, economy bool, maxScheduleBlocks int) {
+	s := h.lifeSettings()
+	return s.sourceLabel(), s.Enabled, s.Economy, s.MaxScheduleBlocks
 }
 
 func (h *Handler) lifeSettings() lifeSettings {
@@ -442,7 +487,7 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 	// private 可能是中性日常，也可能是刚解锁的心事；不随负面戏剧一起压制。
 	if h.usage != nil {
 		if job, ok, _ := h.usage.GetActiveLifeJobCached(accountID, userID, 10*time.Minute); ok &&
-			job.Status == "active" && lifeJobWorksOn(job, now) && !lifeWorkMissed(h.usage, accountID, userID, now) &&
+			job.Status == "active" && job.WorksOn(now) && !lifeWorkMissed(h.usage, accountID, userID, now) &&
 			!illnessActive {
 			candidates = append(candidates, lifeDrama{
 				Kind:  "work",
@@ -468,6 +513,9 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 	if social.PrivateText != "" {
 		candidates = append(candidates, lifeDrama{Kind: "private", Text: baseText + "，" + social.PrivateText, Score: 15})
 	}
+	if candidate, ok := lifeHomeItemDrama(profile, baseText, now); ok {
+		candidates = append(candidates, candidate)
+	}
 	if profile.WealthState == "rich" {
 		candidates = append(candidates, lifeDrama{Kind: "rich", Text: baseText + "，刚发了工资，走路都轻快", Score: 25})
 	}
@@ -486,6 +534,19 @@ func (h *Handler) lifePickDrama(accountID int64, userID string, profile store.Li
 		best = lifeDrama{Kind: "block", Text: baseText, Score: 10}
 	}
 	return lifeDrama{Kind: best.Kind, Text: truncateRunes(best.Text, lifeDramaMaxRunes), Score: best.Score}
+}
+
+// lifeHomeItemDrama 把“她住在哪、身边常用什么”变成一条低分日常事实：
+// 工作/生病/社交等更重的事优先，家里的小物只在她没有别的戏时露头。
+func lifeHomeItemDrama(profile store.LifeProfile, baseText string, now time.Time) (lifeDrama, bool) {
+	if items := store.DecodeLifeItems(profile.ItemsJSON); len(items) > 0 {
+		item := items[now.YearDay()%len(items)]
+		return lifeDrama{Kind: "item", Text: baseText + "，在家用着" + item.Name + "，顺手收拾了一下", Score: 15}, true
+	}
+	if home := store.DecodeLifeHome(profile.HomeJSON); home.Place != "" {
+		return lifeDrama{Kind: "home", Text: baseText + "，回到" + home.Place + "，把灯调暗了一点", Score: 12}, true
+	}
+	return lifeDrama{}, false
 }
 
 // lifeSnapshotLine 返回唯一一条“最有戏”的生活事实；它不调用模型，也不往用户记忆写。
@@ -580,38 +641,46 @@ func lifeIllnessActive(state store.LifeState) bool {
 
 const lifeIllnessAccelKind = "illness_accel"
 
+// lifeIllnessAccelSaveHook is nil in production; tests force a failed save.
+var lifeIllnessAccelSaveHook func(accountID int64, userID string, state store.LifeState) error
+
 // accelerateIllness moves recovery one day earlier per heal, never below
 // tomorrow; if already at the last day it clears the illness. At most one
 // acceleration is allowed per day so repeated care messages cannot cure
 // several days of illness in one conversation.
-func (h *Handler) accelerateIllness(accountID int64, userID string, now time.Time) {
+func (h *Handler) accelerateIllness(accountID int64, userID string, now time.Time) error {
 	if h == nil || h.usage == nil {
-		return
+		return nil
 	}
 	state, ok, err := h.usage.GetLifeState(accountID, userID)
-	if err != nil || !ok || !lifeIllnessActive(state) {
-		return
+	if err != nil {
+		return err
+	}
+	if !ok || !lifeIllnessActive(state) {
+		return nil
 	}
 	if strings.TrimSpace(state.IllnessUntilDay) == "" {
-		return
+		return nil
 	}
 	until, err := time.ParseInLocation("2006-01-02", state.IllnessUntilDay, now.Location())
 	if err != nil {
-		return
+		return nil
 	}
 	day := now.Format("2006-01-02")
-	claimed, err := h.usage.TryMarkOXYZJobAt(accountID, userID, lifeIllnessAccelKind, day, "done", now)
-	if err != nil || !claimed {
-		return
-	}
-	tomorrow := now.AddDate(0, 0, 1)
-	if !until.After(tomorrow) {
-		state.Illness = "none"
-		state.IllnessUntilDay = ""
-	} else {
-		state.IllnessUntilDay = until.AddDate(0, 0, -1).Format("2006-01-02")
-	}
-	_ = h.usage.SaveLifeState(accountID, userID, state)
+	_, err = h.usage.RunClaimedOXYZJobAt(accountID, userID, lifeIllnessAccelKind, day, now, func() error {
+		tomorrow := now.AddDate(0, 0, 1)
+		if !until.After(tomorrow) {
+			state.Illness = "none"
+			state.IllnessUntilDay = ""
+		} else {
+			state.IllnessUntilDay = until.AddDate(0, 0, -1).Format("2006-01-02")
+		}
+		if lifeIllnessAccelSaveHook != nil {
+			return lifeIllnessAccelSaveHook(accountID, userID, state)
+		}
+		return h.usage.SaveLifeState(accountID, userID, state)
+	})
+	return err
 }
 
 // missedLifeCost 补算 lastTick 到 now 之间跨过的块费用：同一块只算一次，
@@ -678,14 +747,23 @@ func clampLife(value, min, max int) int {
 	return value
 }
 
+// daysUntilPayday 按“短月落到月末”的真实发薪日算：31 号发薪在 2 月就是 28/29 号，
+// 不能拿日历上不存在的 31 号去做差。
 func daysUntilPayday(now time.Time, payday int) int {
 	if payday < 1 || payday > 31 {
 		return 99
 	}
-	day := now.Day()
-	if day <= payday {
-		return payday - day
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if this := paydayOnMonth(now, payday); !this.Before(today) {
+		return int(this.Sub(today).Hours() / 24)
 	}
-	next := time.Date(now.Year(), now.Month()+1, payday, 0, 0, 0, 0, now.Location())
-	return int(next.Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())).Hours() / 24)
+	nextMonth := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, now.Location())
+	return int(paydayOnMonth(nextMonth, payday).Sub(today).Hours() / 24)
+}
+
+func paydayOnMonth(month time.Time, payday int) time.Time {
+	if last := daysInMonth(month); payday > last {
+		payday = last
+	}
+	return time.Date(month.Year(), month.Month(), payday, 0, 0, 0, 0, month.Location())
 }

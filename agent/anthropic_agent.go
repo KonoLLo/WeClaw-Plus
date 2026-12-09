@@ -22,7 +22,10 @@ func (a *HTTPAgent) usesAnthropicMessages() bool {
 	return a.protocol == "anthropic"
 }
 
-func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessage, withTools bool) (completion, error) {
+func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessage, withTools bool, meta dumpSentMeta) (completion, error) {
+	if len(meta.Messages) == 0 {
+		meta.Messages = messages
+	}
 	body := map[string]any{"model": a.currentModel(), "max_tokens": a.currentLimit().MaxOutputTokens}
 	system, converted, err := anthropicMessages(messages)
 	if err != nil {
@@ -64,7 +67,7 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 	}
 	defer release()
 	start := time.Now()
-	res, err := a.doAnthropicComplete(ctx, data)
+	res, err := a.doAnthropicComplete(ctx, data, meta)
 	if err == nil {
 		return res, nil
 	}
@@ -76,7 +79,7 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 		// another 400. Lower it instead.
 		body["max_tokens"] = 4096
 		data, _ = json.Marshal(body)
-		res, err = a.doAnthropicComplete(ctx, data)
+		res, err = a.doAnthropicComplete(ctx, data, meta)
 		if err == nil {
 			return res, nil
 		}
@@ -91,7 +94,7 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 			return completion{}, ctx.Err()
 		case <-time.After(httpRetryDelay):
 		}
-		res, err = a.doAnthropicComplete(ctx, data)
+		res, err = a.doAnthropicComplete(ctx, data, meta)
 		if err == nil {
 			return res, nil
 		}
@@ -104,7 +107,8 @@ func (a *HTTPAgent) completeAnthropic(ctx context.Context, messages []ChatMessag
 	return completion{status: res.status, body: res.body}, &HTTPStatusError{Status: res.status, Body: res.body, RetryAfter: res.retryAfter}
 }
 
-func (a *HTTPAgent) doAnthropicComplete(ctx context.Context, data []byte) (completion, error) {
+func (a *HTTPAgent) doAnthropicComplete(ctx context.Context, data []byte, meta dumpSentMeta) (completion, error) {
+	a.dumpSentRequest(meta, data)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return completion{}, fmt.Errorf("创建请求失败：%w", err)
@@ -121,10 +125,12 @@ func (a *HTTPAgent) doAnthropicComplete(ctx context.Context, data []byte) (compl
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return completion{}, fmt.Errorf("模型响应超时，请稍后再试")
+			// ⚠ 同 http_agent.go：必须 %w 带上 context.DeadlineExceeded（批 13 · N13-12）。
+			return completion{}, fmt.Errorf("模型响应超时，请稍后再试：%w", context.DeadlineExceeded)
 		}
 		return completion{}, fmt.Errorf("HTTP 请求失败：%w", err)
 	}
+	a.logIdentityNoneOnOutbound(meta)
 	defer resp.Body.Close()
 	body, err := readHTTPResponse(resp.Body)
 	if err != nil {

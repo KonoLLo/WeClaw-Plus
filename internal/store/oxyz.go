@@ -15,7 +15,7 @@ import (
 
 type AgentOrigin struct {
 	RawInput        string
-	BaseTags        string // JSON {"base":"傲娇","traits":[...]}
+	BaseTags        string // JSON {"base":"<性格>","traits":[...],"tone":"<说话方式，可空>","defense":"<防御姿态，可空>"}
 	EvolvedTraits   string // JSON [{"text":"最近有点黏人","weight":0.8,"updated_at":1700000000}]
 	CoreFear        string
 	WorldDict       string // JSON {"race":"鲸鱼娘","weakness":"缺水",...}
@@ -626,6 +626,34 @@ func (d *DB) TryMarkOXYZJobAt(accountID int64, userID, kind, periodKey, status s
 	}
 	rows, err := result.RowsAffected()
 	return rows == 1, err
+}
+
+// RunClaimedOXYZJobAt is the single "claim → do work → mark done" entry for
+// side-effectful daily jobs. A failed side effect clears the pending claim so
+// the same day stays retryable; only success leaves status=done.
+func (d *DB) RunClaimedOXYZJobAt(accountID int64, userID, kind, periodKey string, at time.Time, run func() error) (bool, error) {
+	claimed, err := d.TryMarkOXYZJobAt(accountID, userID, kind, periodKey, "pending", at)
+	if err != nil || !claimed {
+		return false, err
+	}
+	if err := run(); err != nil {
+		if clearErr := d.clearPendingOXYZJob(accountID, userID, kind, periodKey); clearErr != nil {
+			return true, fmt.Errorf("%w（清理占位失败：%v）", err, clearErr)
+		}
+		return true, err
+	}
+	if err := d.MarkOXYZJobAt(accountID, userID, kind, periodKey, "done", at); err != nil {
+		_ = d.clearPendingOXYZJob(accountID, userID, kind, periodKey)
+		return true, err
+	}
+	return true, nil
+}
+
+func (d *DB) clearPendingOXYZJob(accountID int64, userID, kind, periodKey string) error {
+	_, err := d.memDB().Exec(`DELETE FROM oxyz_job_state
+		WHERE account_id=? AND user_id=? AND kind=? AND period_key=? AND status='pending'`,
+		accountID, userID, kind, periodKey)
+	return err
 }
 
 func (d *DB) LastProactiveAt(accountID int64, userID string) time.Time {

@@ -56,7 +56,7 @@ func TestProactiveAdvancesEventLifecycle(t *testing.T) {
 	db, userID := newProactiveEnv(t, "wx-event-life", now)
 	stub := &proactiveStub{reply: `{"send":false}`}
 	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
-		func(int64, string, string) error { return nil }, nil, time.Local, now)
+		func(int64, string, string) error { return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
 	events, err := db.ListZEvents(1, userID, now.Format("2006-01-02"))
 	if err != nil || len(events) == 0 {
 		t.Fatalf("events=%#v err=%v", events, err)
@@ -67,13 +67,15 @@ func TestProactiveAdvancesEventLifecycle(t *testing.T) {
 }
 
 func TestNightlyAdvancesEventLifecycle(t *testing.T) {
-	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
+	// 注入的 now 与种子事件同一天（2026-12-02）⇒ 事件未过期、当天即 active。
+	now := time.Date(2026, 12, 2, 23, 0, 0, 0, time.Local)
 	db, userID := newProactiveEnv(t, "wx-nightly-life", now)
 	today := now.Format("2006-01-02")
 	_ = db.MarkOXYZJob(1, userID, "z_plan", today, "done")
 	_ = db.MarkOXYZJob(1, userID, "y_next", today, "done")
 	stub := &proactiveStub{reply: `{"send":false}`}
-	runNightlyOnce(context.Background(), db, func(int64) agent.Agent { return stub }, time.Local, false, config.LifeConfig{})
+	runNightlyOnceAt(context.Background(), db, func(int64) agent.Agent { return stub }, time.Local, false,
+		func(int64) config.LifeConfig { return config.LifeConfig{} }, now)
 	events, err := db.ListZEvents(1, userID, today)
 	if err != nil || len(events) == 0 {
 		t.Fatalf("events=%#v err=%v", events, err)
@@ -90,7 +92,7 @@ func TestProactiveSendsWhenModelApproves(t *testing.T) {
 	var sent []string
 	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
 		func(_ int64, to, text string) error { sent = append(sent, to+"|"+text); return nil },
-		nil, time.Local, now)
+		nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
 	if len(sent) != 1 || !strings.Contains(sent[0], "喝水") || !strings.Contains(sent[0], userID) {
 		t.Fatalf("sent=%v prompt=%q", sent, stub.prompt)
 	}
@@ -106,7 +108,7 @@ func TestProactiveRespectsModelDecline(t *testing.T) {
 	stub := &proactiveStub{reply: `{"send":false}`}
 	called := 0
 	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
-		func(int64, string, string) error { called++; return nil }, nil, time.Local, now)
+		func(int64, string, string) error { called++; return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
 	if called != 0 {
 		t.Fatalf("model declined but send called %d", called)
 	}
@@ -126,7 +128,7 @@ func TestProactiveDNDIsFactNotHardBlock(t *testing.T) {
 	}
 	stub := &proactiveStub{reply: `{"send":false}`}
 	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
-		func(int64, string, string) error { t.Fatal("declined model must not send"); return nil }, nil, time.Local, now)
+		func(int64, string, string) error { t.Fatal("declined model must not send"); return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
 	if !strings.Contains(stub.prompt, "让我静静") || !strings.Contains(stub.prompt, "口是心非") {
 		t.Fatalf("DND fact missing from prompt: %q", stub.prompt)
 	}
@@ -137,8 +139,105 @@ func TestProactiveQuietHoursSkipModel(t *testing.T) {
 	db, _ := newProactiveEnv(t, "wx-quiet", now)
 	stub := &proactiveStub{reply: `{"send":true,"text":"不该出现"}`}
 	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
-		func(int64, string, string) error { t.Fatal("quiet hours must not send"); return nil }, nil, time.Local, now)
+		func(int64, string, string) error { t.Fatal("quiet hours must not send"); return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
 	if stub.prompt != "" {
 		t.Fatal("quiet hours must not call model")
+	}
+}
+
+// G3：主动引擎的每次判定必须落一条按账号计数；"今天有没有主动找过"用一条 SELECT 可答。
+func TestProactivePersistsCounters(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
+	db, _ := newProactiveEnv(t, "wx-counter", now)
+	stub := &proactiveStub{reply: `{"send":true,"text":"记得喝水"}`}
+	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
+		func(int64, string, string) error { return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
+	day := now.Format("2006-01-02")
+	if n, err := db.AccountCounter(day, 1, "proactive.sent"); err != nil || n != 1 {
+		t.Fatalf("proactive.sent=%d err=%v, want 1", n, err)
+	}
+	if n, err := db.AccountCounter(day, 1, "proactive.passed"); err != nil || n != 1 {
+		t.Fatalf("proactive.passed=%d err=%v, want 1", n, err)
+	}
+}
+
+func TestProactivePersistsDisabledSkipCounter(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
+	db, _ := newProactiveEnv(t, "wx-disabled-counter", now)
+	runProactiveOnceAt(db, func(int64) agent.Agent { return &proactiveStub{reply: `{"send":false}`} },
+		func(int64) string { return "bot" }, func(int64, string, string) error { return nil },
+		func(int64) bool { return false }, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
+	if n, err := db.AccountCounter(now.Format("2006-01-02"), 1, "proactive."+proactiveGateAccountNotAllowed); err != nil || n != 1 {
+		t.Fatalf("account_not_allowed=%d err=%v, want 1", n, err)
+	}
+}
+
+// G3：status=disabled 的账号不得再跑夜间任务；跳过必须落计数（吞掉的条数可查）。
+func TestNightlySkipsDisabledAccountWithCounter(t *testing.T) {
+	now := time.Date(2026, 12, 2, 23, 0, 0, 0, time.Local)
+	db, userID := newProactiveEnv(t, "wx-nightly-disabled", now)
+	if _, err := db.SQL().Exec(`UPDATE accounts SET status='disabled' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	today := now.Format("2006-01-02")
+	_ = db.MarkOXYZJob(1, userID, "z_plan", today, "done")
+	_ = db.MarkOXYZJob(1, userID, "y_next", today, "done")
+	stub := &proactiveStub{reply: `{"send":false}`}
+	runNightlyOnceAt(context.Background(), db, func(int64) agent.Agent { return stub }, time.Local, false,
+		func(int64) config.LifeConfig { return config.LifeConfig{} }, now)
+	events, err := db.ListZEvents(1, userID, today)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events=%#v err=%v", events, err)
+	}
+	if events[0].Status != "pending" {
+		t.Fatalf("disabled 账号仍被推进：status=%q", events[0].Status)
+	}
+	if n, err := db.AccountCounter(today, 1, "background.disabled_skip"); err != nil || n != 1 {
+		t.Fatalf("disabled_skip=%d err=%v, want 1", n, err)
+	}
+}
+
+// G3：反思任务同样跳过 disabled 账号（不进入任何 due 窗口）。
+func TestReflectionSkipsDisabledAccountWithCounter(t *testing.T) {
+	db, _ := newProactiveEnv(t, "wx-reflection-disabled", time.Now().In(time.Local))
+	if _, err := db.SQL().Exec(`UPDATE accounts SET status='disabled' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	m := NewReflectionManager(db, db, nil, nil, nil, time.Local, 0)
+	m.tick()
+	today := time.Now().In(time.Local).Format("2006-01-02")
+	if n, err := db.AccountCounter(today, 1, "background.disabled_skip"); err != nil || n != 1 {
+		t.Fatalf("disabled_skip=%d err=%v, want 1", n, err)
+	}
+}
+
+// F4（P1-10）：连续天数一旦该归 1（最后活跃不是昨天/今天），想念分必须与归零互斥。
+func TestProactiveMissBonusRequiresLiveStreak(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.Local)
+	db, err := store.Open(filepath.Join(t.TempDir(), "weclaw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	userID := store.ScopedUserID(1, "wx-streak")
+	save := func(lastActive string, streak int) {
+		t.Helper()
+		if err := db.SetRelationState(1, userID, store.RelationState{
+			Stage: "熟络", StreakDays: streak, LastActiveDate: lastActive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("2026-12-04", 3)
+	if score, reason := proactiveScore(db, 1, userID, now, false); score < 3 || reason != "想找你说说话" {
+		t.Fatalf("昨天仍活跃的 3 连击应得想念分：score=%d reason=%q", score, reason)
+	}
+	save("2026-12-02", 3)
+	if score, reason := proactiveScore(db, 1, userID, now, false); score >= 3 || reason == "想找你说说话" {
+		t.Fatalf("连击已断（最后活跃 12-02）仍给想念分：score=%d reason=%q", score, reason)
+	}
+	save("2026-12-05", 3)
+	if score, _ := proactiveScore(db, 1, userID, now, false); score < 3 {
+		t.Fatalf("今天活跃过的 3 连击应保留想念分：score=%d", score)
 	}
 }

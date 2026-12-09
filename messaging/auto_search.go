@@ -192,6 +192,8 @@ func autoSearchDigest(ctx context.Context, cc agent.CleanChatter, question strin
 	return truncateRunes(out, autoSearchMaxDigest)
 }
 
+// truncateRunes 截到**至多 max 个 rune**（含省略号）。旧实现截 max 再补 "…"，
+// 实际输出 max+1 —— 预算/drop 门槛都按长度判定，差一会让 30 rune 门槛抖 1。
 func truncateRunes(s string, max int) string {
 	if max <= 0 {
 		return s
@@ -200,7 +202,10 @@ func truncateRunes(s string, max int) string {
 	if len(r) <= max {
 		return s
 	}
-	return string(r[:max]) + "…"
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
 }
 
 func (h *Handler) searchCoolingAt(now time.Time) bool {

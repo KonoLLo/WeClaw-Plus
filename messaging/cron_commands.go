@@ -7,11 +7,11 @@ import (
 )
 
 const cronUsage = `用法：
-  /cron list
-  /cron add "<名称>" <时间规则> "<要执行的内容>"
-  /cron delete <编号>
-  /cron enable <编号>
-  /cron disable <编号>
+  /任务 定时 list
+  /任务 定时 add "<名称>" <时间规则> "<要执行的内容>"
+  /任务 定时 delete <编号>
+  /任务 定时 enable <编号>
+  /任务 定时 disable <编号>
 
 支持的定时规则：
   every:5m                    — 每 5 分钟执行一次
@@ -37,17 +37,17 @@ func HandleCronCommand(store *CronStore, text, userID, botID string) string {
 		return cronAdd(store, text, userID, botID)
 	case "delete", "del", "rm":
 		if len(parts) < 3 {
-			return "用法：/cron delete <编号>"
+			return "用法：/任务 定时 delete <编号>"
 		}
 		return cronDelete(store, parts[2], userID, botID)
 	case "enable":
 		if len(parts) < 3 {
-			return "用法：/cron enable <编号>"
+			return "用法：/任务 定时 enable <编号>"
 		}
 		return cronSetEnabled(store, parts[2], userID, botID, true)
 	case "disable":
 		if len(parts) < 3 {
-			return "用法：/cron disable <编号>"
+			return "用法：/任务 定时 disable <编号>"
 		}
 		return cronSetEnabled(store, parts[2], userID, botID, false)
 	default:

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -293,6 +294,7 @@ func TestHTTPAgentDoesNotRetryAuthErrors(t *testing.T) {
 }
 
 func TestHTTPAgentRunsServerShellToolLoop(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	type wireMessage struct {
 		Role       string     `json:"role"`
 		Content    any        `json:"content"`
@@ -511,5 +513,124 @@ func TestEmptyRepliesRecoveredOnThirdAttempt(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("calls=%d, want 3", calls)
+	}
+}
+
+// F5（P1-27）：历史读数必须来自真实会话，而不是永远 0 的接口壳。
+func TestHistoryStatsReflectsRealConversation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"在的"}}]}`))
+	}))
+	defer server.Close()
+	ag := NewHTTPAgent(HTTPAgentConfig{Endpoint: server.URL, Model: "test", MaxHistory: 3})
+	if kept, fetched, cap, max := ag.HistoryStats("c1"); kept != 0 || fetched != 0 || cap != 6 || max != 3 {
+		t.Fatalf("空会话读数 kept=%d fetched=%d cap=%d max=%d, want 0/0/6/3", kept, fetched, cap, max)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := ag.Chat(context.Background(), "c1", "你好"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept, fetched, cap, max := ag.HistoryStats("c1")
+	if kept == 0 || fetched < kept {
+		t.Fatalf("真实会话读数 kept=%d fetched=%d，历史打点未生效", kept, fetched)
+	}
+	if cap != 6 || max != 3 {
+		t.Fatalf("cap/max=%d/%d, want 6/3", cap, max)
+	}
+	if other, _, _, _ := ag.HistoryStats("c2"); other != 0 {
+		t.Fatalf("跨会话污染：c2 kept=%d", other)
+	}
+}
+
+// F6：双值预算必须在“真正发出的 HTTP 体”里生效——用户长文被截、
+// 历史被 history 预算裁掉，而不是只断言常量或估算函数。
+func TestRuntimeBudgetTruncatesActualOutboundBody(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	type body struct {
+		Messages []ChatMessage `json:"messages"`
+	}
+	var mu sync.Mutex
+	var bodies []body
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b body
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		bodies = append(bodies, b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"好"}}]}`))
+	}))
+	defer server.Close()
+
+	const maxInput, reserve = 2000, 200
+	ag := NewHTTPAgent(HTTPAgentConfig{
+		Endpoint: server.URL, Model: "test", MaxInputTokens: maxInput, ReserveOutputTokens: reserve,
+		HistoryBudgetTokens: 30, SystemPrompt: "你是她",
+	})
+	long := strings.Repeat("水", 2000)
+	if _, err := ag.Chat(context.Background(), "c1", long); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	first := bodies[len(bodies)-1]
+	mu.Unlock()
+	if len(first.Messages) == 0 {
+		t.Fatal("没有抓到实发体")
+	}
+	last := first.Messages[len(first.Messages)-1]
+	sent, _ := last.Content.(string)
+	if sent == long || strings.Contains(sent, long) {
+		t.Fatalf("实发用户原文未被截断：len=%d", len([]rune(sent)))
+	}
+	sysAssembly := assembleSystemForTest(t, ag, "c1")
+	sysText, sysTokens := sysAssembly.SystemText, sysAssembly.SystemTokens
+	wantMax := maxInput - sysTokens - reserve
+	if got := EstimateTokens(sent); got > wantMax {
+		t.Fatalf("实发用户段估算 %d token > 预算 %d（system=%q）", got, wantMax, sysText)
+	}
+	if EstimateTokens(sent) < wantMax-2 {
+		t.Fatalf("截断过度：%d << %d", EstimateTokens(sent), wantMax)
+	}
+
+	// 历史侧：塞 20 条短消息 + 30 token 历史预算 ⇒ 实发体里历史必须被裁并带摘要段。
+	ag.mu.Lock()
+	for i := 0; i < 20; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		ag.history["c2"] = append(ag.history["c2"], ChatMessage{Role: role, Content: strings.Repeat("史", 20)})
+	}
+	ag.mu.Unlock()
+	if _, err := ag.Chat(context.Background(), "c2", "现在"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	lastBody := bodies[len(bodies)-1]
+	mu.Unlock()
+	historyMsgs := 0
+	hasSummary := false
+	for _, m := range lastBody.Messages {
+		if m.Role == "system" {
+			if text, _ := m.Content.(string); strings.HasPrefix(text, summarySystemPrefix) {
+				hasSummary = true
+			}
+			continue
+		}
+		if text, _ := m.Content.(string); text != "现在" {
+			historyMsgs++
+		}
+	}
+	if historyMsgs >= 20 {
+		t.Fatalf("实发体仍包含全部 %d 条历史，history 预算未生效", historyMsgs)
+	}
+	if !hasSummary {
+		t.Fatal("历史被裁后实发体缺早期摘要段")
+	}
+	if got := estimateMessagesTokens(lastBody.Messages); got > maxInput-reserve {
+		t.Fatalf("实发体总估算 %d > 预算 %d", got, maxInput-reserve)
 	}
 }

@@ -173,12 +173,12 @@ func (h *Handler) handleLinkText(ctx context.Context, client *ilink.Client, msg 
 	page, err := fetchWebPage(ctx, req.URL)
 	if err != nil {
 		log.Printf("[web] fetch failed for %s: %v", req.URL, err)
-		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, friendlyWebError(err)), msg.ContextToken, clientID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, h.personaWrap(ctx, msg.FromUserID, friendlyWebError(err)), msg.ContextToken, clientID)
 		return true
 	}
 	if utf8.RuneCountInString(strings.TrimSpace(page.Body)) < webPageMinChars {
 		_ = SendTextReply(ctx, client, msg.FromUserID,
-			h.personaWrap(ctx, "这个页面没抓到正文，可能要先登录，或者正文是脚本加载的。换一个公开链接试试。"),
+			h.personaWrap(ctx, msg.FromUserID, "这个页面没抓到正文，可能要先登录，或者正文是脚本加载的。换一个公开链接试试。"),
 			msg.ContextToken, clientID)
 		return true
 	}
@@ -189,20 +189,23 @@ func (h *Handler) handleLinkText(ctx context.Context, client *ilink.Client, msg 
 		if utf8.RuneCountInString(excerpt) > 500 {
 			excerpt = string([]rune(excerpt)[:500]) + "…"
 		}
-		summary = h.personaWrap(ctx, "摘要没生成出来，先把网页开头放这儿：\n"+excerpt)
+		summary = h.personaWrap(ctx, msg.FromUserID, "摘要没生成出来，先把网页开头放这儿：\n"+excerpt)
 	}
 	reply := buildWebPageReply(page, summary)
-	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
+	if err := SendMarkdownReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 		log.Printf("[web] failed to send reply to %s: %v", msg.FromUserID, err)
 	}
 	return true
 }
 
 func buildWebPageReply(page *webPage, summary string) string {
-	lines := make([]string, 0, 8)
-	if title := strings.TrimSpace(page.Title); title != "" {
-		lines = append(lines, "《"+title+"》")
+	title := strings.TrimSpace(page.Title)
+	if title != "" {
+		title = "《" + title + "》"
+	} else {
+		title = "网页摘要"
 	}
+	lines := make([]string, 0, 8)
 	for _, line := range strings.Split(summary, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" {
@@ -212,7 +215,7 @@ func buildWebPageReply(page *webPage, summary string) string {
 	if len(lines) == 0 {
 		lines = append(lines, "读完了，但没生成出摘要。")
 	}
-	return modJoin(lines)
+	return formatCommandProse(title, strings.Join(lines, "\n\n"))
 }
 
 func (h *Handler) summarizeWebPage(ctx context.Context, page *webPage, question string) string {
@@ -401,7 +404,11 @@ func safeWebDialContext(dialer *net.Dialer) func(context.Context, string, string
 	}
 }
 
-func fetchWebPage(parent context.Context, rawURL string) (*webPage, error) {
+// fetchWebPage is a package variable so command-level tests can inject a page
+// without weakening the production SSRF checks inside its implementation.
+var fetchWebPage = fetchWebPageImpl
+
+func fetchWebPageImpl(parent context.Context, rawURL string) (*webPage, error) {
 	u, err := validateWebURL(rawURL)
 	if err != nil {
 		return nil, err

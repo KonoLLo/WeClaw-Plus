@@ -10,6 +10,7 @@ import (
 )
 
 func TestServerShellTimeoutKillsChildProcessGroup(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	sh := NewServerShell(0, 0)
 	sh.Timeout = 150 * time.Millisecond
 	started := time.Now()

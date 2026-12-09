@@ -19,10 +19,13 @@ type modelSwitcher interface {
 	ProbeModels(context.Context) []agent.ModelProbe
 }
 
-// WeChat bubbles fold a single newline into the same paragraph, so every
-// visual line break in these replies is a blank line.
+// modJoin keeps its five call sites on the single command-output formatter:
+// the first line is the title, the rest are the copyable code-block lines.
 func modJoin(lines []string) string {
-	return strings.Join(lines, "\n\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	return formatCommandOutput(lines[0], lines[1:])
 }
 
 // parseModArgs splits "/model", "/model 3", "/model glm-4.5-flash", "/model test".
@@ -48,12 +51,12 @@ func (h *Handler) handleModCommand(ctx context.Context, text string) string {
 	sub, arg := parseModArgs(text)
 	ag := h.getDefaultAgent()
 	if ag == nil {
-		return "没有可用的助手，/model 用不了。"
+		return "没有可用的助手，/模型 用不了。"
 	}
 	sw, ok := ag.(modelSwitcher)
 	if !ok {
 		info := ag.Info()
-		return fmt.Sprintf("/model 只对 http 档生效。\n\n当前助手：%s（type=%s，model=%s）",
+		return fmt.Sprintf("/模型 只对 http 档生效。\n\n当前助手：%s（type=%s，model=%s）",
 			info.Name, info.Type, info.Model)
 	}
 	pool := sw.Models()
@@ -72,7 +75,7 @@ func (h *Handler) handleModCommand(ctx context.Context, text string) string {
 			line := fmt.Sprintf("%d) %s → %s（%.1fs）", i+1, r.Model, r.Status, r.Elapsed.Seconds())
 			lines = append(lines, line)
 		}
-		lines = append(lines, "用 /model <编号> 切换")
+		lines = append(lines, "用 /模型 <编号> 切换")
 		return modJoin(lines)
 	}
 
@@ -88,7 +91,7 @@ func (h *Handler) handleModCommand(ctx context.Context, text string) string {
 			}
 			lines = append(lines, fmt.Sprintf("%d) %s%s", i+1, m, mark))
 		}
-		lines = append(lines, "用 /model <编号> 切换，/model test 检测哪些现在能用")
+		lines = append(lines, "用 /模型 <编号> 切换，/模型 test 检测哪些现在能用")
 		return modJoin(lines)
 	}
 

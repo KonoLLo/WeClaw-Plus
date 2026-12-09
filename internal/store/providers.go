@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/vault"
+	"github.com/fastclaw-ai/weclaw/internal/policy"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 )
 
 type AccountProvider struct {
@@ -48,9 +49,15 @@ type AccountSettings struct {
 	ImageEnabled   bool
 	VideoEnabled   bool
 	VibeEnabled    bool
-	Persona        string
-	PersonaSet     bool
-	UpdatedAt      time.Time
+	ShellEnabled   bool
+	// 三态原始值：nil＝账号没设置过（NULL），走身份默认；非 nil＝显式 0/1。
+	ImageOverride *bool
+	VideoOverride *bool
+	VibeOverride  *bool
+	ShellOverride *bool
+	Persona       string
+	PersonaSet    bool
+	UpdatedAt     time.Time
 }
 
 func (d *DB) UpsertAccountProvider(accountID int64, providerID, endpoint, protocol string, enabled bool) (AccountProvider, error) {
@@ -136,7 +143,7 @@ func (d *DB) DeleteAccountProvider(accountID int64, providerID string) error {
 	return tx.Commit()
 }
 
-func (d *DB) SetAccountSecret(accountID int64, providerID string, material vault.Material) error {
+func (d *DB) SetAccountSecret(accountID int64, providerID string, material secrets.Material) error {
 	if accountID <= 0 || strings.TrimSpace(providerID) == "" {
 		return errors.New("账号或服务商编号为空")
 	}
@@ -167,16 +174,16 @@ func (d *DB) SetAccountSecret(accountID int64, providerID string, material vault
 	return tx.Commit()
 }
 
-func (d *DB) GetAccountSecretRaw(accountID int64, providerID string) (vault.Material, bool, error) {
-	var material vault.Material
+func (d *DB) GetAccountSecretRaw(accountID int64, providerID string) (secrets.Material, bool, error) {
+	var material secrets.Material
 	var version int
 	err := d.db.QueryRow(`SELECT nonce, ciphertext, key_version FROM account_secrets WHERE account_id=? AND provider_id=?`,
 		accountID, strings.TrimSpace(providerID)).Scan(&material.Nonce, &material.Ciphertext, &version)
 	if errors.Is(err, sql.ErrNoRows) {
-		return vault.Material{}, false, nil
+		return secrets.Material{}, false, nil
 	}
 	if err != nil {
-		return vault.Material{}, false, fmt.Errorf("读取 API Key 失败：%w", err)
+		return secrets.Material{}, false, fmt.Errorf("读取 API Key 失败：%w", err)
 	}
 	material.KeyVersion = version
 	if material.KeyVersion == 0 {
@@ -294,52 +301,83 @@ func (d *DB) GetAccountModelSelection(accountID int64, providerID string) (strin
 
 func (d *DB) GetAccountSettings(accountID int64) (AccountSettings, error) {
 	var item AccountSettings
-	var autoSearch, imageEnabled, videoEnabled, vibeEnabled, personaSet int
+	var autoSearch, personaSet int
+	var imageOverride, videoOverride, vibeOverride, shellOverride sql.NullInt64
 	var updatedAt int64
 	err := d.db.QueryRow(`SELECT account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, persona, persona_set, updated_at
+		image_override, video_override, vibe_override, shell_override, persona, persona_set, updated_at
 		FROM account_settings WHERE account_id=?`, accountID).Scan(
 		&item.AccountID, &item.DefaultAgent, &autoSearch, &item.SearchProvider,
-		&imageEnabled, &videoEnabled, &vibeEnabled, &item.Persona, &personaSet, &updatedAt)
+		&imageOverride, &videoOverride, &vibeOverride, &shellOverride, &item.Persona, &personaSet, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		item.AccountID = accountID
-		account, ok, accountErr := d.GetAccount(accountID)
-		if accountErr != nil {
-			return AccountSettings{}, accountErr
+		isAdmin, adminErr := d.accountIsAdmin(accountID)
+		if adminErr != nil {
+			return AccountSettings{}, adminErr
 		}
-		if ok && account.IsAdmin {
-			item.ImageEnabled, item.VideoEnabled, item.VibeEnabled = true, true, true
-		}
+		item.ImageEnabled = policy.IdentityDefault(isAdmin)
+		item.VideoEnabled = item.ImageEnabled
+		item.VibeEnabled = item.ImageEnabled
+		item.ShellEnabled = item.ImageEnabled
 		return item, nil
 	}
 	if err != nil {
 		return AccountSettings{}, fmt.Errorf("读取账号设置失败：%w", err)
 	}
+	isAdmin, err := d.accountIsAdmin(accountID)
+	if err != nil {
+		return AccountSettings{}, err
+	}
+	identity := policy.IdentityDefault(isAdmin)
 	item.AutoSearch = autoSearch == 1
-	item.ImageEnabled = imageEnabled == 1
-	item.VideoEnabled = videoEnabled == 1
-	item.VibeEnabled = vibeEnabled == 1
+	item.ImageOverride = nullBool(imageOverride)
+	item.VideoOverride = nullBool(videoOverride)
+	item.VibeOverride = nullBool(vibeOverride)
+	item.ShellOverride = nullBool(shellOverride)
+	item.ImageEnabled = policy.Resolve(item.ImageOverride, identity)
+	item.VideoEnabled = policy.Resolve(item.VideoOverride, identity)
+	item.VibeEnabled = policy.Resolve(item.VibeOverride, identity)
+	item.ShellEnabled = policy.Resolve(item.ShellOverride, identity)
 	item.PersonaSet = personaSet == 1
 	item.UpdatedAt = time.Unix(updatedAt, 0).UTC()
 	return item, nil
 }
 
-// accountFeatureDefaults mirrors GetAccountSettings' no-row defaults. Inserting
-// a settings row for another purpose must not silently disable the default
-// capabilities of the admin account.
-func (d *DB) accountFeatureDefaults(accountID int64) (image, video, vibe int) {
+func (d *DB) accountIsAdmin(accountID int64) (bool, error) {
 	account, ok, err := d.GetAccount(accountID)
-	if err != nil || !ok {
+	if err != nil {
+		return false, err
+	}
+	return ok && account.IsAdmin, nil
+}
+
+func nullBool(v sql.NullInt64) *bool {
+	if !v.Valid {
+		return nil
+	}
+	b := v.Int64 == 1
+	return &b
+}
+
+func boolOverride(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// accountIdentityFeatureValues 只用于给 NOT NULL 的旧列填空（旧二进制仍会读它们）。
+// 能力生效值由 GetAccountSettings 走三层解析；这里不再决定任何“生效”语义。
+func (d *DB) accountIdentityFeatureValues(accountID int64) (image, video, vibe int) {
+	isAdmin, err := d.accountIsAdmin(accountID)
+	if err != nil || !policy.IdentityDefault(isAdmin) {
 		return 0, 0, 0
 	}
-	if account.IsAdmin {
-		return 1, 1, 1
-	}
-	return 0, 0, 0
+	return 1, 1, 1
 }
 
 func (d *DB) SetAccountDefaultAgent(accountID int64, name string) error {
-	image, video, vibe := d.accountFeatureDefaults(accountID)
+	image, video, vibe := d.accountIdentityFeatureValues(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
 		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, ?, 0, '', ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET default_agent=CASE WHEN excluded.default_agent<>'' THEN excluded.default_agent ELSE account_settings.default_agent END,
@@ -351,7 +389,7 @@ func (d *DB) SetAccountDefaultAgent(accountID int64, name string) error {
 }
 
 func (d *DB) SetAccountAutoSearch(accountID int64, enabled bool) error {
-	image, video, vibe := d.accountFeatureDefaults(accountID)
+	image, video, vibe := d.accountIdentityFeatureValues(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
 		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, '', ?, '', ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET auto_search=excluded.auto_search, updated_at=excluded.updated_at`,
@@ -364,14 +402,48 @@ func (d *DB) SetAccountAutoSearch(accountID int64, enabled bool) error {
 
 func (d *DB) SetAccountFeatures(accountID int64, image, video, vibe bool) error {
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, updated_at) VALUES(?, '', 0, '', ?, ?, ?, ?)
+		image_enabled, video_enabled, vibe_enabled, image_override, video_override, vibe_override, updated_at)
+		VALUES(?, '', 0, '', ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET image_enabled=excluded.image_enabled,
-		video_enabled=excluded.video_enabled, vibe_enabled=excluded.vibe_enabled, updated_at=excluded.updated_at`,
-		accountID, boolInt(image), boolInt(video), boolInt(vibe), unixTime(time.Now().UTC()))
+		video_enabled=excluded.video_enabled, vibe_enabled=excluded.vibe_enabled,
+		image_override=excluded.image_override, video_override=excluded.video_override, vibe_override=excluded.vibe_override,
+		updated_at=excluded.updated_at`,
+		accountID, boolInt(image), boolInt(video), boolInt(vibe),
+		boolOverride(image), boolOverride(video), boolOverride(vibe), unixTime(time.Now().UTC()))
 	if err != nil {
 		return fmt.Errorf("保存账号功能权限失败：%w", err)
 	}
 	return nil
+}
+
+// SetAccountShellSwitch 单独写 shell 三态（P1-13）：nil＝回到身份默认。
+func (d *DB) SetAccountShellSwitch(accountID int64, enabled *bool) error {
+	image, video, vibe := d.accountIdentityFeatureValues(accountID)
+	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
+		image_enabled, video_enabled, vibe_enabled, shell_override, updated_at)
+		VALUES(?, '', 0, '', ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id) DO UPDATE SET shell_override=excluded.shell_override, updated_at=excluded.updated_at`,
+		accountID, image, video, vibe, nullOverride(enabled), unixTime(time.Now().UTC()))
+	if err != nil {
+		return fmt.Errorf("保存账号服务器命令权限失败：%w", err)
+	}
+	return nil
+}
+
+// explicitOverride：整份设置写入（SetAccountSettings）时，bool 字段即显式值；
+// 若三态字段非 nil 则以它为准。partial setter 不走这里，因此不会物化默认值。
+func explicitOverride(override *bool, resolved bool) any {
+	if override != nil {
+		return boolOverride(*override)
+	}
+	return boolOverride(resolved)
+}
+
+func nullOverride(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	return boolOverride(*b)
 }
 
 func (d *DB) SetAccountPersona(accountID int64, persona string) error {
@@ -379,7 +451,7 @@ func (d *DB) SetAccountPersona(accountID int64, persona string) error {
 		return fmt.Errorf("账号编号无效")
 	}
 	persona = strings.TrimSpace(persona)
-	image, video, vibe := d.accountFeatureDefaults(accountID)
+	image, video, vibe := d.accountIdentityFeatureValues(accountID)
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
 		image_enabled, video_enabled, vibe_enabled, persona, persona_set, updated_at)
 		VALUES(?, '', 0, '', ?, ?, ?, ?, 1, ?)
@@ -391,19 +463,27 @@ func (d *DB) SetAccountPersona(accountID int64, persona string) error {
 	return nil
 }
 
+// SetAccountSettings 不写 persona：唯一权威源只允许 SetAccountPersona／/人设
+// 和 /setup 的一次性 bootstrap 写入，避免整行 upsert 成为第三个 persona 入口。
 func (d *DB) SetAccountSettings(accountID int64, settings AccountSettings) error {
 	now := unixTime(time.Now().UTC())
 	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, persona, persona_set, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		image_enabled, video_enabled, vibe_enabled, image_override, video_override, vibe_override, shell_override, persona_set, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET default_agent=CASE WHEN excluded.default_agent<>'' THEN excluded.default_agent ELSE account_settings.default_agent END,
 			auto_search=excluded.auto_search, search_provider=CASE WHEN excluded.search_provider<>'' THEN excluded.search_provider ELSE account_settings.search_provider END,
 			image_enabled=excluded.image_enabled, video_enabled=excluded.video_enabled, vibe_enabled=excluded.vibe_enabled,
-			persona=excluded.persona, persona_set=excluded.persona_set,
+			image_override=COALESCE(excluded.image_override, account_settings.image_override),
+			video_override=COALESCE(excluded.video_override, account_settings.video_override),
+			vibe_override=COALESCE(excluded.vibe_override, account_settings.vibe_override),
+			shell_override=COALESCE(excluded.shell_override, account_settings.shell_override),
+			persona_set=MAX(account_settings.persona_set, excluded.persona_set),
 			updated_at=excluded.updated_at`,
 		accountID, settings.DefaultAgent, boolInt(settings.AutoSearch), settings.SearchProvider,
 		boolInt(settings.ImageEnabled), boolInt(settings.VideoEnabled), boolInt(settings.VibeEnabled),
-		settings.Persona, boolInt(settings.PersonaSet), now)
+		explicitOverride(settings.ImageOverride, settings.ImageEnabled), explicitOverride(settings.VideoOverride, settings.VideoEnabled),
+		explicitOverride(settings.VibeOverride, settings.VibeEnabled), explicitOverride(settings.ShellOverride, settings.ShellEnabled),
+		boolInt(settings.PersonaSet), now)
 	if err != nil {
 		return fmt.Errorf("保存账号设置失败：%w", err)
 	}

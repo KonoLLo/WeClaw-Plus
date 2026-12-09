@@ -24,8 +24,10 @@ type ChatSession struct {
 }
 
 type ChatSessionMessage struct {
-	Role string
-	Text string
+	ID        int64
+	Role      string
+	Text      string
+	CreatedAt int64
 }
 
 func newChatSessionID(now time.Time) (string, error) {
@@ -169,7 +171,7 @@ func (d *DB) FindChatSession(accountID int64, userID, reference string) (ChatSes
 		return ChatSession{}, false, nil
 	}
 	if len(hits) > 1 {
-		return ChatSession{}, false, fmt.Errorf("匹配到多个会话，请用更长的编号")
+		return ChatSession{}, false, fmt.Errorf("匹配到多个会话，请把会话号多写几位（如 /继续会话 6b1dad）")
 	}
 	return hits[0], true, nil
 }
@@ -201,7 +203,7 @@ func (d *DB) ChatSessionMessages(accountID int64, sessionID string, limit int) (
 	if limit <= 0 {
 		limit = 400
 	}
-	rows, err := d.memDB().Query(`SELECT role, text FROM chat_session_messages
+	rows, err := d.memDB().Query(`SELECT id, role, text, created_at FROM chat_session_messages
 		WHERE account_id=? AND session_id=? ORDER BY id DESC LIMIT ?`, accountID, sessionID, limit)
 	if err != nil {
 		return nil, err
@@ -210,7 +212,7 @@ func (d *DB) ChatSessionMessages(accountID int64, sessionID string, limit int) (
 	messages := make([]ChatSessionMessage, 0, limit)
 	for rows.Next() {
 		var message ChatSessionMessage
-		if err := rows.Scan(&message.Role, &message.Text); err != nil {
+		if err := rows.Scan(&message.ID, &message.Role, &message.Text, &message.CreatedAt); err != nil {
 			return nil, err
 		}
 		messages = append(messages, message)

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
 	"net/url"
 	"strings"
@@ -110,7 +111,7 @@ func fetchTopPages(ctx context.Context, results []SearchResult, max int) map[str
 	var mu sync.Mutex
 	for _, u := range pending {
 		wg.Add(1)
-		go func(pageURL string) {
+		safego.Run1("deep_search:fetchTopPages", u, func(pageURL string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -122,7 +123,7 @@ func fetchTopPages(ctx context.Context, results []SearchResult, max int) map[str
 			mu.Lock()
 			pages[pageURL] = text
 			mu.Unlock()
-		}(u)
+		})
 	}
 	wg.Wait()
 	return pages

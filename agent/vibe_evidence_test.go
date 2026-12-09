@@ -43,6 +43,7 @@ func contentReplyJSON(text string) string {
 
 // A restated success from an earlier round used to fail the whole project.
 func TestVibeSessionGivesOneCorrectiveRoundBeforeFailing(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	calls := 0
 	var sawCorrection bool
 	repo := &evidenceRepoHandler{}
@@ -93,6 +94,7 @@ func TestVibeSessionGivesOneCorrectiveRoundBeforeFailing(t *testing.T) {
 }
 
 func TestVibeSessionStillUnverifiedAfterCorrectiveRound(t *testing.T) {
+	skipIfRootWithoutLowPrivShell(t)
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++

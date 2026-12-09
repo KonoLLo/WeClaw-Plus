@@ -1,4 +1,4 @@
-package cmd
+package main
 
 import (
 	"bufio"
@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/internal/provider"
+	"github.com/fastclaw-ai/weclaw/internal/secrets"
 	"github.com/fastclaw-ai/weclaw/internal/store"
-	"github.com/fastclaw-ai/weclaw/internal/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -139,7 +139,7 @@ func init() {
 
 type accountServices struct {
 	db      *store.DB
-	vault   *vault.Vault
+	vault   *secrets.Vault
 	catalog *provider.Catalog
 	account store.Account
 }
@@ -162,7 +162,7 @@ func openAccountServices(accountID int64) (*accountServices, error) {
 		db.Close()
 		return nil, fmt.Errorf("账号 %d 不存在", accountID)
 	}
-	secretVault, err := vault.Open(weclawDir())
+	secretVault, err := secrets.Open(weclawDir())
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -261,38 +261,38 @@ func runInteractiveAccountSetup(cmd *cobra.Command, accountID int64) error {
 	return nil
 }
 
-func persistAccountProvider(services *accountServices, providerID, endpoint, apiKey string) (vault.Material, error) {
+func persistAccountProvider(services *accountServices, providerID, endpoint, apiKey string) (secrets.Material, error) {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
-		return vault.Material{}, errors.New("API Key 不能为空")
+		return secrets.Material{}, errors.New("API Key 不能为空")
 	}
 	chosen, ok := services.catalog.Lookup(providerID)
 	if !ok {
-		return vault.Material{}, fmt.Errorf("服务商 %s 不在首批目录中", providerID)
+		return secrets.Material{}, fmt.Errorf("服务商 %s 不在首批目录中", providerID)
 	}
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
 		endpoint = chosen.Endpoint
 	}
 	if endpoint == "" && chosen.ID != "custom" {
-		return vault.Material{}, fmt.Errorf("服务商 %s 缺少默认接口地址", chosen.DisplayName)
+		return secrets.Material{}, fmt.Errorf("服务商 %s 缺少默认接口地址", chosen.DisplayName)
 	}
 	if chosen.ID == "custom" && endpoint == "" {
-		return vault.Material{}, errors.New("自定义服务商必须填写接口地址")
+		return secrets.Material{}, errors.New("自定义服务商必须填写接口地址")
 	}
 	chatURL, err := provider.NormalizeChatEndpoint(chosen.ID, endpoint)
 	if err != nil {
-		return vault.Material{}, err
+		return secrets.Material{}, err
 	}
 	material, err := services.vault.Encrypt(services.account.ID, chosen.ID, apiKey)
 	if err != nil {
-		return vault.Material{}, err
+		return secrets.Material{}, err
 	}
 	if err := services.db.SetAccountSecret(services.account.ID, chosen.ID, material); err != nil {
-		return vault.Material{}, err
+		return secrets.Material{}, err
 	}
 	if _, err := services.db.UpsertAccountProvider(services.account.ID, chosen.ID, chatURL, chosen.Protocol, true); err != nil {
-		return vault.Material{}, err
+		return secrets.Material{}, err
 	}
 	return material, nil
 }
@@ -461,13 +461,13 @@ func runAccountModelUse(accountID int64, providerID, model string) error {
 	return nil
 }
 
-func listAccountProviderModels(ctx context.Context, services *accountServices, providerID, chatEndpoint string) ([]provider.Model, vault.Material, error) {
+func listAccountProviderModels(ctx context.Context, services *accountServices, providerID, chatEndpoint string) ([]provider.Model, secrets.Material, error) {
 	material, ok, err := services.db.GetAccountSecretRaw(services.account.ID, providerID)
 	if err != nil {
-		return nil, vault.Material{}, err
+		return nil, secrets.Material{}, err
 	}
 	if !ok {
-		return nil, vault.Material{}, errors.New("尚未配置 API Key")
+		return nil, secrets.Material{}, errors.New("尚未配置 API Key")
 	}
 	apiKey, err := services.vault.Decrypt(services.account.ID, providerID, material)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
 func testReminderNow() time.Time {
@@ -290,5 +291,85 @@ func TestReminderSlashTextReusesParser(t *testing.T) {
 	req, ok = parseReminderRequestAt(reminderSlashText("每天下午5点写日报"), now)
 	if !ok || req.Err != "" || req.Schedule != "0 17 * * *" {
 		t.Fatalf("slash repeat parse = %+v ok=%v", req, ok)
+	}
+}
+
+// ---------- P1-26：自然语提醒接现成解析器（有时间才接管） ----------
+
+func newReminderHandler(t *testing.T) *Handler {
+	t.Helper()
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	h := NewHandler(nil, nil)
+	h.SetAccountID(7)
+	h.SetAllowedUsers([]string{"user"})
+	h.SetCronStore(store)
+	return h
+}
+
+func reminderUserMessage(text string) ilink.WeixinMessage {
+	return ilink.WeixinMessage{FromUserID: "user", ContextToken: "ctx",
+		ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: text}}}}
+}
+
+func TestP126NaturalLanguageCreatesReminder(t *testing.T) {
+	h := newReminderHandler(t)
+	client, probe := newOutboundClient(t)
+
+	if ok := h.handleReminderRequest(context.Background(), client, reminderUserMessage("2分钟后提醒我喝水"), "2分钟后提醒我喝水", ""); !ok {
+		t.Fatal("带时间的自然语提醒没有被接管")
+	}
+	jobs := h.cronStore.List()
+	if len(jobs) != 1 {
+		t.Fatalf("自然语提醒落库条数 = %d，want 1", len(jobs))
+	}
+	if jobs[0].Message != "喝水" || !jobs[0].Direct || !jobs[0].State.DeleteAfter {
+		t.Fatalf("自然语提醒落库字段不对：%+v", jobs[0])
+	}
+	if texts := probe.snapshot(); len(texts) != 1 || !strings.Contains(texts[0], "内容：喝水") {
+		t.Fatalf("自然语提醒回执 = %v", texts)
+	}
+}
+
+func TestP126NaturalLanguageWithoutTimeIsSilent(t *testing.T) {
+	h := newReminderHandler(t)
+	client, probe := newOutboundClient(t)
+
+	if ok := h.handleReminderRequest(context.Background(), client, reminderUserMessage("你提醒我一下什么叫成长"), "你提醒我一下什么叫成长", ""); ok {
+		t.Fatal("没有时间表达的自然语被误当提醒接管")
+	}
+	if jobs := h.cronStore.List(); len(jobs) != 0 {
+		t.Fatalf("没有时间的自然语不应建 job：%+v", jobs)
+	}
+	if texts := probe.snapshot(); len(texts) != 0 {
+		t.Fatalf("没有时间的自然语不应回任何提示：%v", texts)
+	}
+}
+
+func TestP126NaturalLanguageTomorrowReminder(t *testing.T) {
+	h := newReminderHandler(t)
+	client, _ := newOutboundClient(t)
+
+	if ok := h.handleReminderRequest(context.Background(), client, reminderUserMessage("记得提醒我明天9点交报告"), "记得提醒我明天9点交报告", ""); !ok {
+		t.Fatal("“记得提醒我明天9点交报告”没有被接管")
+	}
+	jobs := h.cronStore.List()
+	if len(jobs) != 1 || jobs[0].Message != "交报告" || !jobs[0].State.DeleteAfter {
+		t.Fatalf("自然语明天提醒落库不对：%+v", jobs)
+	}
+}
+
+func TestP126SlashReminderPathUnchanged(t *testing.T) {
+	h := newReminderHandler(t)
+	client, probe := newOutboundClient(t)
+
+	if ok := h.handleReminderRequest(context.Background(), client, reminderUserMessage("/提醒 明天9点 交报告"), "/提醒 明天9点 交报告", ""); !ok {
+		t.Fatal("/提醒 原路径没有被接管")
+	}
+	jobs := h.cronStore.List()
+	if len(jobs) != 1 || jobs[0].Message != "交报告" || !jobs[0].State.DeleteAfter {
+		t.Fatalf("/提醒 落库不对：%+v", jobs)
+	}
+	if texts := probe.snapshot(); len(texts) != 1 || !strings.Contains(texts[0], "好，定好了") {
+		t.Fatalf("/提醒 回执变了：%v", texts)
 	}
 }

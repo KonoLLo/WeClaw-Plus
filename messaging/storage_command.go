@@ -84,7 +84,7 @@ func (h *Handler) sendDiskUsage(ctx context.Context, client *ilink.Client, msg i
 			limit = storage.DefaultAdminQuotaBytes
 		}
 	}
-	_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("磁盘用量：%s / %s\n管理员可用 /disk quota <账号编号> <MB> 调整配额。", humanDiskBytes(used), humanDiskBytes(limit)), msg.ContextToken, clientID)
+	_ = SendTextReply(ctx, client, msg.FromUserID, fmt.Sprintf("存储配额（本账号）：%s / %s\n管理员可用 /disk quota <账号编号> <MB> 调整配额。", humanDiskBytes(used), humanDiskBytes(limit)), msg.ContextToken, clientID)
 }
 
 func humanDiskBytes(bytes int64) string {

@@ -26,24 +26,50 @@ type taskDeliveryResult struct {
 	ImageURLs   []string `json:"image_urls,omitempty"`
 }
 
-func deliverTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult) error {
+func deliverTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult, count func(string)) error {
 	payload, _ := json.Marshal(result)
 	if center != nil && taskID != "" {
 		if err := center.SetDelivery(userID, taskID, taskDeliveryPending, string(payload), ""); err != nil {
 			return err
 		}
 	}
-	return deliverTaskResultPayload(ctx, center, client, toUserID, contextToken, clientID, userID, taskID, result)
+	return deliverTaskResultPayload(ctx, center, client, toUserID, contextToken, clientID, userID, taskID, result, count)
 }
 
-func deliverTaskResultPayload(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult) error {
+// countDeliveryOutbound 是投递链唯一的计数入口。count=nil 不是"未启用"，
+// 而是装配漏接；静默跳过会让 account_counters 整体归零且无迹可查，所以必须留痕。
+func countDeliveryOutbound(count func(string), kind string) {
+	if count == nil {
+		log.Printf("[delivery] outbound counter callback is nil (kind=%s): delivery path assembled without counter", kind)
+		return
+	}
+	count(kind)
+}
+
+func deliverTaskResultPayload(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult, count func(string)) error {
 	payload, _ := json.Marshal(result)
 	sendErr := deliverTaskResultParts(result,
 		func() error {
-			return SendTextReply(ctx, client, toUserID, sanitizeUserReply(result.Text), contextToken, clientID)
+			if err := SendTextReply(ctx, client, toUserID, sanitizeUserReply(result.Text), contextToken, clientID); err != nil {
+				return err
+			}
+			countDeliveryOutbound(count, "text")
+			return nil
 		},
-		func(path string) error { return SendMediaFromPath(ctx, client, toUserID, path, contextToken) },
-		func(url string) error { return SendMediaFromURL(ctx, client, toUserID, url, contextToken) },
+		func(path string) error {
+			if err := SendMediaFromPath(ctx, client, toUserID, path, contextToken); err != nil {
+				return err
+			}
+			countDeliveryOutbound(count, outboundMediaKind(path))
+			return nil
+		},
+		func(url string) error {
+			if err := SendMediaFromURL(ctx, client, toUserID, url, contextToken); err != nil {
+				return err
+			}
+			countDeliveryOutbound(count, outboundMediaKind(url))
+			return nil
+		},
 	)
 	if center != nil && taskID != "" {
 		status, deliveryErr := taskDeliverySent, ""
@@ -96,11 +122,15 @@ func deliverTaskResultParts(result taskDeliveryResult, sendText func() error, se
 }
 
 func (h *Handler) deliverChatTaskResult(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID, taskID string) {
+	fallbackUsed := false
 	if strings.TrimSpace(reply) == "" {
-		reply = h.emptyReplyFallback(ctx)
+		reply = h.emptyReplyFallback(ctx, client, msg)
+		fallbackUsed = true
 	}
 	if taskID == "" || h.taskCenter == nil {
-		_ = h.sendReplyWithMedia(ctx, client, msg, agentName, reply, clientID)
+		if err := h.sendReplyWithMedia(ctx, client, msg, agentName, reply, clientID); err != nil && fallbackUsed {
+			h.enqueueRetryOnSendFailure(client.BotID(), msg.FromUserID, "deliver_chat_task_result")
+		}
 		return
 	}
 	userID := h.dataUser(msg.FromUserID)
@@ -114,16 +144,27 @@ func (h *Handler) deliverChatTaskResult(ctx context.Context, client *ilink.Clien
 	reply = rewriteReplyWithAttachmentResults(reply, attachments, nil)
 	if err := deliverTaskResult(ctx, h.taskCenter, client, msg.FromUserID, msg.ContextToken, clientID, userID, taskID, taskDeliveryResult{
 		Text: reply, Attachments: attachments, ImageURLs: ExtractImageURLs(reply),
-	}); err != nil {
+	}, h.countOutbound); err != nil {
 		log.Printf("[handler] chat result delivery failed for %s: %v", msg.FromUserID, err)
-		_ = SendTextReply(ctx, client, msg.FromUserID, "结果未全部投递，可用 /jobs 查看或补发。", msg.ContextToken, clientID)
+		if fallbackUsed {
+			h.enqueueRetryOnSendFailure(client.BotID(), msg.FromUserID, "deliver_chat_task_result")
+		}
+		_ = SendTextReply(ctx, client, msg.FromUserID, "结果未全部投递，可用 /任务 查看或补发。", msg.ContextToken, clientID)
 	}
 }
 
-func resendTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string) error {
+// enqueueRetryOnSendFailure 只在兜底句本身没送到屏幕时入队，
+// 保证"即时成功⇒不入队"，消掉下一次开口时的同义双发（D-2）。
+func (h *Handler) enqueueRetryOnSendFailure(botID, toUserID, stage string) {
+	if qerr := EnqueuePendingNotification(botID, toUserID, agentRetryQueueText); qerr != nil {
+		log.Printf("[fallback] enqueue failed stage=%s account_id=%d user=%s: %v", stage, h.AccountID(), toUserID, qerr)
+	}
+}
+
+func resendTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string, count func(string)) error {
 	var result taskDeliveryResult
 	if err := json.Unmarshal([]byte(task.Result), &result); err != nil {
 		return fmt.Errorf("任务结果已损坏，无法补发")
 	}
-	return deliverTaskResultPayload(ctx, center, client, msg.FromUserID, msg.ContextToken, clientID, task.UserID, task.ID, result)
+	return deliverTaskResultPayload(ctx, center, client, msg.FromUserID, msg.ContextToken, clientID, task.UserID, task.ID, result, count)
 }
