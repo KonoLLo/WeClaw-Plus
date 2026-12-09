@@ -87,6 +87,84 @@ done
 
 echo ""
 echo "weclaw ${VERSION} installed to ${DEST}"
+
+# 首次运行引导：systemd 单元 + 微信里配服务商。
+# API 令牌由程序自己生成到 ~/.weclaw/api_token（0600），脚本不再要求用户手造环境变量。
+UNIT_PATH="/etc/systemd/system/weclaw.service"
+TMP_UNIT=$(mktemp "${TMPDIR:-/tmp}/weclaw-unit.XXXXXX")
+trap 'rm -f "$TMP" "$TMP_UNIT"' EXIT HUP INT TERM
+cat > "$TMP_UNIT" <<'UNIT'
+[Unit]
+Description=WeClaw·Plus - WeChat AI Agent Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/weclaw.env
+ExecStart=__BIN__ start -f
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sed -i "s|__BIN__|${DEST}|" "$TMP_UNIT" 2>/dev/null || {
+  sed "s|__BIN__|${DEST}|" "$TMP_UNIT" > "${TMP_UNIT}.2" && mv "${TMP_UNIT}.2" "$TMP_UNIT"
+}
+
+STARTED=""
+if command -v systemctl >/dev/null 2>&1; then
+  # /etc/systemd 需要 root，与 INSTALL_DIR 是否可写无关，单独判定。
+  if [ "$(id -u)" = "0" ]; then
+    SYSRUN=""
+  elif command -v sudo >/dev/null 2>&1; then
+    SYSRUN="sudo"
+  else
+    SYSRUN="none"
+  fi
+  if [ "$SYSRUN" = "none" ]; then
+    echo "无 root 权限且没有 sudo，跳过服务安装；用 weclaw start 后台启动。"
+  else
+  if [ -e "$UNIT_PATH" ]; then
+    $SYSRUN cp "$UNIT_PATH" "${UNIT_PATH}.bak.$(date +%Y%m%d%H%M%S).$$" \
+      && echo "原有服务单元已备份（同目录 .bak.*）"
+  fi
+  # 手动 weclaw start 起的实例要先停掉，否则和 systemd 实例抢本机 API 端口。
+  if "$DEST" status 2>/dev/null | grep -q "is running"; then
+    "$DEST" stop >/dev/null 2>&1 || true
+    echo "已停止原先手动启动的实例，改由系统服务接管。"
+  fi
+  if $SYSRUN cp "$TMP_UNIT" "$UNIT_PATH" && $SYSRUN chmod 0644 "$UNIT_PATH" \
+     && $SYSRUN systemctl daemon-reload && $SYSRUN systemctl enable --now weclaw; then
+    sleep 2
+    if [ "$($SYSRUN systemctl is-active --quiet weclaw; echo $?)" = "0" ]; then
+      echo "已安装为系统服务并启动（开机自启）。"
+      STARTED="systemd"
+    else
+      echo "服务已安装但当前未处于 active，查看原因："
+      echo "  systemctl status weclaw --no-pager"
+      echo "  journalctl -u weclaw -n 50 --no-pager"
+      STARTED="failed"
+    fi
+  else
+    echo "服务单元写入失败（权限不足？），改用手动启动方式。"
+  fi
+  fi
+else
+  echo "本机没有 systemctl，跳过服务安装；用 weclaw start 后台启动。"
+fi
+
 echo ""
-echo "Get started:"
-echo "  weclaw start"
+echo "下一步都在手机微信里完成（就是刚才扫码登录的那个机器人账号）："
+echo "  1) 发送 /帮助        —— 收到命令表就说明链路已通"
+echo "  2) 发送 /配置服务商  —— 按提示贴入 API Key，之后才会正常聊天"
+echo "     免费额度可选：Google Gemini（aistudio.google.com/apikey）或智谱（open.bigmodel.cn）"
+echo "  未配置服务商前，普通聊天不会回复（本地命令仍会回）。"
+echo ""
+echo "配置文件：~/.weclaw/config.json　日志：~/.weclaw/weclaw.log　API 令牌：~/.weclaw/api_token"
+if [ -z "$STARTED" ]; then
+  echo "启动：weclaw start　停止：weclaw stop　状态：weclaw status"
+fi

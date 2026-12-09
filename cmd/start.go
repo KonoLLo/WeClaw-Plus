@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
@@ -48,20 +50,60 @@ var startCmd = &cobra.Command{
 	RunE:  runStart,
 }
 
-func requireAPIToken() error {
-	if strings.TrimSpace(os.Getenv("WECLAW_API_TOKEN")) == "" {
-		return fmt.Errorf("WECLAW_API_TOKEN 未配置：API 需要认证，服务拒绝启动")
+// apiTokenFile 是 API 认证令牌的落盘位置。
+func apiTokenFile() string {
+	return filepath.Join(weclawDir(), "api_token")
+}
+
+// ensureAPIToken 保证 WECLAW_API_TOKEN 一定有值，优先级：显式环境配置 >
+// 已落盘的随机串 > 新生成并写盘。API 只监听本机，缺的只是一个随机串，
+// 不是只有用户才能提供的东西，因此拒绝启动只会让全新机装完就起不来。
+// 生成失败（建目录/写盘被拒）才判致命，此时 API 无法认证。
+func ensureAPIToken() error {
+	if strings.TrimSpace(os.Getenv("WECLAW_API_TOKEN")) != "" {
+		return nil
 	}
+	path := apiTokenFile()
+	if data, err := os.ReadFile(path); err == nil {
+		if token := strings.TrimSpace(string(data)); token != "" {
+			return os.Setenv("WECLAW_API_TOKEN", token)
+		}
+	}
+	buf := make([]byte, 20)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Errorf("生成 API 令牌失败：%w", err)
+	}
+	token := hex.EncodeToString(buf)
+	if err := os.MkdirAll(weclawDir(), 0o700); err != nil {
+		return fmt.Errorf("创建 weclaw 目录失败：%w", err)
+	}
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		return fmt.Errorf("写入 API 令牌失败：%w", err)
+	}
+	if err := os.Setenv("WECLAW_API_TOKEN", token); err != nil {
+		return fmt.Errorf("设置 WECLAW_API_TOKEN 失败：%w", err)
+	}
+	log.Printf("[api] 未配置 WECLAW_API_TOKEN，已生成随机令牌写入 %s（权限 0600）", path)
 	return nil
 }
 
-func runStart(cmd *cobra.Command, args []string) error {
+// logStartupAbort 把「终止启动」的错误同时写进 weclaw.log。
+// runDaemon 派生的子进程 stdout/stderr 无人接管，只靠 cobra 打印会让
+// 开机秒退在日志里留下零痕迹（12-09 新机排障即栽在此）。
+func logStartupAbort(err error) {
+	if err != nil {
+		log.Printf("[start] 启动中止：%v", err)
+	}
+}
+
+func runStart(cmd *cobra.Command, args []string) (err error) {
 	rotatingLog, err := retention.NewRotateWriter(logFile())
 	if err != nil {
 		return fmt.Errorf("初始化日志轮转失败：%w", err)
 	}
 	log.SetOutput(rotatingLog)
 	defer rotatingLog.Close()
+	defer func() { logStartupAbort(err) }()
 	if !foregroundFlag {
 		if systemdServiceActive() {
 			fmt.Println("weclaw.service is active; use 'systemctl restart weclaw' or 'weclaw restart'.")
@@ -313,8 +355,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 		})
 	}
 
-	if err := ReconcileHardQuotas(appStore, accountStorage); err != nil {
-		return err
+	// 硬配额失败只告警不终止：见 ReconcileHardQuotas 的口径说明。
+	if warn := ReconcileHardQuotas(appStore, accountStorage); warn != "" {
+		log.Printf("[quota] %s", warn)
 	}
 	handler.SetStorageManager(accountStorage)
 	if accountStorage != nil && cfg.SaveDir == "" {

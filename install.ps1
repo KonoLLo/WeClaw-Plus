@@ -76,10 +76,17 @@ if ($UserPath -notlike "*$InstallDir*") {
 }
 
 Write-Host ""
-Write-Host "weclaw $Version installed to $DestPath"
+Write-Host "weclaw $Version 已安装到 $DestPath"
 if (Test-Path -LiteralPath $BackupPath) {
-    Write-Host "Previous binary kept at $BackupPath"
+    Write-Host "上一版程序保留在 $BackupPath"
 }
 Write-Host ""
-Write-Host "Get started:"
-Write-Host "  weclaw start"
+Write-Host "下一步都在手机微信里完成（就是扫码登录的那个机器人账号）："
+Write-Host "  1) 发送 /帮助        —— 收到命令表就说明链路已通"
+Write-Host "  2) 发送 /配置服务商  —— 按提示贴入 API Key，之后才会正常聊天"
+Write-Host "     免费额度可选：Google Gemini（aistudio.google.com/apikey）或智谱（open.bigmodel.cn）"
+Write-Host "     也可以直接双击 weclaw.exe，窗口会引导你粘贴 Key 并开机前台运行。"
+Write-Host "  未配置服务商前，普通聊天不会回复（本地命令仍会回）。"
+Write-Host ""
+Write-Host "配置文件：$env:USERPROFILE\.weclaw\config.json　日志：$env:USERPROFILE\.weclaw\weclaw.log　API 令牌：$env:USERPROFILE\.weclaw\api_token"
+Write-Host "启动：weclaw start　停止：weclaw stop　状态：weclaw status"

@@ -106,7 +106,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X main.Version=1.7.0" -o weclaw ./cmd
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.1" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -124,7 +124,7 @@ weclaw stop      # 停止
 
 ### systemd（开机自启）
 
-必须带 `-f`，否则进程自己 daemon 化，systemd 会误判退出。API 认证 Token 必须由 systemd 注入；先把 `/etc/weclaw.env` 设为 `0600`，内容为 `WECLAW_API_TOKEN=替换成足够长的随机字符串`，不要写进 Git。
+必须带 `-f`，否则进程自己 daemon 化，systemd 会误判退出。API 认证 Token 无需手工准备：缺 `WECLAW_API_TOKEN` 时程序首次启动会生成随机令牌写入 `~/.weclaw/api_token`（`0600`）并复用。需要固定值时再建 `/etc/weclaw.env`（`0600`，内容 `WECLAW_API_TOKEN=你的值`），显式配置永远优先；不要写进 Git。
 
 ```ini
 [Unit]
@@ -137,7 +137,7 @@ Type=simple
 User=root
 WorkingDirectory=/root
 Environment=HOME=/root
-EnvironmentFile=/etc/weclaw.env
+EnvironmentFile=-/etc/weclaw.env
 ExecStart=/usr/local/bin/weclaw start -f
 Restart=always
 RestartSec=5
@@ -705,7 +705,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 只给自己的机器人用，别当多租户系统：
 
 1. 主账号建议配置 `allowed_users`；为空时只允许扫码绑定的 Owner，Owner 也为空则拒绝所有消息。其他账号只允许自己的扫码 Owner，且 `/accounts` 管理命令额外校验 Owner 身份。
-2. HTTP API 默认只听 `127.0.0.1`，但启用 API 必须设置 `WECLAW_API_TOKEN`（本机监听也需要），否则服务拒绝启动；请求带 `Authorization: Bearer <token>`。Token 缺失或错误返回 401，未配置 Token 时请求返回 503。
+2. HTTP API 默认只听 `127.0.0.1`，本机监听同样需要认证：未设置 `WECLAW_API_TOKEN` 时，程序首次启动自动生成随机令牌写入 `~/.weclaw/api_token`（`0600`），调用方从该文件读取；请求带 `Authorization: Bearer <token>`。Token 缺失或错误返回 401，未配置 Token 时请求返回 503。
 3. `server_shell` 和 Agent 的 `--dangerously-skip-permissions` 都不是沙箱。Linux 的 server_shell 普通命令必须使用专用低权限用户；docker/systemctl 由程序解析后执行，仍受保护名单和确认流程约束。
 4. 导入的仓库不可信：Vibe 会拒绝路径穿越/软链，但代码没做审计，不要盲目执行陌生仓库中的命令。
 5. `server_shell` 只给可信的人开；`allowed_users` 为空时不会启用。二次确认只是防误操作，正则挡不住所有变形写法。
@@ -743,7 +743,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 - 数据盘始终预留 5GB。账号超限时先清理本人已过期且已结束、未置顶的 Vibe 项目和过期产出物；仍不足则拒绝新的重型写入。活跃、暂停、置顶项目不自动删除，也不会为了给别的账号腾空间而跨账号淘汰。
 - 媒体、语音、产出物保留 14 天；`weclaw.log` 达到 20MB 或跨天轮转，保留 7 份；数据库备份保留 5 份且不超 30 天，二进制备份 3 份，失败现场 7 天；quarantine 和 Shell 工作目录 30 天，CLI 会话 90 天未活动清理，通知 1000 条/7 天，`ARCHIVE.md` 10MB 轮转。
 - SQLite 每小时 checkpoint，WAL 上限 64MB，碎片率超过 20% 时 `VACUUM`；自动检查点每用户合计 20 个/7 天，手动检查点不自动删除。
-- Linux 使用账号 UID 的 ext4 用户硬配额，账号创建和配额调整时自动调用 `setquota`；数据盘必须启用 `usrquota` 且安装 `quota` 工具，否则服务拒绝启动。`/home/vibework` 权限为 `0711`，账号只能穿过父目录访问自己的 `0700` 目录。Windows 仍只有应用层配额。
+- Linux 使用账号 UID 的 ext4 用户硬配额，账号创建和配额调整时自动调用 `setquota`；数据盘需安装 `quota` 工具并启用 `usrquota`，未就绪时启动会打印中文告警并继续运行（该账号按不限额处理，不影响聊天）；启用步骤：`apt-get install -y quota` → `quotacheck -ugm /` → `quotaon -av`，并在 `/etc/fstab` 根分区挂载选项加 `usrquota`（只在本次开机 remount 会随重启失效）。`/home/vibework` 权限为 `0711`，账号只能穿过父目录访问自己的 `0700` 目录。Windows 仍只有应用层配额。
 
 ## 升级
 
@@ -751,7 +751,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 weclaw upgrade
 ```
 
-- 升级前确认当前启动环境仍注入 `WECLAW_API_TOKEN`；新版缺少 Token 会拒绝启动，systemd 可能反复重启。
+- 升级前若原环境显式注入了 `WECLAW_API_TOKEN`，保持注入即可（显式值优先）；未注入时新版会沿用 `~/.weclaw/api_token` 里的已生成令牌，不会改变认证方式。
 - 1.4.0 及更早版本在仓库改名后可能因双重跳转报 `unexpected redirect URL`；先手动安装 v1.6.3 或更新版本，之后内置升级器恢复正常。
 - 从本仓库最新 Release（<https://github.com/KonoLLo/WeClaw-Plus/releases/latest>）下载对应平台的二进制并原地替换；会先比较版本号，本地比 Release 新时不动。
 - Linux + systemd：检测到 `weclaw` 服务在跑会自动 `systemctl restart weclaw`；前台或其他方式启动的，升级后自己重启。
@@ -762,7 +762,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X main.Version=1.7.0" -o weclaw ./cmd
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.1" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 

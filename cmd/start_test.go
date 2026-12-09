@@ -9,14 +9,15 @@ import (
 	"github.com/fastclaw-ai/weclaw/config"
 )
 
+// 12-09 口径变更：缺 WECLAW_API_TOKEN 不再拒绝启动，而是自动生成并落盘
+// （见 ensureAPIToken 与 p157_first_run_test.go 的完整针）。
 func TestRequireAPIToken(t *testing.T) {
-	t.Setenv("WECLAW_API_TOKEN", " \t")
-	if err := requireAPIToken(); err == nil {
-		t.Fatal("blank API token must stop startup")
-	}
 	t.Setenv("WECLAW_API_TOKEN", "configured-token")
-	if err := requireAPIToken(); err != nil {
+	if err := ensureAPIToken(); err != nil {
 		t.Fatal(err)
+	}
+	if got := os.Getenv("WECLAW_API_TOKEN"); got != "configured-token" {
+		t.Fatalf("显式环境值必须优先，实际被改成 %q", got)
 	}
 }
 

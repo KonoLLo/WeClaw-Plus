@@ -34,26 +34,39 @@ func (s databaseQuotaSource) StorageQuota(accountID int64) (int64, bool, error) 
 	return configured, account.IsAdmin, nil
 }
 
-func ReconcileHardQuotas(db *store.DB, manager *storage.Manager) error {
-	if runtime.GOOS != "linux" || db == nil || manager == nil {
-		return nil
+// hardQuotaApplicable 单独成变量：非 Linux 整段跳过，测试里置真即可走失败分支。
+var hardQuotaApplicable = func() bool { return runtime.GOOS == "linux" }
+var hardQuotaEnsureUser = account.EnsureAccountUser
+var hardQuotaListAccounts = func(db *store.DB) ([]store.Account, error) { return db.ListAccounts() }
+var hardQuotaApply = func(manager *storage.Manager, accountID int64) error {
+	return manager.ApplyHardQuota(accountID)
+}
+
+// ReconcileHardQuotas 为每个活跃账号下发文件系统硬配额，返回中文告警；空串＝已生效或本平台不适用。
+//
+// 为什么不返回 error：硬配额只是磁盘护栏。全新 Linux 机最常见的状态是「装了 quota 包、
+// 挂了 usrquota，但没 quotacheck/quotaon」，此时 setquota 抛的是底层英文报错，
+// 而机器人整体不启动对用户毫无价值（12-09 新机首次安装即死在此，见台账 §四六八）。
+func ReconcileHardQuotas(db *store.DB, manager *storage.Manager) string {
+	if !hardQuotaApplicable() || db == nil || manager == nil {
+		return ""
 	}
-	accounts, err := db.ListAccounts()
+	accounts, err := hardQuotaListAccounts(db)
 	if err != nil {
-		return err
+		return fmt.Sprintf("账号列表读取失败，磁盘硬配额未生效：%v", err)
 	}
 	for _, item := range accounts {
 		if item.Status != "active" {
 			continue
 		}
-		if err := account.EnsureAccountUser(item.ID); err != nil {
-			return fmt.Errorf("初始化账号 %d OS 用户失败：%w", item.ID, err)
+		if err := hardQuotaEnsureUser(item.ID); err != nil {
+			return fmt.Sprintf("账号 %d 的 OS 用户初始化失败，磁盘硬配额未生效：%v", item.ID, err)
 		}
-		if err := manager.ApplyHardQuota(item.ID); err != nil {
-			return fmt.Errorf("应用账号 %d 文件系统硬配额失败：%w", item.ID, err)
+		if err := hardQuotaApply(manager, item.ID); err != nil {
+			return fmt.Sprintf("账号 %d 的磁盘硬配额未生效：%v；Linux 启用步骤：安装 quota 包 → quotacheck -ugm / → quotaon -av，并在 /etc/fstab 根分区挂载选项加 usrquota（仅本次开机 remount 会随重启失效）", item.ID, err)
 		}
 	}
-	return nil
+	return ""
 }
 
 func StartStorageRetention(ctx context.Context, db *store.DB, manager *storage.Manager) {

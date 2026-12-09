@@ -11,7 +11,9 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.7.0** · 最新 Release：**v1.7.0** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前版本：**1.7.1** · 最新 Release：**v1.7.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+>
+> 1.7.1 修的是「装完就能用」：未配 API 令牌时自动生成并落盘、Linux 磁盘配额未就绪时降级为中文告警并继续运行、启动中止的错误一律写进日志、`install.sh` 直接把系统服务装好。
 >
 > 1.7.0 为重构版：装配与权威源收口到单点、出站文本统一收口（不再泄露内心戏）、提醒与定时任务生命周期完善、补发通知显示真实产生时间。1.6.3 的 OXYZ 陪伴状态、人生底座、事件生命周期、复盘归属约束、短期记忆可见性、v7 中英双语命令系统与 `/setup` 多模型配置全部保留。
 
@@ -58,8 +60,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.0/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.0/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.1/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.1/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -89,14 +91,14 @@ Windows PowerShell：
 irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```
 
-脚本会校验 Release 的 SHA256，并保留旧二进制。
+脚本会校验 Release 的 SHA256，并保留旧二进制。Linux 上还会写入 `/etc/systemd/system/weclaw.service`（已存在则先备份为 `.bak.*`）并设为开机自启；没有 systemd 的环境自行执行 `weclaw start`。API 令牌无需手工准备，见`安全与权限`一节。
 
 ### 从源码构建
 
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X main.Version=1.7.0" -o weclaw ./cmd
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.1" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -119,6 +121,8 @@ weclaw start -f   # 前台运行，便于查看日志
 ```
 
 `/帮助` 显示中文命令菜单；`/help` 显示英文命令、中文说明；管理员默认显示完整菜单。
+
+**必须先配服务商，否则普通聊天不会回复**（本地命令如 `/帮助` 仍会回）：在微信发送 `/配置服务商`（即 `/setup`），按提示贴入 Google Gemini 或智谱的 API Key。
 
 ## 常用命令（v7）
 
@@ -148,9 +152,9 @@ weclaw start -f   # 前台运行，便于查看日志
 ## 安全与隔离
 
 - 多账号按 `账号 + 微信用户` 隔离；每个账号拥有独立目录、数据库作用域、服务商密钥、模型和功能权限。
-- Linux 使用独立 UID、`0700` 账号目录、`/home/vibework` 父目录 `0711` 和 ext4 用户硬配额；Windows 使用应用层配额。
+- Linux 使用独立 UID、`0700` 账号目录、`/home/vibework` 父目录 `0711` 和 ext4 用户硬配额（配额未就绪时中文告警并继续启动）；Windows 使用应用层配额。
 - 普通账号默认只使用基础能力；生图、生视频、Vibe 需要管理员通过 `/accounts feature` 开启。
-- API 默认只监听本机，且必须配置 `WECLAW_API_TOKEN`。
+- API 默认只监听本机并强制认证：未配置 `WECLAW_API_TOKEN` 时首次启动自动生成随机令牌到 `~/.weclaw/api_token`（`0600`），无需手工准备。
 - `server_shell` 默认关闭；开启后仍受保护名单、危险命令二次确认、账号身份降权和输出/超时限制约束。
 - Vibe 的 shell 在 Linux 上默认用 bubblewrap 沙箱执行：只暴露项目目录和账号 HOME，系统目录只读，宿主进程与其他账号不可见；可用 `vibe.sandbox` 调整。
 - 升级先校验 SHA256，备份旧二进制和数据库；启动失败自动回滚。
@@ -230,14 +234,14 @@ Fork 后启用 Actions：
 触发发布：
 
 ```bash
-git tag -a v1.7.0 -m "WeClaw·Plus 1.7.0"
-git push origin v1.7.0
+git tag -a v1.7.1 -m "WeClaw·Plus 1.7.1"
+git push origin v1.7.1
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流（目标标签必须已存在）：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.7.0
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.7.1
 ```
 
 排障：

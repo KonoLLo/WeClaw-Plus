@@ -73,7 +73,7 @@ func buildApp(ctx context.Context, runtimeServices *accountRuntimeServices, lega
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}
-	if err := requireAPIToken(); err != nil {
+	if err := ensureAPIToken(); err != nil {
 		return nil, err
 	}
 
