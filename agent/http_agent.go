@@ -817,6 +817,20 @@ func (a *HTTPAgent) knowledgeHandler() KnowledgeToolHandler {
 	return a.knowledge
 }
 
+// recordOfficeArtifact 是侧车产出进"待发附件"清单的唯一入口：命中 [[office-file:PATH]]
+// 标记就登记到本会话，并返回给模型的短回执（短回执里不带服务器路径，免得她复述出来）。
+// 未命中时返回 ("", false)，调用方原样把 result 发回模型。
+func (a *HTTPAgent) recordOfficeArtifact(conversationID, result string) (string, bool) {
+	marker := officeArtifactMarker(result)
+	if marker == "" {
+		return "", false
+	}
+	a.mu.Lock()
+	a.officeArtifacts[conversationID] = append(a.officeArtifacts[conversationID], marker)
+	a.mu.Unlock()
+	return "文件已生成：" + filepath.Base(marker) + "\n请把文件作为附件发给用户，不要复述服务器路径。", true
+}
+
 func (a *HTTPAgent) TakeOfficeArtifacts(conversationID string) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1034,6 +1048,29 @@ func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolC
 		report.executed(tc.Function.Name)
 		return result
 	}
+	if tc.Function.Name == "office_create" {
+		if a.office == nil {
+			report.failed(tc.Function.Name)
+			return "当前会话未启用 Word/Excel 编辑"
+		}
+		var spec OfficeCreateSpec
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &spec); err != nil {
+			report.failed(tc.Function.Name)
+			return "Office 参数解析失败：" + err.Error()
+		}
+		result, err := a.office.OfficeCreate(ctx, spec)
+		if err != nil {
+			report.failed(tc.Function.Name)
+			log.Printf("[office] tool=office_create kind=%q filename=%q failed: %v", spec.Kind, spec.Filename, err)
+			return "Office 处理失败：" + err.Error()
+		}
+		report.executed(tc.Function.Name)
+		log.Printf("[office] tool=office_create kind=%q filename=%q headers=%d rows=%d", spec.Kind, spec.Filename, len(spec.Headers), len(spec.Rows))
+		if text, recorded := a.recordOfficeArtifact(conversationID, result); recorded {
+			return text
+		}
+		return result
+	}
 	if tc.Function.Name == "office_inspect" || tc.Function.Name == "office_apply_edits" {
 		if a.office == nil {
 			report.failed(tc.Function.Name)
@@ -1071,11 +1108,8 @@ func (a *HTTPAgent) runTool(ctx context.Context, conversationID string, tc ToolC
 			return "Office 处理失败：" + err.Error()
 		}
 		report.executed(tc.Function.Name)
-		if marker := officeArtifactMarker(result); marker != "" {
-			a.mu.Lock()
-			a.officeArtifacts[conversationID] = append(a.officeArtifacts[conversationID], marker)
-			a.mu.Unlock()
-			return "文件已生成：" + filepath.Base(marker) + "\n请把文件作为附件发给用户，不要复述服务器路径。"
+		if text, recorded := a.recordOfficeArtifact(conversationID, result); recorded {
+			return text
 		}
 		return result
 	}

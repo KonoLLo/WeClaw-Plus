@@ -106,7 +106,7 @@ WeClaw-Plus_windows_amd64.exe start -f
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X main.Version=1.7.1" -o weclaw ./cmd
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.2" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -762,7 +762,7 @@ weclaw upgrade
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd weclaw
-go build -trimpath -ldflags "-s -w -X main.Version=1.7.1" -o weclaw ./cmd
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.2" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 

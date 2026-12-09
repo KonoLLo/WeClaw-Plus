@@ -79,8 +79,13 @@ func buildApp(ctx context.Context, runtimeServices *accountRuntimeServices, lega
 
 	ilink.ConfigureChannel(cfg.Channel.BotAgent, cfg.Channel.RouteTag)
 	ilink.ConfigureInbound(cfg.Inbound.DebounceMS, cfg.Inbound.MaxBatch, cfg.Inbound.AttachmentDebounceMS)
+	// B10③：上传文件的回捞窗口与 monitor 的 attachment_debounce 同一个配置源，0 走默认 5s。
+	messaging.ConfigureIncomingFileWait(time.Duration(cfg.Inbound.AttachmentDebounceMS) * time.Millisecond)
 	messaging.ConfigureMediaDownload(cfg.Channel.MediaDownload.TimeoutMS, cfg.Channel.MediaDownload.IdleTimeoutMS)
-	messaging.ConfigureErrorNotices(cfg.Channel.ErrorNotices)
+	// P1-62：失败回执默认开，config 里只有显式写 error_notices=false 才静音。
+	if cfg.Channel.ErrorNotices != nil {
+		messaging.ConfigureErrorNotices(*cfg.Channel.ErrorNotices)
+	}
 
 	if config.DetectAndConfigure(cfg) {
 		if err := config.Save(cfg); err != nil {
@@ -125,9 +130,12 @@ func buildApp(ctx context.Context, runtimeServices *accountRuntimeServices, lega
 // 局部变量本身，runStart 后续会在 start.go 给它写 OwnerUserID；按值传参会让闭包读到快照，
 // 与原实现不等价。指针 + 闭包内 *legacyAccount 保持「读到最新已赋值」语义。
 //
-// ⚠ 约束：闭包内禁止新增读 legacyAccount 的非 ID 字段之外的东西——本批实测闭包只读
-// account.ID（accountAgentConfigFor 的取值点），因此等价成立；一旦闭包开始读
-// OwnerUserID 等后写字段，必须重新核对按值/按指针的等价性。
+// ⚠ 约束：闭包只读 legacyAccount 的 ID 与 OwnerUserID。B4／P1-59 之后 shellGate 需要 owner，
+// 于是这里新增了一处 OwnerUserID 读取，等价性核对如下（12-09 现读）：owner 在 start.go:492
+// 由 legacyOwnerUserID 定稿，早于任何一次 agent 构造——handler.getDefaultAgent 在
+// defaultName 为空时直接返回 nil（handler.go:457）不碰工厂，而 defaultName 直到 start.go:661
+// 的 SetDefaultAgent 才被赋值；cron(:621)/heartbeat(:629) 都在 492 之后。
+// 所以闭包读到的永远是已定稿的 owner，"指针读到最新值"这条在这里是想要的语义。
 // runtimeServices 以指针传入：原实现里 factory 闭包捕获的是 runStart 的局部变量，
 // 该变量在 runStart 后续段落才被赋值；指针 + 闭包内 *runtimeServices 保持「读到最新已赋值」语义。
 func wireDeps(ctx context.Context, cfg *config.Config, saveCfg func(mutate func()) error, runtimeServices *accountRuntimeServices, legacyAccount *store.Account) (*appDeps, error) {
@@ -136,8 +144,10 @@ func wireDeps(ctx context.Context, cfg *config.Config, saveCfg func(mutate func(
 	if cfg.SaveDir != "" {
 		officeRoots = append(officeRoots, cfg.SaveDir)
 	}
-	if cfg.Vibe.Root != "" {
-		officeRoots = append(officeRoots, cfg.Vibe.Root)
+	// B4／P1-59：office 可见的 vibe 根与 vibe 实际用的根必须同一个解析处算出来，
+	// 否则会出现"项目在账号根父目录、office 却只允许 config 那个旧路径"的读不到文件。
+	if root := effectiveVibeRoot(runtime.GOOS, cfg); root != "" {
+		officeRoots = append(officeRoots, root)
 	}
 	if cfg.ServerShell.WorkDir != "" {
 		officeRoots = append(officeRoots, cfg.ServerShell.WorkDir)
@@ -172,14 +182,14 @@ func wireDeps(ctx context.Context, cfg *config.Config, saveCfg func(mutate func(
 			baseCfg.ServerShell.PrivilegeChecker = func() bool { return accountIsAdminID(*runtimeServices, legacyDefaultAccountID) }
 			if runtimeServices.db != nil && runtimeServices.secrets != nil && runtimeServices.catalog != nil {
 				if accountCfg, ok := accountAgentConfigFor(*runtimeServices, *legacyAccount, name); ok {
-					created := createHTTPAgent(ctx, baseCfg, name, accountCfg, accountOfficeFor(*runtimeServices, legacyDefaultAccountID), accountShellChecker(*runtimeServices, legacyDefaultAccountID))
+					created := createHTTPAgent(ctx, baseCfg, name, accountCfg, accountOfficeFor(*runtimeServices, legacyDefaultAccountID), accountShellChecker(*runtimeServices, legacyDefaultAccountID), legacyAccount.OwnerUserID)
 					if created != nil {
 						logNoFallbackConfigured(name, legacyDefaultAccountID, enabledProviderCount(runtimeServices.db, legacyDefaultAccountID))
 					}
 					return created
 				}
 			}
-			return createAgentByName(ctx, baseCfg, name, accountOfficeFor(*runtimeServices, legacyDefaultAccountID), persona, personaSet, legacyDefaultAccountID, accountShellChecker(*runtimeServices, legacyDefaultAccountID))
+			return createAgentByName(ctx, baseCfg, name, accountOfficeFor(*runtimeServices, legacyDefaultAccountID), persona, personaSet, legacyDefaultAccountID, accountShellChecker(*runtimeServices, legacyDefaultAccountID), legacyAccount.OwnerUserID)
 		},
 		func(name string) error {
 			return saveCfg(func() { cfg.DefaultAgent = name })

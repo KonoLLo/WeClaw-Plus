@@ -58,6 +58,9 @@ func extractVideoSize(text string) (size, rest string) {
 
 func (h *Handler) handleVideoRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, prompt, size, clientID string) {
 	if h.videoGen == nil {
+		// P1-62：以前这里裸 return，用户等 1-2 分钟也等不到一句话。
+		log.Printf("[video] generator unavailable for %s, replying with hint", msg.FromUserID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, videoCapMissingReply, msg.ContextToken, clientID)
 		return
 	}
 	if prompt == "" {

@@ -518,6 +518,22 @@ func pendingHasImage(list []pendingMessage) bool {
 	return false
 }
 
+// pendingHasFile 让上传文件也享受 attachment_debounce（B10②，P1-66）。
+//
+// 旧形状只有图片触发加长合并窗口，"文件先、说明后"的相邻两条就按普通 800ms 拆开派发，
+// 文件单独成一批、说明那一轮永远看不到正文。图片那一路的语义不动（图＋文仍走普通
+// debounce，见 TestImageWaitsForFollowUpText），只把文件补进来。
+func pendingHasFile(list []pendingMessage) bool {
+	for _, pm := range list {
+		for _, item := range pm.Message.ItemList {
+			if item.Type == ItemTypeFile {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func pendingHasText(list []pendingMessage) bool {
 	for _, pm := range list {
 		for _, item := range pm.Message.ItemList {
@@ -567,7 +583,7 @@ func (m *Monitor) tryTakeBatch(userID string) (inFlightBatch, batchPollResult, t
 
 	newest := list[len(list)-1].ArrivedAt
 	debounce := currentInboundDebounce()
-	if pendingHasImage(list) && !pendingHasText(list) {
+	if (pendingHasImage(list) && !pendingHasText(list)) || pendingHasFile(list) {
 		debounce = time.Duration(inboundAttachmentDebounce.Load()) * time.Millisecond
 	}
 	wait := debounce - time.Duration(now.UnixMilli()-newest)*time.Millisecond

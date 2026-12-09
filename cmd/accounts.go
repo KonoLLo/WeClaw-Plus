@@ -24,6 +24,12 @@ var accountsCmd = &cobra.Command{
 
 var accountDemoteYes bool
 
+// shellEquipNote 只给"关→开"这一个方向：server_shell 是 agent 构造期按 shellGate 装备的
+// （cmd/start.go:1250），所以开当轮不生效；反向"开→关"当轮就生效（执行前每次重读库，
+// agent/server_shell.go:150），提重启反而是错的。
+// shell 与 all 两个分支共用这一串，不许出现第二种写法。
+const shellEquipNote = "（重启服务后装备生效）"
+
 func init() {
 	rootCmd.AddCommand(accountsCmd)
 	accountsCmd.AddCommand(accountsListCmd, accountsShowCmd, accountsPromoteCmd, accountsDemoteCmd, accountsFeatureCmd, accountsQuotaCmd)
@@ -197,7 +203,14 @@ var accountsFeatureCmd = &cobra.Command{
 			if err := db.SetAccountShellSwitch(id, &enabled); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "账号 %d 的 shell 已设为 %s。\n", id, map[bool]string{true: "on", false: "off"}[enabled])
+			// ⚠ 只在"关→开"时需要重启：server_shell 工具是 agent 构造期按 shellGate 装备的；
+			// 反过来"开→关"当轮就生效（执行前每次重读库，agent/server_shell.go:150）。
+			// 不加这句＝文案承诺了结构上当下兑现不了的动作。
+			tail := "。"
+			if enabled {
+				tail = shellEquipNote + "。"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "账号 %d 的 shell 已设为 %s%s\n", id, map[bool]string{true: "on", false: "off"}[enabled], tail)
 			return nil
 		case "all", "全部":
 			settings.ImageEnabled, settings.VideoEnabled, settings.VibeEnabled = enabled, enabled, enabled
@@ -207,7 +220,12 @@ var accountsFeatureCmd = &cobra.Command{
 			if err := db.SetAccountShellSwitch(id, &enabled); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "账号 %d 的 image/video/vibe/shell 已全部设为 %s。\n", id, map[bool]string{true: "on", false: "off"}[enabled])
+			// all 含 shell，所以时机那句与 shell 分支同一串：只在"关→全开"时提重启。
+			tail := "。"
+			if enabled {
+				tail = shellEquipNote + "。"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "账号 %d 的 image/video/vibe/shell 已全部设为 %s%s\n", id, map[bool]string{true: "on", false: "off"}[enabled], tail)
 			return nil
 		default:
 			return fmt.Errorf("功能只能是 image、video、vibe、shell 或 all")

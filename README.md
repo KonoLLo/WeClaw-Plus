@@ -11,7 +11,9 @@
 >
 > **联合创作署名**：本项目由 **KonoLLo**（项目所有者：需求、产品决策、部署与验收）与 **QoderCN**（AI 协作者：架构设计、代码实现、测试与文档）联合创作。
 >
-> 当前版本：**1.7.1** · 最新 Release：**v1.7.1** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+> 当前版本：**1.7.2** · 最新 Release：**v1.7.2** · 更新记录：[CHANGELOG](CHANGELOG.md) · 许可证：[MIT](LICENSE)
+>
+> 1.7.2 收干净两件让人抓狂的事：**同一件事两处说了算**——能力开关、白名单、取密钥统一只认账号数据库一处，命令行改完聊天里立刻一致；**出了事不吭声**——发图、发视频、传文件失败都会用中文说清卡在哪一步，重跑任务不再白烧额度，办公文档可以直接新建。另外 `accounts feature <编号> shell on`（以及 `all on`）现在会提示「重启服务后装备生效」。
 >
 > 1.7.1 修的是「装完就能用」：未配 API 令牌时自动生成并落盘、Linux 磁盘配额未就绪时降级为中文告警并继续运行、启动中止的错误一律写进日志、`install.sh` 直接把系统服务装好。
 >
@@ -60,8 +62,8 @@ WeClaw·Plus 把微信作为 AI Agent 的统一入口。它在微信机器人与
 Linux：
 
 ```bash
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.1/WeClaw-Plus_linux_amd64
-curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.1/WeClaw-Plus_linux_amd64.sha256
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.2/WeClaw-Plus_linux_amd64
+curl -fLO https://github.com/KonoLLo/WeClaw-Plus/releases/download/v1.7.2/WeClaw-Plus_linux_amd64.sha256
 sha256sum -c WeClaw-Plus_linux_amd64.sha256
 sudo install -m 0755 WeClaw-Plus_linux_amd64 /usr/local/bin/weclaw
 weclaw version
@@ -98,7 +100,7 @@ irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```bash
 git clone https://github.com/KonoLLo/WeClaw-Plus.git
 cd WeClaw-Plus
-go build -trimpath -ldflags "-s -w -X main.Version=1.7.1" -o weclaw ./cmd
+go build -trimpath -ldflags "-s -w -X main.Version=1.7.2" -o weclaw ./cmd
 sudo install -m 0755 weclaw /usr/local/bin/weclaw
 ```
 
@@ -234,14 +236,14 @@ Fork 后启用 Actions：
 触发发布：
 
 ```bash
-git tag -a v1.7.1 -m "WeClaw·Plus 1.7.1"
-git push origin v1.7.1
+git tag -a v1.7.2 -m "WeClaw·Plus 1.7.2"
+git push origin v1.7.2
 ```
 
 也可以在 Actions 页面手动运行 Release 工作流（目标标签必须已存在）：
 
 ```bash
-gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.7.1
+gh workflow run Release -R <你的用户名>/<仓库名> --ref main -f tag=v1.7.2
 ```
 
 排障：

@@ -232,6 +232,11 @@ func (h *Handler) agentErrorReply(ctx context.Context, client *ilink.Client, msg
 // （同 13B R-6 的理由）。现在改成与 agent-error 同形状的**先应一声＋入补发队列**，
 // 用户原话由 `chatWithLimit` 留在历史里（下一轮仍含该句），不再要求对方重讲。
 //
+// B12（P1-69）：这句是真的发到屏幕上过的话，可它以前只走发送层、不进
+// chat_session_messages（现网 12-09 库里 id 29 就是那条没有 assistant 配对的孤立
+// user 行）⇒ 下一轮她不知道自己刚说过"卡了一下"，屏幕上发生过的事在历史里不存在。
+// 现在从聊天回合同一个写入口落库；发送失败时调用点会入补发队列，那句迟早也会到。
+//
 // userID 由调用点传入：发送层 context 里没有任何用户身份，从 ctx 里取不到（v1 fix.3
 // 同形）；归属键就是隔离键，拿不到的 user= 等于一根恒空探针。
 func (h *Handler) emptyReplyFallback(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) string {
@@ -239,5 +244,6 @@ func (h *Handler) emptyReplyFallback(ctx context.Context, client *ilink.Client, 
 	// 被吞掉的用户原话在库里没有任何记录，这条日志是唯一能按账号数出发生次数的地方。
 	log.Printf("[empty-fallback] account_id=%d user=%s", h.AccountID(), userID)
 	// 入队不在这里做：调用点知道即时那句发没发出去，只有失败才入队（D-2）。
+	h.recordChatSessionTurn(userID, h.chatSessionForOutbound(userID, ""), "", agentRetryInstantText)
 	return agentRetryInstantText
 }

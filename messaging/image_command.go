@@ -108,6 +108,9 @@ func (h *Handler) buildImagePrompt(ctx context.Context, userID, request string) 
 
 func (h *Handler) handleImageRequest(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, prompt, size, clientID string) {
 	if h.imageGen == nil {
+		// P1-62：以前这里裸 return，用户发 /图 什么也收不到，只能猜是自己在等。
+		log.Printf("[image] generator unavailable for %s, replying with hint", msg.FromUserID)
+		_ = SendTextReply(ctx, client, msg.FromUserID, imageCapMissingReply, msg.ContextToken, clientID)
 		return
 	}
 	if prompt == "" {

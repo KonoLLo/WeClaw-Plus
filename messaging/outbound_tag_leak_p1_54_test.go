@@ -64,7 +64,9 @@ func TestP1_54_ReminderOutboundStripsInnerMonologue(t *testing.T) {
 	s := p154Scheduler(t, client, "<thought>这家伙刚才还说要干活，得按时盯着他喝水。</thought> <reply>桌上那杯水都快放凉了，赶紧拿起喝一口，别光顾着盯着屏幕敲代码。</reply>")
 	job := CronJob{ID: "job-reminder", Name: "提醒：喝水", Message: "喝水", Schedule: "every:5m", UserID: "user-1", Direct: true}
 
-	s.executeReminderJob(context.Background(), job, "user-1", client, func(string) agent.Agent { return &p154Agent{reply: "<thought>这家伙刚才还说要干活，得按时盯着他喝水。</thought> <reply>桌上那杯水都快放凉了，赶紧拿起喝一口，别光顾着盯着屏幕敲代码。</reply>"} })
+	s.executeReminderJob(context.Background(), job, "user-1", client, func(string) agent.Agent {
+		return &p154Agent{reply: "<thought>这家伙刚才还说要干活，得按时盯着他喝水。</thought> <reply>桌上那杯水都快放凉了，赶紧拿起喝一口，别光顾着盯着屏幕敲代码。</reply>"}
+	})
 
 	var sent string
 	select {

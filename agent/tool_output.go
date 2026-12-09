@@ -34,7 +34,7 @@ func defaultToolOutputLimit(toolName string) int {
 		return 4000
 	case "repo_tree":
 		return 3000
-	case "office_inspect", "office_apply_edits":
+	case "office_inspect", "office_apply_edits", "office_create":
 		return 4000
 	case "file_write":
 		return 1000

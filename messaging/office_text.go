@@ -397,6 +397,16 @@ func attrByLocal(start xml.StartElement, local string) string {
 	return ""
 }
 
+// xlsxRowAnchor 把渲染出来的每一行钉回表格里的真实行号。
+//
+// 不带锚点时，模型只能按"我看到的第几行"回答，而空行会被 flushRow 整行丢掉、
+// 工作表名又占一行 ⇒ 报出的行号系统性偏移（现网 12-09 19:29 四例齐差 4：
+// 理发真在第 11 行她报第 7）。锚点取自 <row r="N">，就是用户在 Excel/WPS 里
+// 看到的行号，"改第 N 行"类指令与 office_apply_edits 才有共同坐标。
+func xlsxRowAnchor(rowNumber int) string {
+	return "[第" + strconv.Itoa(rowNumber) + "行] "
+}
+
 func readXlsxSheet(file *zip.File, shared []string, out *incomingTextBuilder) error {
 	rc, err := file.Open()
 	if err != nil {
@@ -410,13 +420,15 @@ func readXlsxSheet(file *zip.File, shared []string, out *incomingTextBuilder) er
 	var row []string
 	cellType := ""
 	inCell, inValue, inInlineText := false, false, false
+	// 生成器省略 r 属性时按出现顺序计数，保证锚点仍然单调递增。
+	rowNumber := 0
 
 	flushRow := func() {
 		for len(row) > 0 && strings.TrimSpace(row[len(row)-1]) == "" {
 			row = row[:len(row)-1]
 		}
 		if len(row) > 0 {
-			out.add(strings.Join(row, "\t") + "\n")
+			out.add(xlsxRowAnchor(rowNumber) + strings.Join(row, "\t") + "\n")
 		}
 		row = row[:0]
 	}
@@ -432,6 +444,15 @@ func readXlsxSheet(file *zip.File, shared []string, out *incomingTextBuilder) er
 		switch node := tok.(type) {
 		case xml.StartElement:
 			switch node.Name.Local {
+			case "row":
+				// r 是行号权威源；省略时才退回出现顺序。
+				if raw := strings.TrimSpace(attrByLocal(node, "r")); raw != "" {
+					if n, convErr := strconv.Atoi(raw); convErr == nil && n > 0 {
+						rowNumber = n
+						break
+					}
+				}
+				rowNumber++
 			case "c":
 				inCell = true
 				cellType = attrByLocal(node, "t")

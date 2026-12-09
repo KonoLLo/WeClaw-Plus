@@ -124,11 +124,11 @@ func TestP115ReextractDoesNotTouchSessionRestored(t *testing.T) {
 	h, db, userID := newIdentityHandler(t, stub)
 	setPersonaFixture(h, oldPersona)
 	p115SeedOrigin(t, db, userID, oldPersona, `{"base":"海獭","traits":["温柔"]}`, `{"race":"海獭"}`)
-	h.markSessionRestored(userID, "sess-keep")
 	beforeAgent := h.getDefaultAgent()
 	if beforeAgent == nil {
 		t.Fatal("夹具没有默认 agent")
 	}
+	h.markSessionRestored(userID, beforeAgent, "sess-keep")
 
 	setPersonaFixture(h, newPersona)
 	h.ensureOriginFromPersona(userID)
@@ -137,7 +137,7 @@ func TestP115ReextractDoesNotTouchSessionRestored(t *testing.T) {
 		return ok && strings.TrimSpace(origin.RawInput) == newPersona
 	})
 
-	if got := h.sessionRestoredValue(userID); got != "sess-keep" {
+	if got := h.sessionRestoredValue(userID, beforeAgent); got != "sess-keep" {
 		t.Fatalf("重抽清掉了 sessionRestored: %q, want sess-keep", got)
 	}
 	if h.getDefaultAgent() != beforeAgent {

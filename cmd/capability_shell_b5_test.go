@@ -1,6 +1,10 @@
 package main
 
-// B5／P1-13 三层解析的行为针（不依赖 GOOS 的 shell 对象构造）。
+// B5／P1-13 能力解析的行为针（不依赖 GOOS 的 shell 对象构造）。
+//
+// ⚠ 12-09 口径变更（B4／P1-59）：原"三层"里的最上层 `config.server_shell.enabled` 全局 AND
+// 已删除——那个值在启动期由 migrateEnabledSwitches 物化进账号三态列，运行时再读一次就是
+// 同一事实的第二处权威。本文件末两段因此从"全局关＝全员拒"改成"config 不再参与判定"。
 
 import (
 	"testing"
@@ -39,8 +43,25 @@ func TestB5ShellCheckerThreeLayers(t *testing.T) {
 	if !mgr.shellChecker(legacyDefaultAccountID)() {
 		t.Fatal("管理员（账号 1）身份默认必须放行")
 	}
+	// ↓ B4／P1-59 改写的最后一段：原来这里断言"全局未装 ⇒ 任何人都不许放行"。
+	// 该 AND 层已删，config 顶层 enabled 自此只作 migrateEnabledSwitches 的迁移输入，
+	// 所以库里显式 on 的账号必须仍然放行、显式 off 的必须仍然拒绝。
+	// 摘线形状＝把 `if !services.cfg.ServerShell.Enabled { return false }` 加回
+	// accountShellChecker ⇒ 本段第一根断言红。
+	if err := db.SetAccountShellSwitch(user.ID, &on); err != nil {
+		t.Fatal(err)
+	}
 	mgr.services.cfg.ServerShell.Enabled = false
-	if mgr.shellChecker(legacyDefaultAccountID)() {
-		t.Fatal("全局未装（ServerShell.Enabled=false）时任何人都不许放行")
+	if !mgr.shellChecker(user.ID)() {
+		t.Fatal("库里已显式 on 的账号被 config 顶层 enabled 压住＝全局 AND 层没退场")
+	}
+	if !mgr.shellChecker(legacyDefaultAccountID)() {
+		t.Fatal("管理员的身份默认也不许再受 config 顶层 enabled 影响")
+	}
+	if err := db.SetAccountShellSwitch(user.ID, &off); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.shellChecker(user.ID)() {
+		t.Fatal("库里显式 off 却放行＝账号三态不再是唯一权威")
 	}
 }

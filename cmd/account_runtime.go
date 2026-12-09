@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/config"
@@ -97,8 +98,8 @@ func (m *runtimeManager) Start(parent context.Context, account store.Account) (*
 			})
 		}
 	}
-	imageGen := newImageGenForAccount(m.services, account.ID)
-	videoGen := newVideoGenForAccount(m.services, account.ID)
+	imageGen := newImageGen(m.services, account.ID)
+	videoGen := newVideoGen(m.services, account.ID)
 	analyzer := newVideoAnalyzerForAccount(m.services, account.ID)
 	if imageGen != nil {
 		handler.SetImageGen(imageGen)
@@ -173,7 +174,7 @@ func (m *runtimeManager) createAgent(ctx context.Context, account store.Account,
 	persona, personaSet := accountPersona(m.services, account.ID)
 	baseCfg.ServerShell.PrivilegeChecker = func() bool { return accountIsAdminID(m.services, account.ID) }
 	if agentConfig, ok := m.accountAgentConfig(account, requested); ok {
-		primary := createHTTPAgent(ctx, baseCfg, requested, agentConfig, m.accountOffice(account.ID), m.shellChecker(account.ID))
+		primary := createHTTPAgent(ctx, baseCfg, requested, agentConfig, m.accountOffice(account.ID), m.shellChecker(account.ID), account.OwnerUserID)
 		if primary == nil {
 			return nil
 		}
@@ -183,7 +184,7 @@ func (m *runtimeManager) createAgent(ctx context.Context, account store.Account,
 		fallbacks := make(map[string]*agent.HTTPAgent, len(fallbackConfigs))
 		builtOrder := make([]string, 0, len(fallbackOrder))
 		for _, name := range fallbackOrder {
-			fallback := createHTTPAgent(ctx, baseCfg, name, fallbackConfigs[name], m.accountOffice(account.ID), m.shellChecker(account.ID))
+			fallback := createHTTPAgent(ctx, baseCfg, name, fallbackConfigs[name], m.accountOffice(account.ID), m.shellChecker(account.ID), account.OwnerUserID)
 			if fallback == nil {
 				continue
 			}
@@ -198,7 +199,7 @@ func (m *runtimeManager) createAgent(ctx context.Context, account store.Account,
 		return primary
 	}
 	if account.ID == legacyDefaultAccountID {
-		return createAgentByNameWithCwd(ctx, baseCfg, requested, "", m.accountOffice(account.ID), persona, personaSet, account.ID, m.shellChecker(account.ID))
+		return createAgentByNameWithCwd(ctx, baseCfg, requested, "", m.accountOffice(account.ID), persona, personaSet, account.ID, m.shellChecker(account.ID), account.OwnerUserID)
 	}
 	fmt.Printf("[account] 账号 %d 尚未配置服务商 %s，不会回退到其他账号或全局 Key\n", account.ID, requested)
 	return nil
@@ -534,6 +535,51 @@ func accountAgentBaseConfig(cfg *config.Config, accountID int64, admin bool) (*c
 	return &clone, nil
 }
 
+// effectiveVibeRoot 是 vibe 工作目录的唯一解析处（B4／P1-59）。
+// goos 由调用方传（生产传 runtime.GOOS）：本机是 Windows，写死 GOOS 时"非 Windows 用账号根"
+// 这条分支在这里根本跑不到，摘线也不会红。
+// 非 Windows＝账号根父目录（与 AccountRoot 同源，config.vibe.root 不再参与）；
+// Windows＝账号根布局本身不成立，仍只能读 config。
+func effectiveVibeRoot(goos string, cfg *config.Config) string {
+	if goos != "windows" {
+		if parent := account.RootParent(); parent != "" {
+			return parent
+		}
+	}
+	if cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.Vibe.Root)
+}
+
+// vibeServiceEnabled 回答"这台机器装不装共享的 VibeManager"。B4／P1-59：不再读 config 顶层
+// `vibe.enabled`——启动期 migrateEnabledSwitches 已把那个值物化进各账号的 vibe_override
+// （NULL 才写，写的是 `全局 && 身份默认`），库里才是权威；再读一次就是同一事实的第二处运行时读点。
+// 只要**任一**账号解析为开就装：具体某条消息能不能用 /vibe 仍由各自的 AccountPolicy 判定
+// （messaging/account_policy.go 的 blockedFeature），管理器本身不代表授权。
+// 库不可用 ⇒ 不装：没有权威源时凭空造出 /home/vibework 目录是纯粹副作用。
+func vibeServiceEnabled(db *store.DB) bool {
+	if db == nil {
+		return false
+	}
+	accounts, err := db.ListAccounts()
+	if err != nil {
+		log.Printf("[vibe] 读账号列表失败，本次不装配 Vibe 服务：%v", err)
+		return false
+	}
+	for _, item := range accounts {
+		settings, err := db.GetAccountSettings(item.ID)
+		if err != nil {
+			log.Printf("[vibe] 读账号 %d 的能力开关失败，按关处理：%v", item.ID, err)
+			continue
+		}
+		if settings.VibeEnabled {
+			return true
+		}
+	}
+	return false
+}
+
 func accountSaveDir(accountID int64) string {
 	if runtime.GOOS == "windows" {
 		return ""
@@ -691,32 +737,67 @@ func copyLegacyAgentLimits(target *config.AgentConfig, source config.AgentConfig
 	}
 }
 
-func newImageGenForAccount(services accountRuntimeServices, accountID int64) *agent.ImageGen {
-	if accountID == legacyDefaultAccountID {
-		if gen := newImageGen(services.cfg); gen != nil {
-			return gen
-		}
+// generatorKey 是运行期**唯一**的取键读入口（P1-61／B3）：只读库里
+// (账号, 服务商) 那一行密文。服务商编号由 endpoint 反查，用的正是迁移器写库时同一套判定
+// （account.ResolveGeneratorProvider），所以不存在"写进 A 槽、从 B 槽读"的漂移。
+//
+// 被删掉的两条退路：config 的 image/video.api_key 与同 host agent key（keyForGeneratorEndpoint）
+// 不再是取键通道——前者现在只是迁移器的输入，落库后运行时不再读它；env 那条见 newImageGen。
+func (s accountRuntimeServices) generatorKey(accountID int64, endpoint string) (string, bool, error) {
+	if s.db == nil || s.secrets == nil {
+		return "", false, nil
 	}
-	key, ok, err := services.accountKey(accountID, "zhipu")
-	if err != nil || !ok {
-		return nil
+	providerID, _, _, ok := account.ResolveGeneratorProvider(s.catalog, endpoint)
+	if !ok {
+		return "", false, nil
 	}
-	gen := agent.NewImageGen("", key, services.cfg.Image.Model, 0)
-	gen.SetSize(services.cfg.Image.Size)
-	return gen
+	return s.accountKey(accountID, providerID)
 }
 
-func newVideoGenForAccount(services accountRuntimeServices, accountID int64) *agent.VideoGen {
-	if accountID == legacyDefaultAccountID {
-		if gen := newVideoGen(services.cfg); gen != nil {
-			return gen
-		}
+// generatorEndpoint 取"这个能力真正要打的那个地址"：config 没写就用内置默认值。
+// 服务商判定与实发地址必须用同一个 endpoint，否则键与地址会来自两家。
+func generatorEndpoint(configured, fallback string) string {
+	if trimmed := strings.TrimSpace(configured); trimmed != "" {
+		return trimmed
 	}
-	key, ok, err := services.accountKey(accountID, "zhipu")
+	return fallback
+}
+
+// newImageGen 构造文生图能力。**每个账号只走这一条路**（P1-61 把
+// newImageGen(cfg) 与 newImageGenForAccount 合成一处，删掉 ZHIPU_API_KEY 退路）：
+// 键只认库里那把，模型／尺寸／超时仍读 config 的能力参数。
+// 库里没有 ⇒ 生图保持关闭并留一行日志，而不是每轮画图都失败（也不是"配了但看不见"）。
+func newImageGen(services accountRuntimeServices, accountID int64) *agent.ImageGen {
+	ic := services.cfg.Image
+	key, ok, err := services.generatorKey(accountID, generatorEndpoint(ic.Endpoint, agent.DefaultImageEndpoint))
 	if err != nil || !ok {
+		log.Printf("[image] 账号 %d 的库里没有生图服务商密钥，生图保持关闭 (err=%v)", accountID, err)
 		return nil
 	}
-	return agent.NewVideoGen("", key, services.cfg.Video.Model, 0)
+	timeout := time.Duration(ic.TimeoutSeconds) * time.Second
+	g := agent.NewImageGen(ic.Endpoint, key, ic.Model, timeout)
+	g.SetSize(ic.Size)
+	log.Printf("[image] text-to-image ready: model=%s size=%s", g.Model(), g.Size())
+	return g
+}
+
+// newVideoGen 构造文生视频能力，与 newImageGen 同一条取键路（P1-61）。
+// 旧形状里视频还多一层"退到 image.api_key"的跨能力借用：两把 Key 在库里本来就落在
+// 同一个服务商槽（迁移器谁的先到用谁的），再借一次只是把第二权威源留在代码里。
+func newVideoGen(services accountRuntimeServices, accountID int64) *agent.VideoGen {
+	vc := services.cfg.Video
+	key, ok, err := services.generatorKey(accountID, generatorEndpoint(vc.Endpoint, agent.DefaultVideoEndpoint))
+	if err != nil || !ok {
+		log.Printf("[video] 账号 %d 的库里没有生视频服务商密钥，生视频保持关闭 (err=%v)", accountID, err)
+		return nil
+	}
+	timeout := time.Duration(vc.TimeoutSeconds) * time.Second
+	g := agent.NewVideoGen(vc.Endpoint, key, vc.Model, timeout)
+	g.SetSize(vc.Size)
+	g.SetQuality(vc.Quality)
+	g.SetWithAudio(vc.WithAudio)
+	log.Printf("[video] text-to-video ready: model=%s size=%s quality=%s", g.Model(), g.Size(), g.Quality())
+	return g
 }
 
 func newVideoAnalyzerForAccount(services accountRuntimeServices, accountID int64) agent.VideoAnalyzer {

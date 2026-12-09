@@ -15,11 +15,7 @@ func (h *Handler) RefreshAgents() {
 		delete(h.agents, name)
 	}
 	h.mu.Unlock()
-	h.sessionRestoreMu.Lock()
-	for userID := range h.sessionRestored {
-		delete(h.sessionRestored, userID)
-	}
-	h.sessionRestoreMu.Unlock()
+	h.clearSessionRestored()
 	for _, ag := range agents {
 		if closer, ok := ag.(interface{ Close() error }); ok {
 			_ = closer.Close()

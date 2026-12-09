@@ -415,8 +415,156 @@ class RequestError(Exception):
     pass
 
 
+OFFICE_CREATE_MAX_COLUMNS = 64
+OFFICE_CREATE_MAX_ROWS = 2000
+OFFICE_CREATE_MAX_BLANK_ROWS = 200
+OFFICE_CREATE_MAX_PARAGRAPHS = 500
+
+
+def _office_cell_value(value):
+    # 模型给金额时常吐 12.0 这种整数浮点，写成 float 在 Excel 里显示成"12"但参与
+    # 计算时容易和手工录入不一致，这里统一收成 int。
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float)):
+        return value
+    return str(value)
+
+
+def _office_sheet_title(title):
+    # Excel 的 sheet 名上限 31 字符，且不允许 [ ] : * ? / \
+    text = str(title or "").strip() or "Sheet1"
+    for char in "[]:*?/\\":
+        text = text.replace(char, " ")
+    return text[:31]
+
+
+def _office_create_bounds(req):
+    headers = [str(item) for item in (req.get("headers") or [])][:OFFICE_CREATE_MAX_COLUMNS]
+    rows = req.get("rows") or []
+    if not isinstance(rows, list):
+        raise RequestError("rows must be a list of lists")
+    rows = [row for row in rows][:OFFICE_CREATE_MAX_ROWS]
+    for row in rows:
+        if not isinstance(row, list):
+            raise RequestError("each row must be a list")
+    try:
+        blank_rows = int(req.get("blank_rows") or 0)
+    except (TypeError, ValueError):
+        raise RequestError("blank_rows must be an integer")
+    return headers, rows, max(0, min(blank_rows, OFFICE_CREATE_MAX_BLANK_ROWS))
+
+
+def create_excel(req):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    headers, rows, blank_rows = _office_create_bounds(req)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = _office_sheet_title(req.get("title"))
+    thin = Side(style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    widths = [len(text) for text in headers]
+    row_index = 1
+    if headers:
+        for col, text in enumerate(headers, start=1):
+            cell = ws.cell(row=1, column=col, value=text)
+            cell.font = Font(bold=True)
+            cell.fill = PatternFill("solid", fgColor="DDEBF7")
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+        row_index = 2
+    for data in rows:
+        for col, value in enumerate(data[:OFFICE_CREATE_MAX_COLUMNS], start=1):
+            clean = _office_cell_value(value)
+            cell = ws.cell(row=row_index, column=col, value=clean)
+            cell.border = border
+            if col > len(widths):
+                widths.append(0)
+            widths[col - 1] = max(widths[col - 1], len(str(clean)))
+        row_index += 1
+    for _ in range(blank_rows):
+        for col in range(1, max(len(headers), 1) + 1):
+            ws.cell(row=row_index, column=col, value="").border = border
+        row_index += 1
+    for index, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = min(max(width + 4, 10), 40)
+    if headers:
+        ws.freeze_panes = "A2"
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer
+
+
+def create_word(req):
+    from docx import Document
+
+    paragraphs = req.get("paragraphs") or []
+    if not isinstance(paragraphs, list):
+        raise RequestError("paragraphs must be a list of strings")
+    headers, rows, blank_rows = _office_create_bounds(req)
+    doc = Document()
+    title = str(req.get("title") or "").strip()
+    if title:
+        doc.add_heading(title, level=1)
+    for paragraph in paragraphs[:OFFICE_CREATE_MAX_PARAGRAPHS]:
+        text = str(paragraph)
+        if text.strip():
+            doc.add_paragraph(text)
+    columns = len(headers) or max((len(row) for row in rows), default=0)
+    if columns:
+        table = doc.add_table(rows=0, cols=columns)
+        table.style = "Table Grid"
+        if headers:
+            for cell, text in zip(table.add_row().cells, headers):
+                cell.text = text
+                for run in cell.paragraphs[0].runs:
+                    run.bold = True
+        for data in rows:
+            for cell, value in zip(table.add_row().cells, data[:columns]):
+                cell.text = str(_office_cell_value(value))
+        for _ in range(blank_rows):
+            table.add_row()
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    return buffer
+
+
+def run_create(req):
+    # 新建没有输入文件，validate_office_archive 那套 zip-bomb 校验无从下手，
+    # 防线换成列数／行数／空行数／段落数的硬上限（Go 侧同口径再钳一次）。
+    kind = str(req.get("kind") or "").lower()
+    if kind not in {"xlsx", "docx"}:
+        raise RequestError("kind must be xlsx or docx")
+    buffer = create_excel(req) if kind == "xlsx" else create_word(req)
+    payload = buffer.getvalue()
+    if not payload:
+        raise RequestError("created file is empty")
+    if req.get("bytes_response"):
+        return {"ok": True, "data": base64.b64encode(payload).decode("ascii"), "created": True}
+    output_path = os.path.abspath(req.get("output", ""))
+    if not output_path:
+        raise RequestError("missing output path")
+    output_fd = req.get("output_fd")
+    if output_fd is not None:
+        with os.fdopen(int(output_fd), "wb") as target:
+            target.write(payload)
+    else:
+        with open(output_path, "x+b") as target:
+            target.write(payload)
+    return {"ok": True, "output": output_path, "created": True}
+
+
 def run_request(req):
     action = req.get("action")
+    if action == "create":
+        return run_create(req)
     path = os.path.abspath(req.get("path", ""))
     input_fd = req.get("input_fd")
     inline = req.get("data")

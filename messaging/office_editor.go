@@ -444,6 +444,209 @@ func (e *OfficeEditor) OfficeApplyEdits(ctx context.Context, path, output string
 	return "[[office-file:" + output + "]]", nil
 }
 
+// officeCreateLimits 钳住模型能凭空建多大的表：新建没有输入文件可校验，只能靠上限。
+const (
+	officeCreateMaxColumns    = 64
+	officeCreateMaxRows       = 2000
+	officeCreateMaxBlankRows  = 200
+	officeCreateMaxParagraphs = 500
+	officeCreateMaxNameRunes  = 80
+)
+
+// officeStrippableSuffix 是会被替换成 kind 对应扩展名的既有后缀。
+var officeStrippableSuffix = map[string]bool{
+	".xlsx": true, ".xls": true, ".xlsm": true, ".csv": true,
+	".docx": true, ".doc": true, ".docm": true, ".txt": true, ".md": true,
+}
+
+// officeIllegalNameChars 掐掉 Windows 与微信文件名不接受的字符。
+var officeIllegalNameChars = strings.NewReplacer("\\", "", "/", "", ":", "", "*", "", "?", "", "\"", "", "<", "", ">", "", "|", "")
+
+func officeCreateExt(kind string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "xlsx", "excel":
+		return ".xlsx", true
+	case "docx", "word":
+		return ".docx", true
+	}
+	return "", false
+}
+
+// officeCreateFilename 只取文件名部分：模型给 "../../x.xlsx" 或绝对路径时，落点仍由
+// createDir 决定，不接受她指定的目录。省略或写成非法名时按 kind 给一个带时间戳的默认名。
+func officeCreateFilename(raw, ext string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	if idx := strings.LastIndexByte(trimmed, '.'); idx > 0 {
+		// 模型常把"报表.xlsx"当文件名传进来；换成别的办公扩展名也一并剥掉，
+		// 免得拼出"报表.xls.xlsx"这种在微信里点不开的名字。
+		if officeStrippableSuffix[strings.ToLower(trimmed[idx:])] {
+			trimmed = trimmed[:idx]
+		}
+	}
+	trimmed = officeIllegalNameChars.Replace(trimmed)
+	trimmed = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, trimmed)
+	trimmed = strings.TrimRight(strings.TrimSpace(trimmed), ".")
+	if trimmed == "" {
+		label := "新建文档"
+		if ext == ".xlsx" {
+			label = "新建表格"
+		}
+		trimmed = label + "-" + time.Now().Format("20060102-150405")
+	}
+	if runes := []rune(trimmed); len(runes) > officeCreateMaxNameRunes {
+		trimmed = string(runes[:officeCreateMaxNameRunes])
+	}
+	return trimmed + ext
+}
+
+// createDir 选定新建文件的落点：第一个根（账号根）下的 files 目录，和收件文件同层，
+// /发我 与出站附件通道都覆盖它；账号还没有 files 时退回根本身。
+func (e *OfficeEditor) createDir() (string, error) {
+	roots := e.allowedRoots()
+	if len(roots) == 0 {
+		return "", fmt.Errorf("未配置 Office 可写目录")
+	}
+	candidate := filepath.Join(roots[0], "files")
+	if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+		return candidate, nil
+	}
+	return roots[0], nil
+}
+
+// OfficeCreate 从零建一个 xlsx/docx，产出仍走 [[office-file:PATH]] 这一条
+// 登记＋出站通道（与 OfficeApplyEdits 同一条，不另开第二套附件路径）。
+func (e *OfficeEditor) OfficeCreate(ctx context.Context, spec agent.OfficeCreateSpec) (string, error) {
+	// 额度闸在建文件与起进程之前，与 OfficeApplyEdits 同口径。
+	if err := e.checkQuota(ctx); err != nil {
+		return "", err
+	}
+	ext, ok := officeCreateExt(spec.Kind)
+	if !ok {
+		return "", fmt.Errorf("只能新建 Excel(xlsx) 或 Word(docx)，收到 %q", spec.Kind)
+	}
+	if len(spec.Headers) > officeCreateMaxColumns {
+		return "", fmt.Errorf("表头最多 %d 列", officeCreateMaxColumns)
+	}
+	if len(spec.Rows) > officeCreateMaxRows {
+		return "", fmt.Errorf("数据行最多 %d 行", officeCreateMaxRows)
+	}
+	for _, row := range spec.Rows {
+		if len(row) > officeCreateMaxColumns {
+			return "", fmt.Errorf("单行最多 %d 列", officeCreateMaxColumns)
+		}
+	}
+	if len(spec.Paragraphs) > officeCreateMaxParagraphs {
+		return "", fmt.Errorf("正文最多 %d 段", officeCreateMaxParagraphs)
+	}
+	if spec.BlankRows < 0 {
+		spec.BlankRows = 0
+	}
+	if spec.BlankRows > officeCreateMaxBlankRows {
+		return "", fmt.Errorf("空行最多留 %d 行", officeCreateMaxBlankRows)
+	}
+	dir, err := e.createDir()
+	if err != nil {
+		return "", err
+	}
+	output := filepath.Join(dir, officeCreateFilename(spec.Filename, ext))
+	outputRoot, outputRel, output, err := e.resolvePath(output, false)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(output); err == nil {
+		return "", fmt.Errorf("同名文件已存在，请换一个文件名")
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	lock, _ := e.pathLocks.LoadOrStore(output, &sync.Mutex{})
+	lock.(*sync.Mutex).Lock()
+	defer lock.(*sync.Mutex).Unlock()
+	request := map[string]any{
+		"action":     "create",
+		"kind":       strings.TrimPrefix(ext, "."),
+		"output":     output,
+		"title":      strings.TrimSpace(spec.Title),
+		"headers":    spec.Headers,
+		"rows":       spec.Rows,
+		"blank_rows": spec.BlankRows,
+		"paragraphs": spec.Paragraphs,
+	}
+	if e.workerMode() {
+		request["bytes_response"] = true
+		raw, err := e.dispatch(ctx, request)
+		if err != nil {
+			return "", err
+		}
+		response, err := decodeOfficeResponse(raw)
+		if err != nil {
+			return "", err
+		}
+		if !response.OK {
+			return "", fmt.Errorf("Office 新建失败：%s", response.Error)
+		}
+		created, err := base64.StdEncoding.DecodeString(response.Data)
+		if err != nil || len(created) == 0 {
+			return "", fmt.Errorf("Office 处理进程没有返回新建文件")
+		}
+		if err := writeOfficeOutput(outputRoot, outputRel, created); err != nil {
+			return "", err
+		}
+		if err := assignOfficeOutput(ctx, output); err != nil {
+			_ = os.Remove(output)
+			return "", err
+		}
+		return "[[office-file:" + output + "]]", nil
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := e.run(ctx, request); err != nil {
+			_ = os.Remove(output)
+			return "", err
+		}
+		if err := assignOfficeOutput(ctx, output); err != nil {
+			_ = os.Remove(output)
+			return "", err
+		}
+		return "[[office-file:" + output + "]]", nil
+	}
+	rootHandle, err := os.OpenRoot(outputRoot)
+	if err != nil {
+		return "", err
+	}
+	defer rootHandle.Close()
+	if _, err := rootHandle.Lstat(outputRel); err == nil {
+		return "", fmt.Errorf("同名文件已存在，请换一个文件名")
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	outputFile, err := rootHandle.OpenFile(outputRel, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", err
+	}
+	request["output_fd"] = 4
+	if _, err := e.run(ctx, request, outputFile); err != nil {
+		outputFile.Close()
+		_ = rootHandle.Remove(outputRel)
+		return "", err
+	}
+	if err := outputFile.Close(); err != nil {
+		_ = rootHandle.Remove(outputRel)
+		return "", err
+	}
+	if err := assignOfficeOutput(ctx, output); err != nil {
+		_ = rootHandle.Remove(outputRel)
+		return "", err
+	}
+	return "[[office-file:" + output + "]]", nil
+}
+
 type officeResponse struct {
 	OK     bool   `json:"ok"`
 	Error  string `json:"error"`

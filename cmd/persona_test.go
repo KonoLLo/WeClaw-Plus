@@ -206,7 +206,7 @@ func TestPersonaAppliesToFallbackAgents(t *testing.T) {
 		},
 	}
 
-	ag := createAgentByNameWithCwd(context.Background(), cfg, "gemini", "", nil, wantPersona, true, legacyDefaultAccountID, nil)
+	ag := createAgentByNameWithCwd(context.Background(), cfg, "gemini", "", nil, wantPersona, true, legacyDefaultAccountID, nil, "")
 	if ag == nil {
 		t.Fatal("createAgentByNameWithCwd 返回 nil")
 	}

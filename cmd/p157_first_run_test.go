@@ -164,6 +164,7 @@ func TestFirstRunWiringAnchors(t *testing.T) {
 		t.Fatal("runStart 必须用具名返回值 err，否则启动中止写不进日志")
 	}
 }
+
 // 针 3：终止启动的错误必须进 weclaw.log，而不是只打 stderr。
 func TestLogStartupAbortWritesLog(t *testing.T) {
 	restore := log.Writer()

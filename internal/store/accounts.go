@@ -42,6 +42,26 @@ type AccountAudit struct {
 	CreatedAt       time.Time
 }
 
+// SetAccountOwnerIfEmpty 只在该账号还没绑过微信主人时落一个 openid——B4／P1-59 里
+// config.allowed_users 进库的**唯一**写入口。库里已有主人 ⇒ 不覆盖、返回 false：
+// 绑定关系以库为权威，微信侧或 CLI 定过的归属不许被 config.json 拽回去。
+func (d *DB) SetAccountOwnerIfEmpty(accountID int64, ownerUserID string) (bool, error) {
+	owner := strings.TrimSpace(ownerUserID)
+	if accountID <= 0 || owner == "" {
+		return false, nil
+	}
+	res, err := d.db.Exec(`UPDATE accounts SET owner_user_id=?, updated_at=? WHERE id=? AND TRIM(owner_user_id)=''`,
+		owner, unixTime(time.Now().UTC()), accountID)
+	if err != nil {
+		return false, fmt.Errorf("写入账号 %d 的微信主人失败：%w", accountID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("确认账号 %d 的主人写入结果失败：%w", accountID, err)
+	}
+	return rows > 0, nil
+}
+
 func (d *DB) EnsureDefaultAccount() error {
 	tx, err := d.db.Begin()
 	if err != nil {

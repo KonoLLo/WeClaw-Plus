@@ -19,6 +19,10 @@ func (h *Handler) recordChatUsage(userID string, info agent.AgentInfo, input, re
 
 func (h *Handler) recordUsageEvent(userID, agentName, model, kind, input, output string, toolCalls, toolFailures int, success bool) {
 	if h.usage == nil {
+		// P1-62：静默丢弃留一次痕（每个 Handler 一行），屏幕侧由 /usage 明确说未启用。
+		h.usageDropLogged.Do(func() {
+			log.Printf("[usage] 用量统计器未挂载，同类事件将丢弃（首个 kind=%s user=%s）", kind, userID)
+		})
 		return
 	}
 	event := store.UsageEvent{

@@ -416,18 +416,48 @@ func (d *DB) SetAccountFeatures(accountID int64, image, video, vibe bool) error 
 	return nil
 }
 
-// SetAccountShellSwitch 单独写 shell 三态（P1-13）：nil＝回到身份默认。
-func (d *DB) SetAccountShellSwitch(accountID int64, enabled *bool) error {
+// featureOverrideColumn 把能力名映射到它的三态列。**白名单**：列名要拼进 SQL，
+// 所以只认这四个值，其它一律拒（不接任意字符串）。
+func featureOverrideColumn(feature string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(feature)) {
+	case "image":
+		return "image_override", true
+	case "video":
+		return "video_override", true
+	case "vibe":
+		return "vibe_override", true
+	case "shell":
+		return "shell_override", true
+	}
+	return "", false
+}
+
+// SetAccountFeatureSwitch 单独写**一列**三态开关（nil＝回到身份默认）。
+//
+// 为什么不用 SetAccountFeatures：那个函数一次把 image/video/vibe 六个值全写上，
+// 会把没被点名的能力的 NULL 语义一起物化掉（P2-9 就是这个坑）。启动期迁移器
+// 只能"缺哪一列补哪一列"，所以这里是唯一的单列写入口。
+// 列名来自 featureOverrideColumn 白名单，不接受调用方拼串。
+func (d *DB) SetAccountFeatureSwitch(accountID int64, feature string, enabled *bool) error {
+	column, ok := featureOverrideColumn(feature)
+	if !ok {
+		return fmt.Errorf("未知的能力开关：%s（只支持 image/video/vibe/shell）", feature)
+	}
 	image, video, vibe := d.accountIdentityFeatureValues(accountID)
-	_, err := d.db.Exec(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
-		image_enabled, video_enabled, vibe_enabled, shell_override, updated_at)
+	query := fmt.Sprintf(`INSERT INTO account_settings(account_id, default_agent, auto_search, search_provider,
+		image_enabled, video_enabled, vibe_enabled, %s, updated_at)
 		VALUES(?, '', 0, '', ?, ?, ?, ?, ?)
-		ON CONFLICT(account_id) DO UPDATE SET shell_override=excluded.shell_override, updated_at=excluded.updated_at`,
-		accountID, image, video, vibe, nullOverride(enabled), unixTime(time.Now().UTC()))
-	if err != nil {
-		return fmt.Errorf("保存账号服务器命令权限失败：%w", err)
+		ON CONFLICT(account_id) DO UPDATE SET %s=excluded.%s, updated_at=excluded.updated_at`,
+		column, column, column)
+	if _, err := d.db.Exec(query, accountID, image, video, vibe, nullOverride(enabled), unixTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("保存账号 %s 能力开关失败：%w", feature, err)
 	}
 	return nil
+}
+
+// SetAccountShellSwitch 单独写 shell 三态（P1-13）：nil＝回到身份默认。
+func (d *DB) SetAccountShellSwitch(accountID int64, enabled *bool) error {
+	return d.SetAccountFeatureSwitch(accountID, "shell", enabled)
 }
 
 // explicitOverride：整份设置写入（SetAccountSettings）时，bool 字段即显式值；

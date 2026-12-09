@@ -14,11 +14,14 @@ import (
 type Config struct {
 	// ConfigVersion guards against an older binary silently rewriting (and
 	// dropping) fields it does not know about.
-	ConfigVersion      int                      `json:"config_version,omitempty"`
-	DefaultAgent       string                   `json:"default_agent"`
-	APIAddr            string                   `json:"api_addr,omitempty"`
-	SaveDir            string                   `json:"save_dir,omitempty"`
-	Timezone           string                   `json:"timezone,omitempty"` // IANA timezone for time hints and reminders
+	ConfigVersion int    `json:"config_version,omitempty"`
+	DefaultAgent  string `json:"default_agent"`
+	APIAddr       string `json:"api_addr,omitempty"`
+	SaveDir       string `json:"save_dir,omitempty"`
+	Timezone      string `json:"timezone,omitempty"` // IANA timezone for time hints and reminders
+	// B4／P1-59：AllowedUsers 自此**只作启动期迁移输入**——internal/account.migrateLegacyOwner
+	// 把它落成 accounts.owner_user_id（只填空列），运行时三处授权（入站白名单／vibe 主人／
+	// server shell 门禁）一律读库。别在这里加"回退读 config"的兼容分支，那会把双权威源请回来。
 	AllowedUsers       []string                 `json:"allowed_users,omitempty"`
 	Agents             map[string]AgentConfig   `json:"agents"`
 	Heartbeat          HeartbeatConfig          `json:"heartbeat,omitempty"`
@@ -94,6 +97,9 @@ const CurrentConfigVersion = 1
 // ServerShellConfig enables the server_shell tool: the HTTP agent may run
 // shell commands on the host through function calling. Off unless enabled.
 type ServerShellConfig struct {
+	// Enabled 自 B4／P1-59 起只作迁移输入：启动期由 migrateEnabledSwitches 物化进
+	// account_settings.shell_override（NULL 才写，值＝全局 && 身份默认），运行时的
+	// 门禁是 shellGate 里的账号三态闭包，不再读这里。
 	Enabled          bool        `json:"enabled,omitempty"`
 	User             string      `json:"user,omitempty"`            // Unix: unprivileged identity for ordinary shell commands
 	WorkDir          string      `json:"work_dir,omitempty"`        // directory used for relative paths and artifact tracking
@@ -104,6 +110,10 @@ type ServerShellConfig struct {
 }
 
 type VibeConfig struct {
+	// Enabled 自 B4／P1-59 起只作迁移输入（物化进 account_settings.vibe_override）；
+	// 装不装共享管理器由 cmd.vibeServiceEnabled 查库决定。
+	// Root 只在 Windows 参与（账号根布局在 Windows 不成立），非 Windows 一律用
+	// internal/account.RootParent()，见 cmd.effectiveVibeRoot。
 	Enabled              bool   `json:"enabled,omitempty"`
 	Sandbox              string `json:"sandbox,omitempty"` // auto|required|off, default auto
 	Root                 string `json:"root,omitempty"`
@@ -163,9 +173,10 @@ type InboundConfig struct {
 
 // ChannelConfig holds optional iLink channel metadata and operational limits.
 type ChannelConfig struct {
-	BotAgent      string              `json:"bot_agent,omitempty"` // ASCII Name/Version, max 256 bytes
-	RouteTag      int64               `json:"route_tag,omitempty"` // SKRouteTag / _cradle_hostname=g<tag>
-	ErrorNotices  bool                `json:"error_notices,omitempty"`
+	BotAgent string `json:"bot_agent,omitempty"` // ASCII Name/Version, max 256 bytes
+	RouteTag int64  `json:"route_tag,omitempty"` // SKRouteTag / _cradle_hostname=g<tag>
+	// ErrorNotices 三态：nil/true = 出站可见失败回执（默认），只有显式 false 才静音。
+	ErrorNotices  *bool               `json:"error_notices,omitempty"`
 	MediaDownload MediaDownloadConfig `json:"media_download,omitempty"`
 }
 

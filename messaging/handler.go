@@ -61,6 +61,7 @@ type Handler struct {
 	saveDir         string       // directory to save images/files to
 	seenMsgs        sync.Map     // map[int64]time.Time — dedup by message_id
 	pendingFiles    sync.Map     // map[userID]pendingIncomingFile — last upload waiting for a question
+	incomingFiles   sync.Map     // map[userID]struct{} — uploads currently downloading (B10③)
 	incomingBarrier sync.Map     // map[userID]time.Time — ignore older uploads after image/video
 	cronStore       *CronStore   // cron job store (nil if not configured)
 	memoryStore     *MemoryStore // long-term per-user notes (nil = disabled)
@@ -100,10 +101,14 @@ type Handler struct {
 	taskCenter  *TaskCenter
 	checkpoints *CheckpointManager
 	usage       *store.DB
+	// usageDropLogged：P1-62 让"统计器未挂载"至少留一次痕，不再每轮静默丢弃。
+	usageDropLogged sync.Once
 
 	sessionStore     *store.DB
 	sessionRestoreMu sync.Mutex
-	sessionRestored  map[string]string // userID -> session id whose history is loaded in the agent
+	// sessionRestored 记"这条会话的历史已经灌进某个助手实例的内存"，键是（用户，实例）
+	// 双维（P1-70）：单按 userID 时，@某人 定向发送命中另一个实例会被旧标记早退。
+	sessionRestored map[sessionRestoreKey]string
 
 	oxyz            oxyzSettings
 	life            lifeSettings
@@ -989,6 +994,12 @@ func (h *Handler) HandleMessages(ctx context.Context, client *ilink.Client, msgs
 			return
 		}
 	}
+	// B10②：同批的"只含文件"消息先落盘，剩下的文字合成一轮带上正文派发，不再拆两轮。
+	filtered = h.ingestBatchFiles(ctx, client, filtered)
+	if len(filtered) == 1 {
+		h.HandleMessage(ctx, client, filtered[0])
+		return
+	}
 	if h.batchNeedsSequential(filtered) {
 		for _, item := range filtered {
 			if ctx.Err() != nil {
@@ -1075,6 +1086,7 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 
 	var textParts []string
 	var attachments []agent.Attachment
+	droppedImages := false
 	for _, msg := range msgs {
 		text := extractText(msg)
 		if text == "" {
@@ -1088,8 +1100,9 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 			attachment, err := h.saveInboundImage(ctx, msg, img, h.mediaSaveDir())
 			if err != nil {
 				log.Printf("[handler] failed to save merged image from %s: %v", msg.FromUserID, err)
-				h.sendFailureNotice(ctx, client, anchor, fmt.Sprintf("图片保存失败：%v", err), clientID)
-				return
+				h.sendFailureNotice(ctx, client, anchor, imageSaveFailedNotice, clientID)
+				droppedImages = true
+				continue
 			}
 			attachments = append(attachments, attachment)
 			rememberInboundMedia(client.BotID(), msg, attachment.Path, attachment.MIMEType, attachment.Name)
@@ -1098,11 +1111,14 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 
 	mergedText := strings.Join(textParts, "\n\n")
 	if mergedText == "" {
-		if len(attachments) > 1 {
-			mergedText = "请分析我发来的图片。"
-		} else {
-			mergedText = "请分析我发来的图片。"
+		if len(attachments) == 0 {
+			// 图和字都没落地：回执已经发过，不再凭空造一轮问答。
+			return
 		}
+		mergedText = "请分析我发来的图片。"
+	} else if len(attachments) == 0 && droppedImages {
+		// P1-62：同批文字照旧派发，但要说明手里没有图。
+		mergedText += "\n\n（这批消息里的图片我一张都没收到，只拿到文字。不要猜测图片内容。）"
 	}
 	log.Printf("[handler] merged %d messages from %s: %q (%d image(s))", len(msgs), anchor.FromUserID, truncate(mergedText, 120), len(attachments))
 
@@ -1591,7 +1607,9 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 				message = oxyzThoughtInstruction + "\n\n" + message
 			}
 		}
-		if len(attachments) == 0 && isLocalOpsStatusQuery(rawUserMessage) {
+		// P1-63：没挂 server_shell 的实例不该被要求"本轮必须实际调用"，那是
+		// 一道结构上完不成的指令。
+		if len(attachments) == 0 && isLocalOpsStatusQuery(rawUserMessage) && agentHasShellTool(ag) {
 			message += localOpsToolHint
 		}
 	}
@@ -1673,12 +1691,16 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 	}
 	if _, ok := ag.(shellToolReporter); ok && len(attachments) == 0 && isLocalOpsStatusQuery(rawUserMessage) &&
 		toolReport.ForTool("server_shell").Requested == 0 {
-		if fixed, rerunOK := h.rerunLocalOps(taskCtx, ag, userID, rawUserMessage); rerunOK {
+		if !agentHasShellTool(ag) {
+			// P1-63：这个实例压根没有 server_shell，重跑一次 90 秒也拿不到真实输出。
+			log.Printf("[ops] fabricated reply blocked for %s (no shell tool on this agent, rerun skipped)", userID)
+			reply = localOpsNoShellReply
+		} else if fixed, rerunOK := h.rerunLocalOps(taskCtx, ag, userID, rawUserMessage); rerunOK {
 			log.Printf("[ops] fabricated reply rerun with real shell output for %s", userID)
 			reply = fixed
 		} else {
 			log.Printf("[ops] fabricated reply blocked for %s", userID)
-			reply = "（诚实说）……我还没真正跑到服务器那边，没拿到真实结果。你再发一次，我马上查。"
+			reply = localOpsRerunFailedReply
 		}
 	}
 	if checked, replaced := h.oxyzCheckReply(userID, rawUserMessage, reply); replaced {
@@ -1805,6 +1827,13 @@ func (h *Handler) switchDefault(ctx context.Context, name string) string {
 	h.defaultName = name
 	h.agents[name] = ag
 	h.mu.Unlock()
+
+	// P1-67（B11）：换助手＝换了一个内存态历史为空的实例，"已恢复"标记必须跟着清，
+	// 否则下一回合 prepareChatSession 早退、新助手永远等不到 RestoreHistory。
+	// 现网 12-09 19:13:50 `/agent gm` 后同一会话 fetched 由 22 塌成 0（库里仍有 26 行）。
+	// P1-70 起标记本身带实例维度（sessions.go:49），新实例天然不会命中旧标记；这里的
+	// 清空保留作第二道闸：被换掉的旧实例已经不再持有那份内存，它的标记没有资格留着。
+	h.clearSessionRestored()
 
 	// Persist to config file
 	if h.saveDefault != nil {
@@ -2093,15 +2122,22 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 		attachment, err := h.saveInboundImage(ctx, msg, img, saveDir)
 		if err != nil {
 			log.Printf("[handler] failed to save inbound image from %s: %v", msg.FromUserID, err)
-			h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("图片保存失败：%v", err), clientID)
-			return
+			h.sendFailureNotice(ctx, client, msg, imageSaveFailedNotice, clientID)
+			continue
 		}
 		attachments = append(attachments, attachment)
 		rememberInboundMedia(client.BotID(), msg, attachment.Path, attachment.MIMEType, attachment.Name)
 	}
 
 	if strings.TrimSpace(text) == "" {
+		if len(attachments) == 0 {
+			// 图和字都没落地：回执已经发过，不再凭空造一轮问答。
+			return
+		}
 		text = "请分析我发来的图片。"
+	} else if len(attachments) == 0 {
+		// P1-62：图没接到时不丢同条消息的文字，但要告诉她手里没有图，免得她凭空描述。
+		text += "\n\n（这条消息里的图片我一张都没收到，只拿到文字。不要猜测图片内容。）"
 	}
 
 	safego.SafeGo("handler:handleImageMessage", func() {
@@ -2220,6 +2256,15 @@ func extractVideo(msg ilink.WeixinMessage) *ilink.VideoItem {
 	return nil
 }
 
+// declineVideoTurn 是视频这一路拿不到时的统一收尾：屏幕上给一句失败回执，同条消息的
+// 文字仍派发恰 1 轮（P1-62 的形状），并在那一轮里明说视频没收到（P1-72）。
+func (h *Handler) declineVideoTurn(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, notice, clientID string) {
+	h.sendFailureNotice(ctx, client, msg, notice, clientID)
+	if strings.TrimSpace(text) != "" {
+		h.sendToDefaultAgent(ctx, client, msg, text+"\n\n"+videoMissingTurnNote, clientID)
+	}
+}
+
 func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text string, video *ilink.VideoItem) {
 	h.pendingFiles.Delete(h.dataUser(msg.FromUserID))
 	h.incomingBarrier.Store(h.dataUser(msg.FromUserID), time.Now())
@@ -2229,13 +2274,14 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 
 	if video.Media == nil || (video.Media.EncryptQueryParam == "" && video.Media.FullURL == "") {
 		log.Printf("[handler] video has no media info from %s", msg.FromUserID)
+		h.declineVideoTurn(ctx, client, msg, text, "视频没接到（这条缺少下载地址），画面我一点都没拿到。", clientID)
 		return
 	}
 
 	data, err := DownloadMediaInfo(ctx, video.Media, "")
 	if err != nil {
 		log.Printf("[handler] failed to download video from %s: %v", msg.FromUserID, err)
-		h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("视频保存失败：%v", err), clientID)
+		h.declineVideoTurn(ctx, client, msg, text, videoSaveFailedNotice, clientID)
 		return
 	}
 
@@ -2243,7 +2289,7 @@ func (h *Handler) handleVideoMessage(ctx context.Context, client *ilink.Client, 
 	filePath := filepath.Join(saveDir, fileName)
 	if err := h.writeAccountMedia(h.AccountID(), filePath, data); err != nil {
 		log.Printf("[handler] failed to write video: %v", err)
-		h.sendFailureNotice(ctx, client, msg, fmt.Sprintf("视频保存失败：%v", err), clientID)
+		h.declineVideoTurn(ctx, client, msg, text, videoSaveFailedNotice, clientID)
 		return
 	}
 	log.Printf("[handler] saved inbound video to %s (%d bytes)", filePath, len(data))

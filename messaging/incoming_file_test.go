@@ -87,7 +87,11 @@ func TestAttachPendingFileUsesPathForFileToolAgents(t *testing.T) {
 	}
 }
 
-func TestAttachPendingFileIgnoresUnrelatedChat(t *testing.T) {
+// B10①（P1-66）把关键词闸整张删掉后，这条旧针的期望必须反过来：
+// 「今天吃什么」这类不沾文件词的说法同样拿到正文——决定可见性的只有"该用户有没有
+// 未过期的 pending 文件"。旧断言（不改写＝原样返回）钉的正是那条缺陷，留着它等于把
+// 缺陷当规格。pending 仍在 30 分钟里可复用这条仍然成立。
+func TestAttachPendingFileCoversUnrelatedWording(t *testing.T) {
 	h := NewHandler(nil, nil)
 	h.pendingFiles.Store("u", pendingIncomingFile{
 		Name:     "main.go",
@@ -96,8 +100,12 @@ func TestAttachPendingFileIgnoresUnrelatedChat(t *testing.T) {
 		Received: time.Now(),
 	})
 
-	if got := h.attachPendingIncomingFile("u", "http", "今天吃什么"); got != "今天吃什么" {
-		t.Fatalf("unrelated chat was rewritten: %q", got)
+	got := h.attachPendingIncomingFile("u", "http", "今天吃什么")
+	if !strings.Contains(got, "package main") {
+		t.Fatalf("摘闸后无关措辞仍拿不到正文：%q", got)
+	}
+	if !strings.Contains(got, "今天吃什么") {
+		t.Fatalf("用户原话被吞：%q", got)
 	}
 	if _, ok := h.pendingFiles.Load("u"); !ok {
 		t.Fatal("pending file should survive unrelated chat")

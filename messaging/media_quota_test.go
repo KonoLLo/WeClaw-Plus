@@ -12,9 +12,11 @@ import (
 func TestVideoClearsStalePendingFile(t *testing.T) {
 	h := NewHandler(nil, nil)
 	h.SetAccountID(1)
+	client, _ := newOutboundClient(t)
 	userID := h.dataUser("owner")
 	h.pendingFiles.Store(userID, pendingIncomingFile{Name: "old.txt", Path: "/tmp/old.txt"})
-	h.handleVideoMessage(context.Background(), nil, ilink.WeixinMessage{FromUserID: "owner"}, "", &ilink.VideoItem{})
+	// P1-62 后这条路径会先发一条失败回执，nil client 不再是合法入参。
+	h.handleVideoMessage(context.Background(), client, ilink.WeixinMessage{FromUserID: "owner"}, "", &ilink.VideoItem{})
 	if _, ok := h.pendingFiles.Load(userID); ok {
 		t.Fatal("video left a stale pending file")
 	}

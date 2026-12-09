@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"github.com/fastclaw-ai/weclaw/internal/safego"
 	"log"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -226,11 +225,14 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		} else {
 			accountVault = secretVault
 			if accountID, hasAccount := legacyMigrationAccountID(appStore); hasAccount {
-				result, migrateErr := account.MigrateLegacyAgents(appStore, accountVault, providerCatalog, cfg, accountID)
-				if migrateErr != nil {
-					log.Printf("Warning: legacy provider migration failed: %v", migrateErr)
-				} else if len(result.Copied) > 0 || len(result.Existing) > 0 {
-					log.Printf("[account] legacy providers migrated: copied=%v existing=%v unmapped=%v", result.Copied, result.Existing, result.Unmapped)
+				result, migrateErr := account.MigrateLegacyConfig(appStore, accountVault, providerCatalog, cfg, accountID)
+				logLegacyMigration(result, migrateErr)
+				if migrateErr == nil && result.OwnerSet {
+					// legacyAccount 在 :200 由 resolveLegacySender 装载，早于迁移；
+					// 刚写进库的主人必须重新读一次，否则本次启动仍按"没绑过"处理。
+					if fresh, ok, err := appStore.GetAccount(accountID); err == nil && ok {
+						legacyAccount = fresh
+					}
 				}
 			}
 		}
@@ -296,12 +298,6 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		)
 	}
 
-	if img := newImageGen(cfg); img != nil {
-		handler.SetImageGen(img)
-	}
-	if vg := newVideoGen(cfg); vg != nil {
-		handler.SetVideoGen(vg)
-	}
 	var webSearch agent.Searcher
 	if ws := newWebSearch(cfg); ws != nil {
 		webSearch = ws
@@ -333,7 +329,17 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		log.Printf("[account] main handler stores conversation state under account %d", legacyDefaultAccountID)
 	}
 	var vibeManager *messaging.VibeManager
-	if vibe, err := messaging.NewVibeManager(cfg.Vibe, cfg.ServerShell.User, webSearch); err != nil {
+	vibeCfg := cfg.Vibe
+	if root := effectiveVibeRoot(runtime.GOOS, cfg); root != "" && vibeCfg.Root != root {
+		if vibeCfg.Root != "" {
+			log.Printf("[vibe] 忽略 config.vibe.root=%q，工作目录改用 %q", vibeCfg.Root, root)
+		}
+		vibeCfg.Root = root
+	}
+	// B4／P1-59：装不装这个共享管理器由库里的账号三态决定；config 顶层 vibe.enabled 只作为
+	// migrateEnabledSwitches 的迁移输入，运行时再读一次就是第二处权威（见 vibeServiceEnabled）。
+	vibeCfg.Enabled = vibeServiceEnabled(appStore)
+	if vibe, err := messaging.NewVibeManager(vibeCfg, cfg.ServerShell.User, webSearch); err != nil {
 		log.Printf("[vibe] disabled: %v", err)
 	} else if vibe != nil {
 		vibeManager = vibe
@@ -342,11 +348,8 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		vibe.SetCheckpointManager(checkpointManager)
 		vibe.SetKnowledgeManager(knowledgeManager)
 		vibe.SetArtifactManager(artifactManager)
-		if len(cfg.AllowedUsers) > 0 {
-			vibe.SetLegacyOwner(cfg.AllowedUsers[0])
-		}
 		safego.SafeGoLoop("start:runStart:vibe.StartCleanup", func() { vibe.StartCleanup(ctx) })
-		log.Printf("[vibe] enabled root=%s", cfg.Vibe.Root)
+		log.Printf("[vibe] enabled root=%s", vibeCfg.Root)
 		if runtime.GOOS != "windows" {
 			vibe.SetShellUserResolver(accountShellUser)
 		}
@@ -408,6 +411,16 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		storage: accountStorage,
 		vibe:    vibeManager,
 		memory:  memoryStore, cron: cronStore,
+	}
+	// P1-61：生图／生视频的密钥只认库，所以接线只能放在 runtimeServices 组装之后
+	// （原先在 :295 处，那时 db 与 vault 还是零值，只能走 config／env 退路）。
+	// 这里仍是 legacy 主 handler 的唯一接线点；其余账号在 runtimeManager.Start 内
+	// 按自己的 (账号, provider) 取键，两个构造点共用同一个 newImageGen/newVideoGen。
+	if img := newImageGen(runtimeServices, legacyDefaultAccountID); img != nil {
+		handler.SetImageGen(img)
+	}
+	if vg := newVideoGen(runtimeServices, legacyDefaultAccountID); vg != nil {
+		handler.SetVideoGen(vg)
 	}
 	if appStore != nil && accountVault != nil {
 		accountRuntimes = newRuntimeManager(runtimeServices)
@@ -481,6 +494,10 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		if strings.TrimSpace(legacyAccount.OwnerUserID) == "" {
 			legacyAccount.OwnerUserID = legacyOwnerUserID(legacyAccount, accounts, firstClient)
 		}
+		// B4／P1-59：vibe 的「认领老主人项目」只认库里定稿的 owner，且必须在 owner 落地之后调。
+		// 原先这一步在 vibe 构造处读 cfg.AllowedUsers[0]＝config 的第二处运行时读取；
+		// SetLegacyOwner 自带 nil/空串保护，多账号 Handler 的 owner 走 store.Account 本身。
+		vibeManager.SetLegacyOwner(legacyAccount.OwnerUserID)
 		installAccountPolicy(handler, runtimeServices, legacyDefaultAccountID)
 		if dir := accountSaveDir(legacyDefaultAccountID); dir != "" {
 			handler.SetSaveDir(dir)
@@ -570,10 +587,12 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 		log.Printf("Image save directory: %s", cfg.SaveDir)
 	}
 
-	// Initialize cron scheduler
-	allowedUsers := append([]string(nil), cfg.AllowedUsers...)
-	if len(allowedUsers) == 0 && legacyAccount.OwnerUserID != "" {
-		allowedUsers = []string{legacyAccount.OwnerUserID}
+	// B4／P1-59：入站白名单只认库里绑定的主人。config.allowed_users 由迁移器
+	// （MigrateLegacyConfig → migrateLegacyOwner）落成库里的 owner，运行时这一处
+	// 不再读 config——两处各读一份＝"库里换了主人，config 那行还在放行旧 openid"。
+	var allowedUsers []string
+	if owner := strings.TrimSpace(legacyAccount.OwnerUserID); owner != "" {
+		allowedUsers = []string{owner}
 	}
 	handler.SetAllowedUsers(allowedUsers)
 	if len(allowedUsers) == 0 {
@@ -1057,104 +1076,6 @@ func newWebSearch(cfg *config.Config) agent.Searcher {
 	return pool
 }
 
-// endpointHost normalizes a URL to its lowercase hostname for key matching.
-func endpointHost(endpoint string) string {
-	u, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(u.Hostname())
-}
-
-// keyForGeneratorEndpoint picks an http agent key that belongs to the same
-// provider as the generator endpoint. Zhipu's image/video APIs share the GLM
-// agent's key, while the default agent (Gemini) key is rejected with 1000.
-// Same-host agents win; the default agent key stays as the legacy fallback.
-func keyForGeneratorEndpoint(cfg *config.Config, endpoint string) string {
-	host := endpointHost(endpoint)
-	if host != "" {
-		if a, ok := cfg.Agents[cfg.DefaultAgent]; ok && a.Type == "http" && a.APIKey != "" && endpointHost(a.Endpoint) == host {
-			return a.APIKey
-		}
-		names := make([]string, 0, len(cfg.Agents))
-		for name := range cfg.Agents {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			a := cfg.Agents[name]
-			if a.Type == "http" && a.APIKey != "" && endpointHost(a.Endpoint) == host {
-				return a.APIKey
-			}
-		}
-	}
-	if a, ok := cfg.Agents[cfg.DefaultAgent]; ok && a.Type == "http" {
-		return a.APIKey
-	}
-	return ""
-}
-
-// newImageGen builds the text-to-image generator. The key comes from the
-// image section, else an agent on the same provider host, else the default
-// http agent's key, else ZHIPU_API_KEY; with none of those the feature stays
-// off rather than failing every draw.
-func newImageGen(cfg *config.Config) *agent.ImageGen {
-	ic := cfg.Image
-	key := ic.APIKey
-	if key == "" {
-		endpoint := ic.Endpoint
-		if endpoint == "" {
-			endpoint = agent.DefaultImageEndpoint
-		}
-		key = keyForGeneratorEndpoint(cfg, endpoint)
-	}
-	if key == "" {
-		key = os.Getenv("ZHIPU_API_KEY")
-	}
-	if key == "" {
-		log.Printf("[image] no api_key; /image disabled")
-		return nil
-	}
-	timeout := time.Duration(ic.TimeoutSeconds) * time.Second
-	g := agent.NewImageGen(ic.Endpoint, key, ic.Model, timeout)
-	g.SetSize(ic.Size)
-	log.Printf("[image] text-to-image ready: model=%s size=%s", g.Model(), g.Size())
-	return g
-}
-
-// newVideoGen builds the text-to-video generator. The key comes from the video
-// section, else the image section, else an agent on the same provider host,
-// else the default http agent's key, else ZHIPU_API_KEY; with none of those
-// /视频 stays off.
-func newVideoGen(cfg *config.Config) *agent.VideoGen {
-	vc := cfg.Video
-	key := vc.APIKey
-	if key == "" {
-		key = cfg.Image.APIKey
-	}
-	if key == "" {
-		endpoint := vc.Endpoint
-		if endpoint == "" {
-			endpoint = agent.DefaultVideoEndpoint
-		}
-		key = keyForGeneratorEndpoint(cfg, endpoint)
-	}
-	if key == "" {
-		key = os.Getenv("ZHIPU_API_KEY")
-	}
-	if key == "" {
-		log.Printf("[video] no api_key; /视频 disabled")
-		return nil
-	}
-	timeout := time.Duration(vc.TimeoutSeconds) * time.Second
-	g := agent.NewVideoGen(vc.Endpoint, key, vc.Model, timeout)
-	g.SetSize(vc.Size)
-	g.SetQuality(vc.Quality)
-	g.SetWithAudio(vc.WithAudio)
-	log.Printf("[video] text-to-video ready: model=%s size=%s quality=%s", g.Model(), g.Size(), g.Quality())
-	return g
-}
-
 // logNoFallbackConfigured 是 B4-① 的唯一出口：哪些账号在单点裸跑必须一条 grep 可答。
 func logNoFallbackConfigured(agentName string, accountID int64, providers int) {
 	log.Printf("[agent] no fallback configured (agent=%q, account_id=%d, providers=%d)", agentName, accountID, providers)
@@ -1177,13 +1098,15 @@ func enabledProviderCount(db *store.DB, accountID int64) int {
 	return n
 }
 
-// accountShellChecker 是 P1-13 的三层解析：全局"装没装" AND（账号三态 → 身份默认）。
+// accountShellChecker 是 P1-13 的三层解析里**后两层**：账号三态 → 身份默认。
 // 返回的闭包给 ServerShell.CapabilityChecker 用：false 时命令被显式拒绝、回执可见。
+//
+// B4／P1-59 删掉了最上面那层"config.server_shell.enabled 全局 AND"：那个值在启动期已由
+// migrateEnabledSwitches 物化进每个账号的三态列（NULL 才写，写的是 `全局 && 身份默认`），
+// 再读一次就是同一事实的第二个权威源。放宽风险已核：管理员账号在第一轮启动就被物化成
+// 显式值，之后新建的账号非管理员 ⇒ 身份默认关。
 func accountShellChecker(services accountRuntimeServices, accountID int64) func() bool {
 	return func() bool {
-		if services.cfg == nil || !services.cfg.ServerShell.Enabled {
-			return false
-		}
 		if services.db == nil {
 			return policy.IdentityDefault(accountIsAdminID(services, accountID))
 		}
@@ -1212,11 +1135,11 @@ func countHTTPAgents(cfg *config.Config) int {
 // （applyAccountPersonaConfig），与账号路径的 cfg.SystemPrompt 是两个构造点。
 // ⚠ 传 ("", false) 表示「未设置」，此时保留 AgentConfig 原有的 SystemPrompt
 // （全局 config 的 legacy 兜底），与收口前 set==false 的行为逐字一致。
-func createAgentByName(ctx context.Context, cfg *config.Config, name string, office *messaging.OfficeEditor, persona string, personaSet bool, accountID int64, shellAllowed func() bool) agent.Agent {
-	return createAgentByNameWithCwd(ctx, cfg, name, "", office, persona, personaSet, accountID, shellAllowed)
+func createAgentByName(ctx context.Context, cfg *config.Config, name string, office *messaging.OfficeEditor, persona string, personaSet bool, accountID int64, shellAllowed func() bool, ownerUserID string) agent.Agent {
+	return createAgentByNameWithCwd(ctx, cfg, name, "", office, persona, personaSet, accountID, shellAllowed, ownerUserID)
 }
 
-func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd string, office *messaging.OfficeEditor, persona string, personaSet bool, accountID int64, shellAllowed func() bool) agent.Agent {
+func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd string, office *messaging.OfficeEditor, persona string, personaSet bool, accountID int64, shellAllowed func() bool, ownerUserID string) agent.Agent {
 	agCfg, ok := cfg.Agents[name]
 	if !ok {
 		log.Printf("[agent] %q not found in config", name)
@@ -1259,7 +1182,7 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 		log.Printf("[agent] created CLI agent: %s (command=%s, type=%s, model=%s)", name, agCfg.Command, agCfg.Type, agCfg.Model)
 		return ag
 	case "http":
-		primary := createHTTPAgent(ctx, cfg, name, agCfg, office, shellAllowed)
+		primary := createHTTPAgent(ctx, cfg, name, agCfg, office, shellAllowed, ownerUserID)
 		if primary == nil {
 			return nil
 		}
@@ -1273,7 +1196,7 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 			// baseCfg.Agents，覆盖面包含 fallback；只套主 agent 会让 fallback
 			// 拿不到人设（行为变更）。
 			fallbackCfg = withAccountPersona(fallbackCfg, persona, personaSet)
-			if fallback := createHTTPAgent(ctx, cfg, fallbackName, fallbackCfg, office, shellAllowed); fallback != nil {
+			if fallback := createHTTPAgent(ctx, cfg, fallbackName, fallbackCfg, office, shellAllowed, ownerUserID); fallback != nil {
 				fallbacks[fallbackName] = fallback
 			}
 		}
@@ -1290,32 +1213,57 @@ func createAgentByNameWithCwd(ctx context.Context, cfg *config.Config, name, cwd
 	}
 }
 
-func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg config.AgentConfig, office *messaging.OfficeEditor, shellAllowed func() bool) *agent.HTTPAgent {
+// shellGate 回答"这个账号的 server shell 装不装"，返回 (不装的原因, 装)。原因允许为空＝
+// "按没装处理但不嚷嚷"（库里开关关着＝与改前 config.server_shell.enabled=false 的静默同形）。
+//
+// B4／P1-59 起这里两个曾经的 config 权威都不再读：
+//
+//	· `allowed_users` 为空 ⇒ 改看库里的 owner（accounts.owner_user_id＝扫码绑定直写才是权威，
+//	  迁移器 SetAccountOwnerIfEmpty 只是带 `AND TRIM(owner_user_id)=''` 守卫的"只填空列"补写）；
+//	· `server_shell.enabled` ⇒ 改看库里的账号三态（shellAllowed 闭包；启动期由
+//	  migrateEnabledSwitches 把 config 的值物化进 NULL 列，所以老安装不丢能力）。
+//
+// 判据＝库里有主人且开关为开 ⇒ 日志出现 `[agent] server shell enabled for`，
+// 而 `allowed_users is empty` 这句话不会再出现在任何一台机器上。
+//
+// goos 由调用方传（生产传 runtime.GOOS）：本机是 Windows，写死 GOOS 的话"config 又参与判定"
+// 这类回归在这台机器上永远测不出来——降权分支会先命中。
+func shellGate(cfg *config.Config, goos, ownerUserID string, shellAllowed func() bool) (string, bool) {
+	switch {
+	case shellAllowed == nil || !shellAllowed():
+		return "", false
+	case strings.TrimSpace(ownerUserID) == "":
+		return "这个账号还没绑定微信主人（库里 accounts.owner_user_id 为空）", false
+	case goos == "windows":
+		return "Windows 暂不支持安全降权", false
+	case cfg == nil || strings.TrimSpace(cfg.ServerShell.User) == "":
+		return "server_shell.user is required — ordinary commands must run as an unprivileged user", false
+	}
+	return "", true
+}
+
+func createHTTPAgent(ctx context.Context, cfg *config.Config, name string, agCfg config.AgentConfig, office *messaging.OfficeEditor, shellAllowed func() bool, ownerUserID string) *agent.HTTPAgent {
 	if agCfg.Endpoint == "" {
 		log.Printf("[agent] HTTP agent %q has no endpoint", name)
 		return nil
 	}
 	var shell *agent.ServerShell
-	if cfg.ServerShell.Enabled {
-		if len(cfg.AllowedUsers) == 0 {
-			log.Printf("[agent] server shell NOT enabled: allowed_users is empty — fill in your own WeChat ID first")
-		} else if runtime.GOOS == "windows" {
-			log.Printf("[agent] server shell NOT enabled: Windows 暂不支持安全降权")
-		} else if strings.TrimSpace(cfg.ServerShell.User) == "" {
-			log.Printf("[agent] server shell NOT enabled: server_shell.user is required — ordinary commands must run as an unprivileged user")
+	if reason, allow := shellGate(cfg, runtime.GOOS, ownerUserID, shellAllowed); allow {
+		shell = agent.NewServerShell(cfg.ServerShell.TimeoutSeconds, cfg.ServerShell.MaxOutputKB, cfg.ServerShell.User)
+		shell.AllowPrivileged = cfg.ServerShell.AllowPrivileged
+		shell.PrivilegeChecker = cfg.ServerShell.PrivilegeChecker
+		shell.CapabilityChecker = shellAllowed
+		shell.WorkDir = strings.TrimSpace(cfg.ServerShell.WorkDir)
+		if err := shell.Validate(); err != nil {
+			log.Printf("[agent] server shell NOT enabled: %v", err)
+			shell = nil
 		} else {
-			shell = agent.NewServerShell(cfg.ServerShell.TimeoutSeconds, cfg.ServerShell.MaxOutputKB, cfg.ServerShell.User)
-			shell.AllowPrivileged = cfg.ServerShell.AllowPrivileged
-			shell.PrivilegeChecker = cfg.ServerShell.PrivilegeChecker
-			shell.CapabilityChecker = shellAllowed
-			shell.WorkDir = strings.TrimSpace(cfg.ServerShell.WorkDir)
-			if err := shell.Validate(); err != nil {
-				log.Printf("[agent] server shell NOT enabled: %v", err)
-				shell = nil
-			} else {
-				log.Printf("[agent] server shell enabled for %q (identity=%q, work_dir=%q, timeout=%s, max_output=%dKB)", name, shell.User, shell.WorkDir, shell.Timeout, shell.MaxOutputBytes>>10)
-			}
+			log.Printf("[agent] server shell enabled for %q (identity=%q, work_dir=%q, timeout=%s, max_output=%dKB)", name, shell.User, shell.WorkDir, shell.Timeout, shell.MaxOutputBytes>>10)
 		}
+	} else if reason != "" {
+		// 库里开关关着＝reason 为空＝一行都不打（与改前 config 关着的静默同形）；
+		// 其余三种原因都是"该装却没装"，必须留账，否则又是屏幕上看不见原因的失能。
+		log.Printf("[agent] server shell NOT enabled: %s", reason)
 	}
 	stateKey := name
 	if strings.TrimSpace(agCfg.StateKey) != "" {
@@ -1438,6 +1386,35 @@ func legacyMigrationAccountID(db *store.DB) (int64, bool) {
 		return 0, false
 	}
 	return account.ID, true
+}
+
+// logLegacyMigration 打印 config.json 那一段的失效宣告（整改方案 §2.4）。
+//
+// `[migrate] …该段自此失效` 只在**真的写了东西**时打一次：迁移器幂等（库里已有 Key
+// 不覆盖、三态列已显式不重写、default_agent 非空不覆盖），第二次重启 Applied()==false，
+// 不刷这句。B3/B4 删掉 config/env 读取之后，这句就是"那一段没人再读了"的机器凭据。
+func logLegacyMigration(result account.MigrationResult, err error) {
+	if err != nil {
+		log.Printf("Warning: legacy provider migration failed: %v", err)
+		return
+	}
+	if len(result.Copied) > 0 || len(result.Existing) > 0 {
+		log.Printf("[account] legacy providers migrated: copied=%v existing=%v unmapped=%v", result.Copied, result.Existing, result.Unmapped)
+	}
+	if result.Applied() {
+		log.Print("[migrate] config.json 的服务商与能力开关已迁入数据库，该段自此失效")
+	}
+	// B4／P1-59：owner 这一步的三种结果都必须留一行账。静默＝"config 里配了 allowed_users
+	// 却没放行"这种现场无从排查（库里已有主人时新值是被忽略的，不是失败）。
+	if result.OwnerSet {
+		log.Print("[migrate] config.allowed_users 已落成库里的微信主人（accounts.owner_user_id），该 config 段自此失效")
+	}
+	if len(result.OwnerIgnored) > 0 {
+		log.Printf("[migrate] 忽略 config.allowed_users=%v：库里已绑定主人，归属以数据库为准", result.OwnerIgnored)
+	}
+	if len(result.OwnerSkipped) > 0 {
+		log.Printf("[migrate] config.allowed_users 多出的 %v 未入库：一个机器人只绑一个微信主人", result.OwnerSkipped)
+	}
 }
 
 func syncAccountsWithStore(db *store.DB, stored []ilink.StoredCredential) error {

@@ -136,7 +136,7 @@ func TestMinimaxPresetHTTPRequest(t *testing.T) {
 				}, nil
 			})
 
-			ag := createAgentByName(context.Background(), cfg, cfg.DefaultAgent, nil, "", false, legacyDefaultAccountID, nil)
+			ag := createAgentByName(context.Background(), cfg, cfg.DefaultAgent, nil, "", false, legacyDefaultAccountID, nil, "")
 			if ag == nil {
 				t.Fatal("startup did not create the HTTP agent")
 			}

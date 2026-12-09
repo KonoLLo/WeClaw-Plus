@@ -51,8 +51,8 @@ const (
 
 var dumpCounters = struct {
 	sync.Mutex
-	total     int
-	perConv   map[string]int
+	total      int
+	perConv    map[string]int
 	suppressed map[string]int
 }{perConv: make(map[string]int), suppressed: make(map[string]int)}
 

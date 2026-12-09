@@ -24,7 +24,7 @@ func b4HTTPCfg() *config.Config {
 
 func TestB4NoFallbackLineWhenEmpty(t *testing.T) {
 	seen := captureLog(t)
-	ag := createAgentByNameWithCwd(context.Background(), b4HTTPCfg(), "gemini", "", nil, "", false, legacyDefaultAccountID, nil)
+	ag := createAgentByNameWithCwd(context.Background(), b4HTTPCfg(), "gemini", "", nil, "", false, legacyDefaultAccountID, nil, "")
 	if ag == nil {
 		t.Fatal("夹具本身不成立：gemini 没构造出 agent")
 	}
@@ -40,7 +40,7 @@ func TestB4NoFallbackLineSilentWhenFallbackExists(t *testing.T) {
 	primary := cfg.Agents["gemini"]
 	primary.FallbackAgents = []string{"glm"}
 	cfg.Agents["gemini"] = primary
-	if ag := createAgentByNameWithCwd(context.Background(), cfg, "gemini", "", nil, "", false, legacyDefaultAccountID, nil); ag == nil {
+	if ag := createAgentByNameWithCwd(context.Background(), cfg, "gemini", "", nil, "", false, legacyDefaultAccountID, nil, ""); ag == nil {
 		t.Fatal("夹具本身不成立：带 fallback 的 gemini 没构造出 agent")
 	}
 	logs := seen()
