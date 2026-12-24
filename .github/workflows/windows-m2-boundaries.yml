@@ -1,0 +1,21 @@
+name: Windows M2 boundary tests
+on:
+  push:
+    branches: ['dot/m2-integration']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+      - name: Test pure data ownership and presentation
+        run: go test ./internal/datadomain ./internal/companion ./internal/workview -count=1
+      - name: Test synthetic legacy history ownership on single and split databases
+        run: go test ./internal/store -run '^TestLegacySessionReadScope$' -count=1
+      - name: Test synthetic status view adapters
+        run: go test ./messaging -run '^(TestRoleStatusView.*|TestJobStatusViewUsesPersistedVocabulary)$' -count=1
