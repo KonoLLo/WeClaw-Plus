@@ -115,6 +115,10 @@ func (t *TaskCenter) Begin(ctx context.Context, userID, kind, label, payload str
 				task.finalStatus = taskStatusFailed
 				task.finalError = "任务记录保存失败，未执行"
 			}
+			// A concurrent stop may already hold the published task pointer.
+			// Release its lock on persistence failure as on the success path;
+			// it can now observe the failed terminal state and return.
+			task.mu.Unlock()
 			if t != nil {
 				t.mu.Lock()
 				delete(t.active, id)
