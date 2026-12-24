@@ -45,7 +45,7 @@ type CronExecution struct {
 type JobState struct {
 	NextRunAt        time.Time      `json:"next_run_at"`
 	LastRunAt        time.Time      `json:"last_run_at,omitempty"`
-	LastStatus       string         `json:"last_status,omitempty"` // "ok", "error", "skipped"
+	LastStatus       string         `json:"last_status,omitempty"` // "ok" (legacy/generic), "sent", "queued", "error", "skipped"
 	LastError        string         `json:"last_error,omitempty"`
 	RunCount         int            `json:"run_count"`
 	ErrorCount       int            `json:"error_count"`
