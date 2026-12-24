@@ -153,6 +153,9 @@ func (m *Monitor) SetUrgentHandler(handler MessageHandler) {
 }
 
 func newMonitor(client *Client, handler MessageHandler, batchHandler MessageBatchHandler) (*Monitor, error) {
+	if handler == nil && batchHandler == nil {
+		return nil, fmt.Errorf("monitor requires a message handler")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -296,6 +299,21 @@ func (m *Monitor) loadState() {
 			m.seen[key] = now
 		}
 	}
+	// Resolve interrupted batches first, before reading pending entries.
+	// Older snapshots could list the same message in both states. An
+	// unknown outcome must never be automatically replayed.
+	if len(s.InFlight) > 0 {
+		for _, batch := range s.InFlight {
+			log.Printf("[monitor] WARNING: discarding interrupted in-flight batch %s for %s (%d message(s)); duplicate side effects are avoided by not replaying it", batch.ID, batch.UserID, len(batch.Messages))
+			for _, pm := range batch.Messages {
+				key := messageKey(pm.Message)
+				if key != "" {
+					m.seen[key] = now
+					delete(m.queued, key)
+				}
+			}
+		}
+	}
 	for _, pm := range s.Pending {
 		key := messageKey(pm.Message)
 		if key == "" || pm.Message.FromUserID == "" {
@@ -309,18 +327,6 @@ func (m *Monitor) loadState() {
 		}
 		m.pending[pm.Message.FromUserID] = append(m.pending[pm.Message.FromUserID], pm)
 		m.queued[key] = struct{}{}
-	}
-	if len(s.InFlight) > 0 {
-		for _, batch := range s.InFlight {
-			log.Printf("[monitor] WARNING: discarding interrupted in-flight batch %s for %s (%d message(s)); duplicate side effects are avoided by not replaying it", batch.ID, batch.UserID, len(batch.Messages))
-			for _, pm := range batch.Messages {
-				key := messageKey(pm.Message)
-				if key != "" {
-					m.seen[key] = now
-					delete(m.queued, key)
-				}
-			}
-		}
 	}
 	m.pruneSeenLocked(now)
 	if s.GetUpdatesBuf != "" {
@@ -462,6 +468,9 @@ func (m *Monitor) worker(ctx context.Context, userID string, wake chan struct{})
 	defer func() { m.removeWorker(userID, wake) }()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		batch, result, wait := m.tryTakeBatch(userID)
 		switch result {
 		case batchReady:
@@ -492,11 +501,34 @@ func (m *Monitor) worker(ctx context.Context, userID string, wake chan struct{})
 					m.processBatch(ctx, batch)
 					continue
 				}
-				m.removeWorker(userID, wake)
-				return
+				if result == batchWait {
+					// A newly arrived message may still be debouncing or
+					// waiting for its durable claim. Keep its worker alive.
+					continue
+				}
+				if m.retireIdleWorker(userID, wake) {
+					return
+				}
 			}
 		}
 	}
+}
+
+// Check the queue and remove the worker while holding both locks. If a
+// sender queues a message after removal, ensureWorker will see no worker;
+// if it queued before removal, the existing worker must stay alive.
+func (m *Monitor) retireIdleWorker(userID string, wake chan struct{}) bool {
+	m.workerMu.Lock()
+	defer m.workerMu.Unlock()
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if len(m.pending[userID]) > 0 {
+		return false
+	}
+	if m.workers[userID] == wake {
+		delete(m.workers, userID)
+	}
+	return true
 }
 
 func (m *Monitor) removeWorker(userID string, wake chan struct{}) {
@@ -566,19 +598,15 @@ func (m *Monitor) tryTakeBatch(userID string) (inFlightBatch, batchPollResult, t
 		if !pm.Immediate {
 			continue
 		}
-		batch := m.beginBatchLocked(userID, []pendingMessage{pm}, now)
 		remaining := make([]pendingMessage, 0, len(list)-1)
 		remaining = append(remaining, list[:i]...)
 		remaining = append(remaining, list[i+1:]...)
-		m.pending[userID] = remaining
-		return batch, batchReady, 0
+		return m.beginBatchLocked(userID, []pendingMessage{pm}, remaining, now)
 	}
 
 	maxBatch := currentInboundMaxBatch()
 	if len(list) >= maxBatch {
-		batch := m.beginBatchLocked(userID, clonePending(list[:maxBatch]), now)
-		m.pending[userID] = clonePending(list[maxBatch:])
-		return batch, batchReady, 0
+		return m.beginBatchLocked(userID, clonePending(list[:maxBatch]), clonePending(list[maxBatch:]), now)
 	}
 
 	newest := list[len(list)-1].ArrivedAt
@@ -591,9 +619,7 @@ func (m *Monitor) tryTakeBatch(userID string) (inFlightBatch, batchPollResult, t
 		return inFlightBatch{}, batchWait, wait
 	}
 
-	batch := m.beginBatchLocked(userID, clonePending(list), now)
-	m.pending[userID] = nil
-	return batch, batchReady, 0
+	return m.beginBatchLocked(userID, clonePending(list), nil, now)
 }
 
 func clonePending(list []pendingMessage) []pendingMessage {
@@ -602,38 +628,53 @@ func clonePending(list []pendingMessage) []pendingMessage {
 	return out
 }
 
-func (m *Monitor) beginBatchLocked(userID string, msgs []pendingMessage, now time.Time) inFlightBatch {
+// beginBatchLocked moves the selected messages out of pending and into
+// in-flight in one persisted snapshot. Never dispatch a claim that failed
+// to persist; restore the in-memory state and let the worker wait and retry.
+func (m *Monitor) beginBatchLocked(userID string, msgs, remaining []pendingMessage, now time.Time) (inFlightBatch, batchPollResult, time.Duration) {
 	batch := inFlightBatch{
 		ID:        uuid.NewString(),
 		UserID:    userID,
 		Messages:  msgs,
 		StartedAt: now.UnixMilli(),
 	}
+	previous := m.pending[userID]
+	m.pending[userID] = remaining
 	m.inFlight[batch.ID] = batch
 	if err := m.saveStateLocked(); err != nil {
-		log.Printf("[monitor] failed to persist in-flight batch %s: %v", batch.ID, err)
+		m.pending[userID] = previous
+		delete(m.inFlight, batch.ID)
+		log.Printf("[monitor] failed to persist in-flight batch %s, retained pending messages: %v", batch.ID, err)
+		return inFlightBatch{}, batchWait, time.Second
 	}
-	return batch
+	return batch, batchReady, 0
 }
 
 func (m *Monitor) processBatch(ctx context.Context, batch inFlightBatch) {
+	started := 0
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("[monitor] panic while processing batch %s: %v", batch.ID, r)
+			log.Printf("[monitor] panic while processing batch %s; started message outcomes may be unknown and will not be replayed: %v", batch.ID, r)
 		}
-		m.finishBatch(batch)
+		if ctx.Err() != nil {
+			log.Printf("[monitor] interrupted batch %s: started=%d unstarted=%d", batch.ID, started, len(batch.Messages)-started)
+		}
+		m.finishBatchProgress(batch, started)
 	}()
 
 	msgs := make([]WeixinMessage, 0, len(batch.Messages))
 	for _, pm := range batch.Messages {
 		msgs = append(msgs, pm.Message)
 	}
-	if len(msgs) == 0 {
+	if len(msgs) == 0 || ctx.Err() != nil {
 		return
 	}
 	log.Printf("[monitor] processing batch %s for %s (%d message(s))", batch.ID, batch.UserID, len(msgs))
 
 	if m.batchHandler != nil {
+		// The batch callback offers no per-message acknowledgement. Once it
+		// starts, treat every member as potentially processed on interruption.
+		started = len(msgs)
 		m.batchHandler(ctx, m.client, msgs)
 		return
 	}
@@ -642,17 +683,24 @@ func (m *Monitor) processBatch(ctx context.Context, batch inFlightBatch) {
 			if ctx.Err() != nil {
 				return
 			}
+			started++
 			m.handler(ctx, m.client, msg)
 		}
 	}
 }
 
 func (m *Monitor) finishBatch(batch inFlightBatch) {
+	m.finishBatchProgress(batch, len(batch.Messages))
+}
+
+// Keep started/uncertain messages deduplicated, but return messages that were
+// definitely never handed to a handler to the front of the sender's queue.
+func (m *Monitor) finishBatchProgress(batch inFlightBatch, started int) {
 	now := time.Now()
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	delete(m.inFlight, batch.ID)
-	for _, pm := range batch.Messages {
+	for _, pm := range batch.Messages[:started] {
 		key := messageKey(pm.Message)
 		if key == "" {
 			continue
@@ -660,9 +708,13 @@ func (m *Monitor) finishBatch(batch inFlightBatch) {
 		delete(m.queued, key)
 		m.seen[key] = now
 	}
+	if started < len(batch.Messages) {
+		remaining := append(clonePending(batch.Messages[started:]), m.pending[batch.UserID]...)
+		m.pending[batch.UserID] = remaining
+	}
 	m.pruneSeenLocked(now)
 	if err := m.saveStateLocked(); err != nil {
-		log.Printf("[monitor] failed to persist completed batch %s: %v", batch.ID, err)
+		log.Printf("[monitor] failed to persist final batch state %s: %v", batch.ID, err)
 	}
 }
 
