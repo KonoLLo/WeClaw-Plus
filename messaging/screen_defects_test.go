@@ -64,7 +64,8 @@ func TestSessionGuidanceUsesChineseAliases(t *testing.T) {
 
 func TestResumeChatSessionByNumericIndex(t *testing.T) {
 	h, db := newScreenDefectHandler(t)
-	const user = "user"
+	// Match handleSessionCommand: the data layer receives a bound, scoped user.
+	user := h.dataUser("user")
 	accountID := h.AccountID()
 
 	first, err := db.CreateChatSession(accountID, user, "第一个")

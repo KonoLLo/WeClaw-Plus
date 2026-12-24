@@ -42,7 +42,7 @@ func TestRestoreSessionHistoryReadsMetaFromDB(t *testing.T) {
 	if err := db.AppendChatSessionMessage(1, session.ID, "assistant", "第二句"); err != nil {
 		t.Fatal(err)
 	}
-	messages, err := db.ChatSessionMessages(1, session.ID, 10)
+	messages, err := db.ChatSessionMessages(1, "account:1/user:u", session.ID, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -148,7 +148,7 @@ func (h *Handler) prepareChatSession(userID string, ag agent.Agent, firstMessage
 	if h.sessionRestoredValue(userID, ag) == session.ID {
 		return session.ID
 	}
-	messages, err := db.ChatSessionMessages(accountID, session.ID, 400)
+	messages, err := db.ChatSessionMessages(accountID, userID, session.ID, 400)
 	if err != nil {
 		log.Printf("[session] load messages failed for %s: %v", userID, err)
 		return session.ID
@@ -338,7 +338,7 @@ func (h *Handler) resumeChatSession(userID, reference string) string {
 	if err := db.ReopenChatSession(accountID, userID, target.ID); err != nil {
 		return "切换会话失败：" + err.Error()
 	}
-	messages, err := db.ChatSessionMessages(accountID, target.ID, 400)
+	messages, err := db.ChatSessionMessages(accountID, userID, target.ID, 400)
 	if err != nil {
 		return "读取会话内容失败：" + err.Error()
 	}

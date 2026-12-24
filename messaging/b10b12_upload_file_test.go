@@ -290,7 +290,7 @@ func TestB10BatchFileAndTextDispatchExactlyOnce(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("上传回合没建会话：found=%v err=%v", found, err)
 	}
-	messages, err := db.ChatSessionMessages(h.AccountID(), session.ID, 50)
+	messages, err := db.ChatSessionMessages(h.AccountID(), userID, session.ID, 50)
 	if err != nil {
 		t.Fatalf("ChatSessionMessages: %v", err)
 	}
@@ -340,7 +340,7 @@ func TestB10StandaloneUploadRecordsAckTurn(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("ack 回合没建会话：found=%v err=%v", found, err)
 	}
-	messages, err := db.ChatSessionMessages(h.AccountID(), session.ID, 50)
+	messages, err := db.ChatSessionMessages(h.AccountID(), userID, session.ID, 50)
 	if err != nil {
 		t.Fatalf("ChatSessionMessages: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestB12OutboundFallbackLandsInHistory(t *testing.T) {
 		t.Fatalf("出站句不符，want 恰 1 条字面量 %q，实际 %q", instantText13H, texts)
 	}
 
-	messages, err := db.ChatSessionMessages(h.AccountID(), session.ID, 50)
+	messages, err := db.ChatSessionMessages(h.AccountID(), userID, session.ID, 50)
 	if err != nil {
 		t.Fatalf("ChatSessionMessages: %v", err)
 	}
@@ -448,7 +448,7 @@ func TestB12EmptyFallbackIsScopedToTheSender(t *testing.T) {
 		// 正对照：另一个用户必须有会话行可查，否则 0 只是因为压根没建会话。
 		{"旁观者", b, sb.ID, 0},
 	} {
-		messages, err := db.ChatSessionMessages(h.AccountID(), tc.session, 50)
+		messages, err := db.ChatSessionMessages(h.AccountID(), tc.userID, tc.session, 50)
 		if err != nil {
 			t.Fatalf("ChatSessionMessages(%s): %v", tc.name, err)
 		}
