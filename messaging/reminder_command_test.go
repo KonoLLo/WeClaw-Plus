@@ -113,12 +113,12 @@ func TestReminderMessageUsesChatAgent(t *testing.T) {
 	}
 }
 
-func TestReminderMessageFailsWithoutModelInsteadOfFixedCopy(t *testing.T) {
+func TestReminderMessageUsesOriginalTextWhenModelFails(t *testing.T) {
 	ag := &stubReminderAgent{err: errors.New("offline")}
 	s := NewCronScheduler(nil, nil, "", func(string) agent.Agent { return ag })
 
-	if got, err := s.reminderMessage(context.Background(), CronJob{ID: "r1", Message: "喝水"}, "u1", "喝水", s.getAgent); err == nil || got != "" {
-		t.Fatalf("reminderMessage() = %q, %v, want model failure", got, err)
+	if got, err := s.reminderMessage(context.Background(), CronJob{ID: "r1", Message: "喝水"}, "u1", "喝水", s.getAgent); err != nil || got != "喝水" {
+		t.Fatalf("reminderMessage() = %q, %v, want original reminder", got, err)
 	}
 }
 

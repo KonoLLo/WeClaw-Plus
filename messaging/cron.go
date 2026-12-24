@@ -16,6 +16,8 @@ import (
 
 const (
 	cronTickInterval = 30 * time.Second
+	// Reminders should prioritize timely delivery over personalized wording.
+	cronReminderGenerationTimeout = 10 * time.Second
 	// 失败重试上限：到顶后落终态错误并停止重试，避免每 30 秒永久刷。
 	cronMaxRetryAttempts = 3
 	cronWorkerCount      = 4
@@ -155,8 +157,10 @@ func (s *CronScheduler) dispatch(ctx context.Context, job CronJob) {
 
 // recoverPending requeues durable executions without advancing their schedule.
 func (s *CronScheduler) recoverPending(ctx context.Context) {
+	now := time.Now()
 	for _, job := range s.store.List() {
-		if !job.Enabled || job.State.PendingExecution == nil {
+		pending := job.State.PendingExecution
+		if !job.Enabled || pending == nil || pending.RetryAfter.After(now) {
 			continue
 		}
 		if _, loaded := s.running.LoadOrStore(job.ID, struct{}{}); loaded {
@@ -211,6 +215,9 @@ func (s *CronScheduler) tick(ctx context.Context) {
 }
 
 func (s *CronScheduler) executeJob(ctx context.Context, job CronJob) {
+	if job.Direct && ctx.Err() != nil {
+		return
+	}
 	log.Printf("[cron] executing job %q (%s)", job.Name, job.ID)
 
 	userID := job.UserID
@@ -286,12 +293,20 @@ func (s *CronScheduler) executeReminderJob(ctx context.Context, job CronJob, use
 	if text == "" {
 		text = strings.TrimSpace(strings.TrimPrefix(job.Name, "提醒："))
 	}
-	if client == nil || userID == "" {
+	if ctx.Err() != nil {
+		// Service shutdown is not a failed attempt. Leave the durable execution
+		// pending; a later startup can resume the reminder.
+		return
+	}
+	if client == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(client.BotID()) == "" {
 		log.Printf("[cron] reminder %q has no send target", job.Name)
 		s.recordResult(job, "error", "没有可用的发送对象")
 		return
 	}
 	message, err := s.reminderMessage(ctx, job, userID, text, getAgent)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		log.Printf("[cron] reminder text generation failed for %q, will retry: %v", job.Name, err)
 		s.retryExecution(ctx, job, client, userID, "提醒文案生成失败："+err.Error())
@@ -305,17 +320,32 @@ func (s *CronScheduler) executeReminderJob(ctx context.Context, job CronJob, use
 			return
 		}
 		log.Printf("[cron] reminder %q queued for %s", job.Name, userID)
+		// The queue owns eventual delivery. Do not report a send as successful
+		// merely because its notification was durably accepted for later.
+		s.recordResult(job, "queued", "")
+		return
 	}
-	s.recordResult(job, "ok", "")
+	s.recordResult(job, "sent", "")
 }
 
 func (s *CronScheduler) reminderMessage(ctx context.Context, job CronJob, userID, text string, getAgent func(name string) agent.Agent) (string, error) {
-	if getAgent == nil || strings.TrimSpace(text) == "" {
-		return "", fmt.Errorf("提醒缺少可用模型或内容")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	text = strings.TrimSpace(text)
+	if text == "" || strings.TrimSpace(formatOutgoingText(text)) == "" {
+		return "", fmt.Errorf("提醒缺少可发送的内容")
+	}
+	// The user's explicit reminder is the deterministic fallback. A missing
+	// model is not a reason to delay it, but cancellation must still stop work.
+	if getAgent == nil {
+		log.Printf("[cron] reminder %q has no model factory; using original reminder", job.Name)
+		return text, nil
 	}
 	ag := getAgent(job.Agent)
 	if ag == nil {
-		return "", fmt.Errorf("提醒目标模型不可用")
+		log.Printf("[cron] reminder %q model unavailable; using original reminder", job.Name)
+		return text, nil
 	}
 	conversationID := s.scopedUser(job, userID)
 	runCtx := ctx
@@ -324,19 +354,31 @@ func (s *CronScheduler) reminderMessage(ctx context.Context, job CronJob, userID
 	} else {
 		conversationID = userID
 	}
+	// Cooperative deadline: don't leave a detached agent running if it ignores
+	// cancellation, but allow context-aware agents to fall back promptly.
+	runCtx, cancel := context.WithTimeout(runCtx, cronReminderGenerationTimeout)
+	defer cancel()
 	reply, err := ag.Chat(runCtx, conversationID, reminderChatPrompt(text))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if err == nil {
+		err = runCtx.Err()
+	}
 	if err != nil {
-		return "", fmt.Errorf("提醒文案生成失败：%w", err)
+		log.Printf("[cron] reminder %q model failed; using original reminder: %v", job.Name, err)
+		return text, nil
 	}
 	if strings.TrimSpace(reply) == "" {
-		return "", fmt.Errorf("提醒文案生成结果为空")
+		log.Printf("[cron] reminder %q model returned empty output; using original reminder", job.Name)
+		return text, nil
 	}
 	// P1-54：模型输出必须先过唯一收口再出站。
 	visible, thought, stripped := modelOutboundText(reply)
 	if stripped {
 		log.Printf("[cron] reminder %q stripped inner monologue (%d rune) before sending", job.Name, len([]rune(thought)))
 	}
-	if visible == "" {
+	if strings.TrimSpace(formatOutgoingText(visible)) == "" {
 		// 模型只吐了 <thought> 没有 <reply>：回退提醒原文，绝不发空消息、也绝不把提醒整个丢掉。
 		log.Printf("[cron] reminder %q model returned inner monologue only, falling back to reminder text", job.Name)
 		return text, nil
