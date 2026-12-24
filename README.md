@@ -93,7 +93,7 @@ Windows PowerShell：
 irm https://raw.githubusercontent.com/KonoLLo/WeClaw-Plus/main/install.ps1 | iex
 ```
 
-脚本会校验 Release 的 SHA256，并保留旧二进制。Linux 上还会写入 `/etc/systemd/system/weclaw.service`（已存在则先备份为 `.bak.*`）并设为开机自启；没有 systemd 的环境自行执行 `weclaw start`。API 令牌无需手工准备，见`安全与权限`一节。
+脚本会校验 Release 的 SHA256，并保留旧二进制。Linux 上还会写入 `/etc/systemd/system/weclaw.service`（已存在则先备份为 `.bak.*`）但本次安装不自动登录、启动、启用或重启服务。新装 systemd 服务请先在交互终端以同一运行身份扫码，完成后再启动；没有 systemd 的环境按下方手动流程运行。可用 `sh install.sh --plan` 只预览流程。API 令牌无需手工准备，见`安全与权限`一节。
 
 ### 从源码构建
 
@@ -108,10 +108,21 @@ sudo install -m 0755 weclaw /usr/local/bin/weclaw
 
 ### 首次配置
 
+手动方式（Linux/Windows 同一用户）：
+
 ```bash
-weclaw login      # 微信扫码
+weclaw login      # 交互终端微信扫码；已登录则跳过
 weclaw start -f   # 前台运行，便于查看日志
 ```
+
+Linux 安装脚本创建的 systemd 单元使用 root 的 HOME，与普通用户数据目录不同。首次启用：
+
+```bash
+sudo weclaw login
+sudo systemctl enable --now weclaw
+```
+
+已有服务且已登录的升级，确认后执行 `sudo systemctl restart weclaw`。本次安装不会自行停止手动实例，请先处理重复实例。非交互式启动缺凭据时会报错并提示先执行 `login`，不会在后台输出扫码二维码。
 
 启动后可在微信发送：
 
@@ -124,7 +135,7 @@ weclaw start -f   # 前台运行，便于查看日志
 
 `/帮助` 显示中文命令菜单；`/help` 显示英文命令、中文说明；管理员默认显示完整菜单。
 
-**必须先配服务商，否则普通聊天不会回复**（本地命令如 `/帮助` 仍会回）：在微信发送 `/配置服务商`（即 `/setup`），按提示贴入 Google Gemini 或智谱的 API Key。
+**必须先配服务商，否则普通聊天不会回复**（本地命令如 `/帮助` 仍会回）：在微信发送 `/配置服务商`（即 `/setup`），在专用配置流程中选择服务商并设置 Key 与模型。也可在与服务相同系统用户的交互终端运行 `weclaw accounts list` 查看编号，再运行 `weclaw accounts setup <编号>`，按隐藏输入提示填写 Key。服务商 Key 与模型以账号数据库为准；换 Key 仍使用这一入口，不修改历史 `config.json` 的 `api_key`。
 
 ## 常用命令（v7）
 

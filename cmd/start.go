@@ -30,6 +30,7 @@ import (
 	"github.com/fastclaw-ai/weclaw/messaging"
 	"github.com/mdp/qrterminal/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var (
@@ -45,7 +46,7 @@ func init() {
 
 var startCmd = &cobra.Command{
 	Use:   "start",
-	Short: "Start the WeChat message bridge (auto-login if needed)",
+	Short: "Start the WeChat message bridge (interactive login if needed)",
 	RunE:  runStart,
 }
 
@@ -95,6 +96,34 @@ func logStartupAbort(err error) {
 	}
 }
 
+// A non-interactive service must never start a QR login and expose it in
+// unattended logs. An explicit login command remains available to the operator.
+func loadStartupAccounts(ctx context.Context, interactive bool, load func() ([]ilink.StoredCredential, error), login func(context.Context) (*ilink.Credentials, error)) ([]ilink.StoredCredential, bool, error) {
+	accounts, err := load()
+	if err != nil {
+		return nil, false, fmt.Errorf("读取登录凭据失败：%w", err)
+	}
+	if len(accounts) > 0 {
+		return accounts, false, nil
+	}
+	if !interactive {
+		return nil, false, fmt.Errorf("尚未登录微信；请在与服务相同的系统用户交互终端执行 weclaw login，扫码完成后再启动服务")
+	}
+	log.Println("No WeChat accounts found, starting interactive login...")
+	creds, err := login(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("login failed: %w", err)
+	}
+	if creds == nil {
+		return nil, false, fmt.Errorf("登录未返回凭据")
+	}
+	return []ilink.StoredCredential{localStoredCredential(creds)}, true, nil
+}
+
+func startupHasInteractiveTerminal() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
 func runStart(cmd *cobra.Command, args []string) (err error) {
 	rotatingLog, err := retention.NewRotateWriter(logFile())
 	if err != nil {
@@ -108,17 +137,14 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 			fmt.Println("weclaw.service is active; use 'systemctl restart weclaw' or 'weclaw restart'.")
 			return nil
 		}
-		// Check if login is needed — if so, do it in foreground first, then daemon
-		accounts, _ := ilink.LoadAllStoredCredentials()
-		if len(accounts) == 0 {
-			fmt.Println("No WeChat accounts found, starting login...")
-			ctx, cancel := notifyContext(context.Background())
-			creds, err := doLogin(ctx)
-			cancel()
-			if err != nil {
-				return fmt.Errorf("login failed: %w", err)
-			}
-			if err := syncAccountRegistry([]ilink.StoredCredential{localStoredCredential(creds)}); err != nil {
+		ctx, cancel := notifyContext(context.Background())
+		accounts, loggedIn, err := loadStartupAccounts(ctx, startupHasInteractiveTerminal(), ilink.LoadAllStoredCredentials, doLogin)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if loggedIn {
+			if err := syncAccountRegistry(accounts); err != nil {
 				log.Printf("Warning: failed to sync account registry: %v", err)
 			}
 		}
@@ -127,21 +153,9 @@ func runStart(cmd *cobra.Command, args []string) (err error) {
 
 	ctx, cancel := notifyContext(context.Background())
 	defer cancel()
-
-	// Load all accounts
-	accounts, err := ilink.LoadAllStoredCredentials()
+	accounts, _, err := loadStartupAccounts(ctx, startupHasInteractiveTerminal(), ilink.LoadAllStoredCredentials, doLogin)
 	if err != nil {
-		return fmt.Errorf("failed to load credentials: %w", err)
-	}
-
-	// No accounts — trigger login
-	if len(accounts) == 0 {
-		log.Println("No WeChat accounts found, starting login...")
-		creds, err := doLogin(ctx)
-		if err != nil {
-			return fmt.Errorf("login failed: %w", err)
-		}
-		accounts = append(accounts, localStoredCredential(creds))
+		return err
 	}
 
 	var runtimeServices accountRuntimeServices

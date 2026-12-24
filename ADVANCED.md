@@ -62,7 +62,7 @@
 | 服务器命令 | 开启后助手可在本机执行 shell：查看 docker 容器、服务状态、磁盘、日志，也能按指令运维；危险命令拦截，仅限白名单用户；运维/诊断结果会同时给出命令与原始输出 |
 | 系统回执 | 文件回执、提醒回执、搜索/链接结果、错误与空回复都会用人设台词包裹系统正文，正文逐字保留，不会改成生硬模板 |
 | Vibe 沙箱 | Linux 默认用 bubblewrap 执行 Vibe 的 shell：系统目录只读、其他账号与 `/root` 不可见；`vibe.sandbox` 可设 auto/required/off |
-| Windows 双击启动 | 双击 exe 直接运行，窗口里给出 Key 申请地址并引导粘贴，首次配置不用手动改 JSON |
+| Windows 双击启动 | 双击 exe 进入环境向导与交互扫码；登录后通过 /配置服务商 或终端 accounts setup 安全配置 Key |
 | 中止 | `/stop` 可打断回复、Vibe、生图、生视频 |
 
 ## 界面语言
@@ -120,36 +120,21 @@ weclaw start     # 后台启动
 weclaw stop      # 停止
 ```
 
-日志：`~/.weclaw/weclaw.log`。首次 `start` 若未登录会先进入扫码。
+日志：`~/.weclaw/weclaw.log`。交互终端首次 `start` 可提示扫码；无交互终端时必须先在同一用户终端执行 `weclaw login`。
 
 ### systemd（开机自启）
 
 必须带 `-f`，否则进程自己 daemon 化，systemd 会误判退出。API 认证 Token 无需手工准备：缺 `WECLAW_API_TOKEN` 时程序首次启动会生成随机令牌写入 `~/.weclaw/api_token`（`0600`）并复用。需要固定值时再建 `/etc/weclaw.env`（`0600`，内容 `WECLAW_API_TOKEN=你的值`），显式配置永远优先；不要写进 Git。
 
-```ini
-[Unit]
-Description=WeClaw·Plus - WeChat AI Agent Bridge
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/root
-Environment=HOME=/root
-EnvironmentFile=-/etc/weclaw.env
-ExecStart=/usr/local/bin/weclaw start -f
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
+仓库唯一单元模板为 [service/weclaw.service](service/weclaw.service)。安装脚本使用所选发行版的模板，只安装单元，不自动启动、启用、停止或重启服务。该单元使用 root 的 HOME；首次使用：
 
 ```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now weclaw
-journalctl -u weclaw -f
+sudo weclaw login
+sudo systemctl enable --now weclaw
+sudo systemctl status weclaw --no-pager
 ```
+
+已登录的升级可在确认后重启 `sudo systemctl restart weclaw`，无需重新扫码。日志见 `/root/.weclaw/service.log` 与 `/root/.weclaw/weclaw.log`。手动实例与 systemd 应避免同时启动，不要混用不同 HOME。
 
 ### Docker（可选）
 
@@ -368,25 +353,9 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 - 配好后 `/search list` 会多 `SearXNG` 和 `合并`（SearXNG + DuckDuckGo）两项，选择会持久化。
 - 时间范围（`/search time`）由 SearXNG 的 `time_range` 参数实现，只对支持该参数的引擎生效，不支持的引擎会被跳过（例如 `bing`）；`google cse`、`360search`、`duckduckgo` 支持。
 
-### Gemini 免费模型
+### Gemini 聊天模型
 
-`~/.weclaw/config.json` 增加：
-
-```json
-"agents": {
-  "gemini": {
-    "type": "http",
-    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    "api_key": "REPLACE_WITH_GEMINI_API_KEY",
-    "model": "gemini-3.5-flash-lite",
-    "models": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-    "max_history": 20,
-    "timeout_seconds": 300
-  }
-}
-```
-
-`/agent` 切过去，`/model` 选型号。免费层有速率限制、高峰可能 503，内容会被 Google 用于改进产品。
+首次登录后使用 `/配置服务商`（`/setup`）选择 Gemini，或在本机交互终端使用 `weclaw accounts setup <账号编号>`。模型列表和 Key 由本账号数据库维护；以实际服务商提供的模型为准。历史 `config.json` 的 HTTP Key 仅为兼容迁移来源，不作为新增或更换 Key 的入口。
 
 ### 生图与生视频
 
@@ -394,7 +363,7 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 
 依赖智谱免费模型：图片 `cogview-3-flash`（7 档尺寸，消息里写分辨率会自动吸附，默认 120 秒超时）；视频 `cogvideox-flash`（8 档尺寸，默认 1920x1080、无声，可配 `quality`/`with_audio`，1-2 分钟出片，审核失败错误码 `1301` 需换描述）。
 
-Key 优先级：`image.api_key` → 与接口同域名的 HTTP Agent Key（GLM）→ 默认 Agent Key → `ZHIPU_API_KEY`。**默认 Agent 是 Gemini 时 Google Key 调智谱会报 `1000`**，同域名规则会自动用 GLM 的 Key；一个智谱 Key 都没有时请显式配 `image.api_key`。
+图片与视频按接口匹配本账号数据库中的服务商 Key。缺少匹配 Key 时能力保持关闭，不借用其他账号或默认聊天 Key；智谱图片/视频请通过本账号配置入口保存智谱 Key。旧 `image.api_key`、`video.api_key`、环境 Key 仅作为历史迁移输入，不作为现行取键回退路径。
 
 ### 语音
 
@@ -624,7 +593,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 
 ## 配置参考
 
-`~/.weclaw/config.json`，示例均为占位符：
+`~/.weclaw/config.json`，示例展示非敏感配置；HTTP 服务商凭据与模型设置以账号数据库为准，勿向历史 `api_key` 字段填新 Key：
 
 ```json
 {
@@ -635,7 +604,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
     "openclaw": {
       "type": "http",
       "endpoint": "https://api.example.com/v1/chat/completions",
-      "api_key": "sk-REPLACE_ME",
+      "api_key": "",
       "model": "your-model",
       "models": ["your-model", "your-model-2"],
       "timeout_seconds": 300
@@ -691,14 +660,14 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 
 | 用途 | 配置 | 申请地址 | 免费情况 |
 | --- | --- | --- | --- |
-| 聊天 Gemini | `agents.<名>.api_key` | <https://aistudio.google.com/apikey> | Flash 系列有免费额度 |
-| 聊天/生图/生视频 智谱 | 对应 `api_key` | <https://open.bigmodel.cn> | GLM、CogView-3-Flash、CogVideoX-Flash 免费 |
+| 聊天 Gemini | `/配置服务商` 或 `accounts setup <编号>` | <https://aistudio.google.com/apikey> | Flash 系列有免费额度 |
+| 聊天/生图/生视频 智谱 | `/配置服务商` 或 `accounts setup <编号>` | <https://open.bigmodel.cn> | GLM、CogView-3-Flash、CogVideoX-Flash 免费 |
 | 搜索 Tavily | `search.api_key` | <https://tavily.com> | 约 1000 次/月 |
 | 搜索 Brave | `search.brave_api_key` | <https://api.search.brave.com> | 约 2000 次/月 |
 | 搜索 自建 SearXNG | `search.searxng_url` | 自己部署并反代 | WeClaw 侧不计次，取决于实例与上游引擎 |
 | 私有仓库导入 | `WECLAW_GITHUB_TOKEN` | <https://github.com/settings/tokens> | 免费 |
 
-一个智谱 Key 同时用于聊天、生图、生视频；Gemini Key 不能调智谱。Key 只放 `config.json`（建议 `chmod 600`）或环境变量，**不要提交到仓库**。
+一个智谱 Key 可供当前账号匹配的聊天、生图、生视频能力使用，Gemini Key 不用于智谱。服务商 Key 通过账号配置入口加密保存至数据库，换 Key 亦走相同入口。可选搜索接口仍按其独立配置使用。不要把密钥放进命令行历史、Git、日志或普通聊天。
 
 ## 安全边界
 
@@ -709,7 +678,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 3. `server_shell` 和 Agent 的 `--dangerously-skip-permissions` 都不是沙箱。Linux 的 server_shell 普通命令必须使用专用低权限用户；docker/systemctl 由程序解析后执行，仍受保护名单和确认流程约束。
 4. 导入的仓库不可信：Vibe 会拒绝路径穿越/软链，但代码没做审计，不要盲目执行陌生仓库中的命令。
 5. `server_shell` 只给可信的人开；`allowed_users` 为空时不会启用。二次确认只是防误操作，正则挡不住所有变形写法。
-6. `config.json` 含 Key，保持 `0600`，不进 Git、不发聊天。
+6. 服务商 Key 与模型以账号数据库为准；密钥库、凭据及可能含历史 Key 的配置文件保持低权限，不进 Git、不发普通聊天。
 
 ## 数据目录
 
