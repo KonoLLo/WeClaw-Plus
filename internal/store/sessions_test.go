@@ -62,7 +62,7 @@ func TestChatSessionLifecycle(t *testing.T) {
 	if err := db.ReopenChatSession(1, "account:1/user:u1", first.ID); err != nil {
 		t.Fatal(err)
 	}
-	messages, err := db.ChatSessionMessages(1, first.ID, 100)
+	messages, err := db.ChatSessionMessages(1, "account:1/user:u1", first.ID, 100)
 	if err != nil || len(messages) != 2 || messages[0].Text == "" {
 		t.Fatalf("messages = %+v err=%v", messages, err)
 	}

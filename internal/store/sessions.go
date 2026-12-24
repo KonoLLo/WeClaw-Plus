@@ -4,9 +4,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/datadomain"
 )
 
 // ChatSession is one resumable conversation for a scoped user. Message bodies
@@ -199,26 +202,77 @@ func (d *DB) AppendChatSessionMessage(accountID int64, sessionID, role, text str
 	return tx.Commit()
 }
 
-func (d *DB) ChatSessionMessages(accountID int64, sessionID string, limit int) ([]ChatSessionMessage, error) {
+// ErrSessionUnavailable is deliberately identical for missing and mismatched
+// session ownership. It does not identify another account or user.
+var ErrSessionUnavailable = errors.New("会话不可读取")
+
+// ChatSessionMessages reads existing, unclassified (legacy) history, requiring
+// the account and canonical user scope already established by the caller. This
+// is an ownership constraint, not authentication or a new mode selection.
+// No persisted row is relabeled, migrated or copied.
+func (d *DB) ChatSessionMessages(accountID int64, userID, sessionID string, limit int) ([]ChatSessionMessage, error) {
+	parsedID, rawUserID, err := ParseScopedUserID(userID)
+	if err != nil || parsedID != accountID || ScopedUserID(accountID, rawUserID) != userID {
+		return nil, ErrSessionUnavailable
+	}
+	owner, err := datadomain.NewOwner(accountID, rawUserID)
+	if err != nil {
+		return nil, ErrSessionUnavailable
+	}
+	scope, err := datadomain.NewScope(owner, datadomain.Legacy)
+	if err != nil {
+		return nil, ErrSessionUnavailable
+	}
+	key, err := datadomain.NewSession(scope, sessionID)
+	if err != nil {
+		return nil, ErrSessionUnavailable
+	}
+	return d.readLegacySessionMessages(key, limit)
+}
+
+func (d *DB) readLegacySessionMessages(session datadomain.Session, limit int) ([]ChatSessionMessage, error) {
+	scope := session.Scope()
+	owner := scope.Owner()
+	if scope.Domain() != datadomain.Legacy || !session.SameSession(session) {
+		return nil, ErrSessionUnavailable
+	}
 	if limit <= 0 {
 		limit = 400
 	}
-	rows, err := d.memDB().Query(`SELECT id, role, text, created_at FROM chat_session_messages
-		WHERE account_id=? AND session_id=? ORDER BY id DESC LIMIT ?`, accountID, sessionID, limit)
+	// A left join distinguishes an owned, empty session from an unavailable
+	// one in the same read, and constrains both rows to their established owner.
+	rows, err := d.memDB().Query(`SELECT m.id, m.role, m.text, m.created_at
+		FROM chat_sessions s LEFT JOIN chat_session_messages m
+		ON m.session_id=s.id AND m.account_id=s.account_id
+		WHERE s.account_id=? AND s.user_id=? AND s.id=?
+		ORDER BY m.id DESC LIMIT ?`, owner.AccountID(), ScopedUserID(owner.AccountID(), owner.UserID()), session.ID(), limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	messages := make([]ChatSessionMessage, 0, limit)
+	messages := make([]ChatSessionMessage, 0, min(limit, 400))
+	seen := false
 	for rows.Next() {
-		var message ChatSessionMessage
-		if err := rows.Scan(&message.ID, &message.Role, &message.Text, &message.CreatedAt); err != nil {
+		seen = true
+		var id, created sql.NullInt64
+		var role, text sql.NullString
+		if err := rows.Scan(&id, &role, &text, &created); err != nil {
 			return nil, err
 		}
-		messages = append(messages, message)
+		if id.Valid {
+			if !role.Valid || !text.Valid || !created.Valid {
+				return nil, ErrSessionUnavailable
+			}
+			messages = append(messages, ChatSessionMessage{
+				ID: id.Int64, Role: role.String, Text: text.String, CreatedAt: created.Int64,
+			})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if !seen {
+		return nil, ErrSessionUnavailable
 	}
 	for i, j := 0, len(messages)-1; i < j; i, j = i+1, j-1 {
 		messages[i], messages[j] = messages[j], messages[i]
