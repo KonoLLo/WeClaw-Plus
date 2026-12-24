@@ -46,7 +46,7 @@
 | 语音 | `/voice`、`/voice voices`，edge-tts，8 个中文音色 |
 | 长期记忆 | 边聊边记称呼、偏好、近况；`/mem` 管理，每用户最多 1000 条（自动 800 条）；关系类事实未明确否认即永久，`assistant_only` 短期叙事 3 天 |
 | 事件生命周期 | `z_event_pool` 支持 pending/active/done/cancelled；非链事件 day+1、链首 day+3；激活只扣一次；复盘先推进生命周期再读取 |
-| 复盘归属 | 关系类沉默=接受；指责/因果类沉默不算认账；复盘不再把事件标题写进长期记忆 |
+| 复盘归属 | 关系类沉默=接受；指责/因果类沉默不算认账；复盘不再把事件标题写进长期记忆；数据库读写失败时保留待复盘内容，完成状态与已消费标记同事务提交 |
 | 轻量知识库 | SQLite FTS5 中文全文检索；`/kb` 添加、搜索、删除；模型通过 `kb_search` 按需调用，不引入向量数据库 |
 | 后台任务中心 | `/jobs` 查看、停止、安全重试；任务持久化，重启标记中断，不自动续跑 |
 | 用量面板 | `/usage` 查看今天、7 天、30 天的请求、失败、Token 估算和工具调用；聊天与 Vibe 自动记录 |
@@ -62,7 +62,7 @@
 | 服务器命令 | 开启后助手可在本机执行 shell：查看 docker 容器、服务状态、磁盘、日志，也能按指令运维；危险命令拦截，仅限白名单用户；运维/诊断结果会同时给出命令与原始输出 |
 | 系统回执 | 文件回执、提醒回执、搜索/链接结果、错误与空回复都会用人设台词包裹系统正文，正文逐字保留，不会改成生硬模板 |
 | Vibe 沙箱 | Linux 默认用 bubblewrap 执行 Vibe 的 shell：系统目录只读、其他账号与 `/root` 不可见；`vibe.sandbox` 可设 auto/required/off |
-| Windows 双击启动 | 双击 exe 直接运行，窗口里给出 Key 申请地址并引导粘贴，首次配置不用手动改 JSON |
+| Windows 双击启动 | 双击 exe 进入环境向导与交互扫码；登录后通过 /配置服务商 或终端 accounts setup 安全配置 Key |
 | 中止 | `/stop` 可打断回复、Vibe、生图、生视频 |
 
 ## 界面语言
@@ -120,36 +120,21 @@ weclaw start     # 后台启动
 weclaw stop      # 停止
 ```
 
-日志：`~/.weclaw/weclaw.log`。首次 `start` 若未登录会先进入扫码。
+日志：`~/.weclaw/weclaw.log`。交互终端首次 `start` 可提示扫码；无交互终端时必须先在同一用户终端执行 `weclaw login`。
 
 ### systemd（开机自启）
 
 必须带 `-f`，否则进程自己 daemon 化，systemd 会误判退出。API 认证 Token 无需手工准备：缺 `WECLAW_API_TOKEN` 时程序首次启动会生成随机令牌写入 `~/.weclaw/api_token`（`0600`）并复用。需要固定值时再建 `/etc/weclaw.env`（`0600`，内容 `WECLAW_API_TOKEN=你的值`），显式配置永远优先；不要写进 Git。
 
-```ini
-[Unit]
-Description=WeClaw·Plus - WeChat AI Agent Bridge
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/root
-Environment=HOME=/root
-EnvironmentFile=-/etc/weclaw.env
-ExecStart=/usr/local/bin/weclaw start -f
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
+仓库唯一单元模板为 [service/weclaw.service](service/weclaw.service)。安装脚本使用所选发行版的模板，只安装单元，不自动启动、启用、停止或重启服务。该单元使用 root 的 HOME；首次使用：
 
 ```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now weclaw
-journalctl -u weclaw -f
+sudo weclaw login
+sudo systemctl enable --now weclaw
+sudo systemctl status weclaw --no-pager
 ```
+
+已登录的升级可在确认后重启 `sudo systemctl restart weclaw`，无需重新扫码。日志见 `/root/.weclaw/service.log` 与 `/root/.weclaw/weclaw.log`。手动实例与 systemd 应避免同时启动，不要混用不同 HOME。
 
 ### Docker（可选）
 
@@ -222,7 +207,8 @@ docker run --rm --env-file /etc/weclaw.env -v ~/.weclaw:/root/.weclaw -v weclaw-
 | --- | --- |
 | `/jobs` | 查看最近任务 |
 | `/jobs <编号>` | 查看任务详情 |
-| `/jobs resend <编号>` | 只补发已保存的任务结果，不重复执行 |
+| `/jobs resend <编号>` | 补发未尝试发送的已保存结果；不重跑任务，不重复已确认发送的部分 |
+| `/jobs resend <编号> confirm` | 核对微信记录、确认未收到后，允许补发状态不确定的部分（旧记录可能重复） |
 | `/jobs retry <编号>` | 安全重试失败、中断或已停止任务 |
 | `/jobs stop <编号>` | 停止指定任务 |
 
@@ -292,9 +278,9 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
 
 ### Agent 接入
 
-ACP（长驻进程、最快）优先于 CLI（每条起新进程）；HTTP 为 OpenAI 兼容 Chat Completions 接口。`command`、`args`、`cwd`、`env`、`model`、`system_prompt` 均在 `~/.weclaw/config.json` 配置。
+ACP 通过子进程连接助手，CLI 通常每轮启动进程；HTTP 为 OpenAI 兼容 Chat Completions 接口。ACP 的子进程仍绑定原始服务或请求上下文：取消、退出及初始化失败会停止并回收当前进程，进程退出后的会话编号不再复用。下一次显式请求才可重新初始化，不会自动续跑已中断的任务。`command`、`args`、`cwd`、`env`、`model`、`system_prompt` 均在 `~/.weclaw/config.json` 配置。
 
-ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，因此复杂 shell 任务应通过受控 `server_shell` 或 Vibe 工作流执行。Codex 使用按需审批和工作区写入沙箱，不再启用完全访问。
+ACP 不会自动批准工具权限请求：授权不足的操作默认拒绝，不绕过权限限制。Codex 使用按需审批和工作区写入沙箱，不再启用完全访问。
 
 ### 上下文与模型网关
 
@@ -368,25 +354,9 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 - 配好后 `/search list` 会多 `SearXNG` 和 `合并`（SearXNG + DuckDuckGo）两项，选择会持久化。
 - 时间范围（`/search time`）由 SearXNG 的 `time_range` 参数实现，只对支持该参数的引擎生效，不支持的引擎会被跳过（例如 `bing`）；`google cse`、`360search`、`duckduckgo` 支持。
 
-### Gemini 免费模型
+### Gemini 聊天模型
 
-`~/.weclaw/config.json` 增加：
-
-```json
-"agents": {
-  "gemini": {
-    "type": "http",
-    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    "api_key": "REPLACE_WITH_GEMINI_API_KEY",
-    "model": "gemini-3.5-flash-lite",
-    "models": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-    "max_history": 20,
-    "timeout_seconds": 300
-  }
-}
-```
-
-`/agent` 切过去，`/model` 选型号。免费层有速率限制、高峰可能 503，内容会被 Google 用于改进产品。
+首次登录后使用 `/配置服务商`（`/setup`）选择 Gemini，或在本机交互终端使用 `weclaw accounts setup <账号编号>`。模型列表和 Key 由本账号数据库维护；以实际服务商提供的模型为准。历史 `config.json` 的 HTTP Key 仅为兼容迁移来源，不作为新增或更换 Key 的入口。
 
 ### 生图与生视频
 
@@ -394,7 +364,7 @@ ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，�
 
 依赖智谱免费模型：图片 `cogview-3-flash`（7 档尺寸，消息里写分辨率会自动吸附，默认 120 秒超时）；视频 `cogvideox-flash`（8 档尺寸，默认 1920x1080、无声，可配 `quality`/`with_audio`，1-2 分钟出片，审核失败错误码 `1301` 需换描述）。
 
-Key 优先级：`image.api_key` → 与接口同域名的 HTTP Agent Key（GLM）→ 默认 Agent Key → `ZHIPU_API_KEY`。**默认 Agent 是 Gemini 时 Google Key 调智谱会报 `1000`**，同域名规则会自动用 GLM 的 Key；一个智谱 Key 都没有时请显式配 `image.api_key`。
+图片与视频按接口匹配本账号数据库中的服务商 Key。缺少匹配 Key 时能力保持关闭，不借用其他账号或默认聊天 Key；智谱图片/视频请通过本账号配置入口保存智谱 Key。旧 `image.api_key`、`video.api_key`、环境 Key 仅作为历史迁移输入，不作为现行取键回退路径。
 
 ### 语音
 
@@ -406,7 +376,7 @@ Key 优先级：`image.api_key` → 与接口同域名的 HTTP Agent Key（GLM�
 
 ### 提醒与定时
 
-到点用该用户会话触发 Agent 生成提醒，Agent 不可用才回退模板。单条 ≤200 字；复杂规则（每月几号、周末）用 `/cron`。任务持久化在 `~/.weclaw/cron/jobs.json`。
+到点优先用该用户会话触发 Agent 生成提醒；模型不可用、生成失败、10 秒协作式生成超时或无可见内容时，直接发送用户原先指定的提醒内容，不因模型故障延期。发送失败且成功入队时，循环提醒的定时任务列表显示当时已入队待补发，不代表已送达；已收到接口成功响应的记录单独标记为已确认发送。旧记录无法区分这两种情况，不推断其送达状态。一次性提醒仍在处理完成后摘除，排队内容由原通知队列管理。服务重启仍遵守已保存的重试时间。单条 ≤200 字；复杂规则（每月几号、周末）用 `/cron`。任务持久化在 `~/.weclaw/cron/jobs.json`。
 
 ### 阅读与导出
 
@@ -476,8 +446,8 @@ install -d -o weclaw-shell -g weclaw-shell -m 700 /var/lib/weclaw-shell/out
 
 | 库 | 内容 |
 |---|---|
-| core.db（原 `weclaw.db`） | 账号、服务商与密钥、设置、配额、检查点、产出物索引 |
-| memory.db | 长期记忆、知识库与全文索引、原话档案、会话记录、关系/复盘/活跃状态 |
+| core.db（原 `weclaw.db`） | 账号、服务商与密钥、设置、配额、检查点、产出物索引、每周生活目标 |
+| memory.db | 长期记忆、知识库与全文索引、原话档案、会话记录、关系/复盘/活跃状态、OXYZ 与主动/夜间任务状态、生活档案/日程/身体/社交/虚拟经济账本及待重试流水 |
 | logs.db | 用量流水、任务流水 |
 
 步骤（全程停服）：
@@ -491,13 +461,16 @@ systemctl start weclaw
 ```
 
 - 迁移工具分页复制（每批 2000 行）、按 rowid 断点续传、重复执行不产生重复行；每张表比对行数与校验和，不一致即中止，两份数据都保留。
+- 已存在的拆库目录：如果源表与目标表均有数据、但没有相应的迁移进度记录，工具会在复制前拒绝覆盖并保留两份数据。尤其是曾用旧版本拆库并继续运行的场景，先备份两套库，再核对哪些生活或主动状态应保留；不要直接执行清理步骤。
 - 原话全文索引在导入后统一 `rebuild`；资料索引逐行复制。
-- 回退：恢复备份的 `weclaw.db`，把 `storage.split` 改回 `false` 重启即可；升级时的自动备份会同时生成 `weclaw-时间-split.memory.db` / `.logs.db`（命名形如 `weclaw-20261130-153000.memory.db`），恢复时一并覆盖。
+- 回退：首次拆库前保留单文件完整备份；恢复时先停止服务，核对需要保留的数据与布局。升级时拆库模式同时生成 core、memory、logs 三份快照（命名如 `weclaw-20261130-153000.db`、`.memory.db`、`.logs.db`）及备份清单。只有三份快照均已校验且数据指纹仍与备份时一致，升级器才允许自动回滚二进制；任何成员缺失或状态不确定时保留当前数据和二进制，等待人工核对。旧拆库备份若没有完整清单，不视为可自动回滚的依据。不要仅恢复 core 后继续运行。
 - 拆库模式下 memory/logs 关闭外键（账号注册表只在 core），删除账号前请通过程序清理相关数据。
 
 ### 后台任务中心
 
 长任务异步执行并持久化状态。`/jobs` 可查看、停止和重试；完成或失败仍主动发微信。重启后运行中的任务标记为“已中断”，不会自动重复执行。Vibe 从失败步骤继续，生图/生视频可重新生成；shell 等有副作用任务不提供一键重试。任务记录保留 30 天，每用户最多 200 条；用量记录保留 90 天。
+
+任务结果按附件、图片、媒体、文本分别记录发送进度。接口返回成功仅代表发送已确认，并不代表用户已阅读。网络中断、进程退出或确认结果保存失败时，不能确定是否已发送；普通补发不会重复尝试这些内容。先核对微信记录，确认没有收到后才使用上述 `confirm` 参数。旧版结果没有逐项记录，也按不确定处理。进程重启后会恢复中断的投递状态，但不会自动发送历史结果。
 
 ### 会话检查点
 
@@ -624,7 +597,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 
 ## 配置参考
 
-`~/.weclaw/config.json`，示例均为占位符：
+`~/.weclaw/config.json`，示例展示非敏感配置；HTTP 服务商凭据与模型设置以账号数据库为准，勿向历史 `api_key` 字段填新 Key：
 
 ```json
 {
@@ -635,7 +608,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
     "openclaw": {
       "type": "http",
       "endpoint": "https://api.example.com/v1/chat/completions",
-      "api_key": "sk-REPLACE_ME",
+      "api_key": "",
       "model": "your-model",
       "models": ["your-model", "your-model-2"],
       "timeout_seconds": 300
@@ -683,6 +656,8 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 | `inbound.debounce_ms` / `attachment_debounce_ms` / `max_batch` | `800` / `5000` / `8` | 普通文字合并窗口、图片等待补充文字窗口、最大批量；图片+文字合并后按普通窗口收口 |
 | `channel.bot_agent` | `WeClaw/2.4.4` | 渠道身份，ASCII，≤256 字节 |
 
+入站恢复：普通待处理消息在重启后继续排队；状态文件写入失败时不会派发未落盘的批次。对于已交给处理器、但在中断时结果未知的消息，为防止重复执行，不自动重放；尚未交给处理器的剩余消息在能够确认状态时重新入队。该机制不是端到端恰好一次投递承诺。
+
 环境变量：`WECLAW_DEFAULT_AGENT`、`WECLAW_API_ADDR`、`WECLAW_SAVE_DIR`、`WECLAW_GITHUB_TOKEN`、`TAVILY_API_KEY`、`BRAVE_API_KEY`、`SEARXNG_URL`、`SEARXNG_AUTH`、`ZHIPU_API_KEY`。
 
 ## API Key 申请
@@ -691,14 +666,14 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 
 | 用途 | 配置 | 申请地址 | 免费情况 |
 | --- | --- | --- | --- |
-| 聊天 Gemini | `agents.<名>.api_key` | <https://aistudio.google.com/apikey> | Flash 系列有免费额度 |
-| 聊天/生图/生视频 智谱 | 对应 `api_key` | <https://open.bigmodel.cn> | GLM、CogView-3-Flash、CogVideoX-Flash 免费 |
+| 聊天 Gemini | `/配置服务商` 或 `accounts setup <编号>` | <https://aistudio.google.com/apikey> | Flash 系列有免费额度 |
+| 聊天/生图/生视频 智谱 | `/配置服务商` 或 `accounts setup <编号>` | <https://open.bigmodel.cn> | GLM、CogView-3-Flash、CogVideoX-Flash 免费 |
 | 搜索 Tavily | `search.api_key` | <https://tavily.com> | 约 1000 次/月 |
 | 搜索 Brave | `search.brave_api_key` | <https://api.search.brave.com> | 约 2000 次/月 |
 | 搜索 自建 SearXNG | `search.searxng_url` | 自己部署并反代 | WeClaw 侧不计次，取决于实例与上游引擎 |
 | 私有仓库导入 | `WECLAW_GITHUB_TOKEN` | <https://github.com/settings/tokens> | 免费 |
 
-一个智谱 Key 同时用于聊天、生图、生视频；Gemini Key 不能调智谱。Key 只放 `config.json`（建议 `chmod 600`）或环境变量，**不要提交到仓库**。
+一个智谱 Key 可供当前账号匹配的聊天、生图、生视频能力使用，Gemini Key 不用于智谱。服务商 Key 通过账号配置入口加密保存至数据库，换 Key 亦走相同入口。可选搜索接口仍按其独立配置使用。不要把密钥放进命令行历史、Git、日志或普通聊天。
 
 ## 安全边界
 
@@ -709,7 +684,7 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 3. `server_shell` 和 Agent 的 `--dangerously-skip-permissions` 都不是沙箱。Linux 的 server_shell 普通命令必须使用专用低权限用户；docker/systemctl 由程序解析后执行，仍受保护名单和确认流程约束。
 4. 导入的仓库不可信：Vibe 会拒绝路径穿越/软链，但代码没做审计，不要盲目执行陌生仓库中的命令。
 5. `server_shell` 只给可信的人开；`allowed_users` 为空时不会启用。二次确认只是防误操作，正则挡不住所有变形写法。
-6. `config.json` 含 Key，保持 `0600`，不进 Git、不发聊天。
+6. 服务商 Key 与模型以账号数据库为准；密钥库、凭据及可能含历史 Key 的配置文件保持低权限，不进 Git、不发普通聊天。
 
 ## 数据目录
 
@@ -780,7 +755,7 @@ sudo install -m 0755 weclaw /usr/local/bin/weclaw
 
 ### OXYZ 状态层
 
-- `oxyz.enabled`：总开关；未配置时默认开启，显式 `false` 才关闭；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。主动消息对所有活跃账号生效，不再只限管理员。
+- `oxyz.enabled`：总开关；未配置时默认开启，显式 `false` 才关闭；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。主动消息对所有活跃账号生效，不再只限管理员。用户明确说“别打扰我”或“开启勿扰”等时，主动消息立即进入免打扰状态，跨日及重启仍保留；正常聊天、用户指定的提醒不受影响。只有用户明确说“取消勿扰”或“恢复主动消息”等时才解除，模型没有覆盖权限。主动消息的发送尝试先保存频控状态；状态不可用时不发送，发送失败也不进入补发队列。勿扰设置写库失败时会提示未保存，并在当前进程暂停主动消息；请重试以成功持久化，才能保证重启后保留。旧通知队列没有来源标记，升级不会自动删减已有通知。
 - `snapshot_max_runes`：软目标，默认 300；`snapshot_hard_max_runes`：硬上限，默认 480。O/Z/Y/纠错为 hard 段，不因生活事实被挤掉。
 - 时间提示按 4h 或时间词触发；当前生活时段随快照注入。
 - `heartbeat` 是独立运维检查，不是陪伴主动消息；正常只回 `HEARTBEAT_OK`，异常才发直白中文。

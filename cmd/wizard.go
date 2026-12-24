@@ -15,11 +15,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	geminiChatEndpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-	zhipuChatEndpoint  = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
-)
-
 var (
 	wizardCheckFlag bool
 	wizardYesFlag   bool
@@ -126,13 +121,10 @@ func runWizardFlow(cfg *config.Config, opts envFixOptions, d wizardFlowDeps) err
 	if err := runEnvFixSegment(fix, reader, opts); err != nil {
 		log.Printf("[wizard] 环境依赖段未完成：%v", err)
 	}
-	if !hasChatAgent(cfg) && !hasAccountChatKey(cfg) {
-		if err := runKeyWizard(reader, cfg); err != nil {
-			return fmt.Errorf("\n保存配置失败：%v", err)
-		}
-	} else {
-		printConfiguredAgents(cfg)
-	}
+	// Account provider configuration is authoritative in the DB. The
+	// console wizard never writes new plaintext API keys into legacy config.
+	printConfiguredAgents(cfg)
+	printWizardAccountStatus(in.Secrets, in.AccountID)
 	start := runStart
 	if d.Start != nil {
 		start = d.Start
@@ -144,21 +136,75 @@ func runWizardFlow(cfg *config.Config, opts envFixOptions, d wizardFlowDeps) err
 	return nil
 }
 
-// hasAccountChatKey 让"库里已经有 Key（微信 /setup 配过）"也能跳过控制台填 Key 段。
-// 权威源归一后 config 里的 Key 只是待迁移的历史残留，不能拿它判断"配过了"。
-// 库打不开时返回 false＝回到填 Key 段（宁可多问一句，不可把没配的机器当已配）。
-func hasAccountChatKey(cfg *config.Config) bool {
-	db, err := openAccountStoreReadOnly(cfg)
-	if err != nil || db == nil {
-		return false
+type wizardProviderStateReader interface {
+	ListAccountProviders(int64) ([]store.AccountProvider, error)
+	GetAccountSecretFingerprint(int64, string) (string, bool, error)
+	GetAccountModelSelection(int64, string) (string, bool, error)
+	ListAccountModels(int64, string) ([]store.AccountModel, error)
+}
+
+// Read only provider metadata, never decrypt or display a Key. Do not claim
+// model connectivity based on configuration; this is not a network probe.
+func wizardAccountConfigured(prober any, accountID int64) (configured, known bool) {
+	db, ok := prober.(wizardProviderStateReader)
+	if concrete, isStore := prober.(*store.DB); isStore && concrete == nil {
+		return false, false
 	}
-	defer db.Close()
-	for _, providerID := range []string{"gemini", "zhipu"} {
-		if _, has, err := db.GetAccountSecretFingerprint(legacyDefaultAccountID, providerID); err == nil && has {
-			return true
+	if !ok || db == nil || accountID <= 0 {
+		return false, false
+	}
+	items, err := db.ListAccountProviders(accountID)
+	if err != nil {
+		return false, false
+	}
+	for _, item := range items {
+		if !item.Enabled || strings.TrimSpace(item.Endpoint) == "" {
+			continue
+		}
+		_, has, err := db.GetAccountSecretFingerprint(accountID, item.ProviderID)
+		if err != nil {
+			return false, false
+		}
+		if !has {
+			continue
+		}
+		selection, _, err := db.GetAccountModelSelection(accountID, item.ProviderID)
+		if err != nil {
+			return false, false
+		}
+		if strings.TrimSpace(selection) != "" {
+			return true, true
+		}
+		models, err := db.ListAccountModels(accountID, item.ProviderID)
+		if err != nil {
+			return false, false
+		}
+		for _, m := range models {
+			if m.Enabled && strings.TrimSpace(m.Model) != "" {
+				return true, true
+			}
 		}
 	}
-	return false
+	return false, true
+}
+
+func printWizardAccountStatus(prober any, accountID int64) {
+	configured, known := wizardAccountConfigured(prober, accountID)
+	switch {
+	case configured:
+		fmt.Printf("账号 %d 已有启用的服务商 Key 与模型配置（未验证实际可用性）。\n", accountID)
+	case known:
+		fmt.Printf("账号 %d 尚无完整的聊天服务商配置；登录后按下方指引配置。\n", accountID)
+	default:
+		fmt.Println("账号库配置状态尚未知；登录后可查看和配置，不将历史 Key 视为已配置。")
+	}
+	printAccountKeyGuidance()
+}
+
+func printAccountKeyGuidance() {
+	fmt.Println("首次登录后：可在自己的微信机器人内发送 /配置服务商（/setup）。")
+	fmt.Println("也可在与服务相同的系统用户终端运行 weclaw accounts list 查看实际账号编号，再运行 weclaw accounts setup <编号>；Key 在交互提示中输入，不要写在命令行参数。")
+	fmt.Println("服务商 Key 及模型以账号数据库为准；更换 Key 同样使用上述配置入口，勿编辑 config.json 的历史 api_key。")
 }
 
 // runWizardCheck 打印能力表并回报缺几项。**只读**：不调 ensureAPIToken、不 Save 配置、
@@ -244,28 +290,22 @@ func printWelcome() {
 	fmt.Println("============================================================")
 	fmt.Printf("配置文件：%s\n", path)
 	fmt.Println()
-	fmt.Println("【申请免费 API Key（在浏览器打开下面的网址）】")
-	fmt.Println("  聊天 Gemini      https://aistudio.google.com/apikey   Flash 系列有免费额度")
-	fmt.Println("  聊天/生图/生视频  智谱 https://open.bigmodel.cn         GLM、CogView、CogVideoX 免费")
-	fmt.Println("  联网搜索 Tavily   https://tavily.com                  可选，默认 DuckDuckGo 免 Key")
-	fmt.Println("  联网搜索 Brave    https://api.search.brave.com         可选")
-	fmt.Println()
-	fmt.Println("申请后把 Key 直接粘贴到本窗口的提示处即可，会写进上面的 config.json。")
+	fmt.Println("【首次登录与服务商配置】")
+	fmt.Println("未登录时在交互终端扫码；服务启动后可用 /帮助 验证连接。")
+	fmt.Println("向导不读取新 API Key，也不会把新 Key 写入 config.json。")
 	fmt.Println("============================================================")
 	fmt.Println()
 }
 
+// hasChatAgent only reports explicitly configured local non-HTTP adapters.
+// Legacy HTTP keys are migration inputs, not account-readiness evidence.
 func hasChatAgent(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
 	for _, a := range cfg.Agents {
-		switch a.Type {
-		case "http":
-			if strings.TrimSpace(a.APIKey) != "" {
-				return true
-			}
-		case "acp", "cli":
-			if strings.TrimSpace(a.Command) != "" {
-				return true
-			}
+		if (a.Type == "acp" || a.Type == "cli") && strings.TrimSpace(a.Command) != "" {
+			return true
 		}
 	}
 	return false
@@ -276,17 +316,13 @@ func printConfiguredAgents(cfg *config.Config) {
 	for name, a := range cfg.Agents {
 		switch a.Type {
 		case "http":
-			if a.APIKey != "" {
-				parts = append(parts, name+"（Key 已保存）")
-			} else {
-				parts = append(parts, name)
-			}
+			parts = append(parts, name+"（配置模板/历史条目，Key 以账号库为准）")
 		default:
 			parts = append(parts, name)
 		}
 	}
 	if len(parts) > 0 {
-		fmt.Printf("已配置 Agent：%s\n", strings.Join(parts, "、"))
+		fmt.Printf("配置文件中的 Agent 条目：%s\n", strings.Join(parts, "、"))
 	}
 	if cfg.DefaultAgent != "" {
 		fmt.Printf("默认 Agent：%s\n", cfg.DefaultAgent)
@@ -299,88 +335,8 @@ func printConfiguredAgents(cfg *config.Config) {
 	} else {
 		fmt.Println("服务器命令（server_shell）：开关在数据库里，用 `weclaw accounts feature <账号编号> shell on|off` 调整。")
 	}
-	fmt.Println("如需更换 Key：用记事本打开上面的 config.json 修改 api_key，保存后重新双击本程序。")
-	fmt.Println()
-}
-
-// runKeyWizard asks for the two free-tier keys and writes them as HTTP agents.
-// Empty answers skip that provider; the bot still starts with whatever exists.
-func runKeyWizard(reader *bufio.Reader, cfg *config.Config) error {
-	fmt.Println("还没有可用的聊天 Agent，粘贴下面的 Key 就能用（直接回车跳过该项）。")
-	geminiKey := promptLine(reader, "Gemini API Key：")
-	zhipuKey := promptLine(reader, "智谱 API Key（聊天/生图/生视频，可选）：")
-
-	if geminiKey == "" && zhipuKey == "" {
-		fmt.Println("\n没有填写 Key，本次会用现有配置启动；随时重新双击本程序再来填写。")
-		return nil
-	}
-
-	if geminiKey != "" {
-		cfg.Agents["gemini"] = config.AgentConfig{
-			Type:           "http",
-			Endpoint:       geminiChatEndpoint,
-			APIKey:         geminiKey,
-			Model:          "gemini-3.5-flash-lite",
-			Models:         []string{"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"},
-			MaxHistory:     15,
-			TimeoutSeconds: 300,
-		}
-	}
-	if zhipuKey != "" {
-		cfg.Agents["glm"] = config.AgentConfig{
-			Type:           "http",
-			Endpoint:       zhipuChatEndpoint,
-			APIKey:         zhipuKey,
-			Model:          "glm-4.5-flash",
-			Models:         []string{"glm-4.5-flash", "glm-4-flash-250414", "glm-4.1v-thinking-flash"},
-			MaxHistory:     15,
-			TimeoutSeconds: 300,
-		}
-	}
-
-	if !agentConfigured(cfg, cfg.DefaultAgent) {
-		switch {
-		case geminiKey != "":
-			cfg.DefaultAgent = "gemini"
-		case zhipuKey != "":
-			cfg.DefaultAgent = "glm"
-		}
-	}
-
-	if err := config.Save(cfg); err != nil {
-		return err
-	}
-	path, _ := config.ConfigPath()
-	fmt.Printf("\n已写入 %s\n", path)
-	if geminiKey != "" {
-		fmt.Println("  gemini：已保存（/agent gemini 切换）")
-	}
-	if zhipuKey != "" {
-		fmt.Println("  glm：已保存（/agent glm 切换，生图生视频同用这把 Key）")
+	if hasChatAgent(cfg) {
+		fmt.Println("配置文件含本地 ACP/CLI 助手定义（未验证程序是否可用）。")
 	}
 	fmt.Println()
-	return nil
-}
-
-func agentConfigured(cfg *config.Config, name string) bool {
-	if name == "" {
-		return false
-	}
-	_, ok := cfg.Agents[name]
-	return ok
-}
-
-func promptLine(reader *bufio.Reader, label string) string {
-	fmt.Print(label)
-	line, err := reader.ReadString('\n')
-	if err != nil && line == "" {
-		return ""
-	}
-	return sanitizeKey(line)
-}
-
-func sanitizeKey(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, "\"'")
-	return strings.TrimSpace(s)
 }

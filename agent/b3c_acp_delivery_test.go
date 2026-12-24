@@ -89,8 +89,8 @@ func TestB3C2TurnPanicDeliversErrorEvent(t *testing.T) {
 // 摘线口径：删掉 readLoop defer 里的 pending 投递循环 ⇒ 本用例读不到响应，红。
 func TestB3C3ReadLoopExitFailsAllPendingRPCs(t *testing.T) {
 	ag := NewACPAgent(ACPAgentConfig{Command: "/usr/local/bin/codex"})
-	ag.waitOnce.Do(func() {})                            // 让 defer 不碰 nil cmd
-	ag.scanner = bufio.NewScanner(strings.NewReader("")) // 立即 EOF ⇒ 走 defer
+	run := &acpProcess{ctx: context.Background(), scanner: bufio.NewScanner(strings.NewReader("")), done: make(chan struct{})}
+	ag.run = run // 本地空 reader，无真实子进程
 
 	chans := make([]chan *rpcResponse, 3)
 	ag.pendingMu.Lock()
@@ -100,7 +100,7 @@ func TestB3C3ReadLoopExitFailsAllPendingRPCs(t *testing.T) {
 	}
 	ag.pendingMu.Unlock()
 
-	ag.readLoop()
+	ag.readLoop(run)
 
 	for i, ch := range chans {
 		select {

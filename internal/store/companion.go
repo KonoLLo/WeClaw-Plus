@@ -890,6 +890,50 @@ func (d *DB) SetReflectionState(accountID int64, userID, kind, period, status st
 	return err
 }
 
+// CompleteReflection commits the final result and consumption of the exact
+// pending highlights in one transaction. A failure rolls both changes back.
+func (d *DB) CompleteReflection(accountID int64, userID, kind, period string, highlightIDs []int64) error {
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var status string
+	err = tx.QueryRow(`SELECT status FROM reflection_state WHERE account_id=? AND user_id=? AND kind=? AND period_key=?`, accountID, userID, kind, period).Scan(&status)
+	if err == nil && status == "done" {
+		// A stale/repeated completion must not consume new highlights.
+		return nil
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if len(highlightIDs) > 0 {
+		args := make([]any, 0, len(highlightIDs)+2)
+		args = append(args, accountID, userID)
+		for _, id := range highlightIDs {
+			args = append(args, id)
+		}
+		result, err := tx.Exec(`UPDATE signal_highlights SET consumed=1 WHERE consumed=0 AND account_id=? AND user_id=? AND id IN (`+placeholders(len(highlightIDs))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != int64(len(highlightIDs)) {
+			return fmt.Errorf("待复盘记录已变化，拒绝提交终态")
+		}
+	}
+	_, err = tx.Exec(`INSERT INTO reflection_state(account_id,user_id,kind,period_key,status,attempts,next_retry_at,last_error,updated_at)
+		VALUES(?,?,?,?,'done',0,0,'',?) ON CONFLICT(account_id,user_id,kind,period_key) DO UPDATE SET
+		status='done',attempts=0,next_retry_at=0,last_error='',updated_at=excluded.updated_at`, accountID, userID, kind, period, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type RelationState struct {
 	Stage           string
 	Exp             int

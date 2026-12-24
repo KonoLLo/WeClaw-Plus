@@ -31,8 +31,14 @@ func TestTaskDeliveryClaimIsExclusive(t *testing.T) {
 	if _, err := db.SQL().Exec(`UPDATE tasks SET updated_at=? WHERE id='delivery'`, time.Now().Add(-3*time.Minute).Unix()); err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := db.ClaimTaskDelivery(userID, "delivery"); err != nil || ok {
+		t.Fatalf("stale timestamp alone must not reclaim an active delivery: %v %v", ok, err)
+	}
+	if n, err := db.RecoverInterruptedTaskDeliveries(); err != nil || n != 1 {
+		t.Fatalf("startup recovery=%d err=%v", n, err)
+	}
 	if ok, err := db.ClaimTaskDelivery(userID, "delivery"); err != nil || !ok {
-		t.Fatalf("stale claim=%v err=%v", ok, err)
+		t.Fatalf("recovered claim=%v err=%v", ok, err)
 	}
 }
 

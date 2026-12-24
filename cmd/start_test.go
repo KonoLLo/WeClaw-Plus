@@ -164,9 +164,12 @@ func TestInstallScriptDoesNotCarryASecondUnitTemplate(t *testing.T) {
 	if !strings.Contains(text, "取不到服务单元模板") {
 		t.Fatal("install.sh 缺「取不到模板」的显式回执")
 	}
-	// weclaw status 的输出被本脚本按 "is running" 解析，这条针锁住那个契约不被改名。
-	if !strings.Contains(text, `grep -q "is running"`) {
-		t.Fatal("install.sh 不再解析 weclaw status 的 is running——改 status 输出前必须同步这里")
+	// 安装只写单元，不停止已有进程，也不自动启动/启用。
+	if strings.Contains(text, `"$DEST" stop`) || strings.Contains(text, `&& $SYSRUN systemctl enable --now`) {
+		t.Fatal("install.sh 仍会自动改变正在运行的服务")
+	}
+	if !strings.Contains(text, `TEMPLATE_REF="${TEMPLATE_REF:-$VERSION}"`) {
+		t.Fatal("服务单元模板未默认绑定所选发行版")
 	}
 	// CRLF 的 shell 脚本在 Linux 上直接被 sh 读成非法选项（.gitattributes 已钉 eol=lf）。
 	if strings.Contains(text, "\r") {

@@ -36,13 +36,10 @@ func TestP125ReminderExhaustionNotifiesAndRemovesOneShot(t *testing.T) {
 		t.Fatal(err)
 	}
 	client, probe := newOutboundClient(t)
-	ag := &stubReminderAgent{err: errors.New("offline")}
-	s := NewCronScheduler(store, nil, "", func(string) agent.Agent { return ag })
-	s.SetRouteResolver(func(string) (*ilink.Client, func(string) agent.Agent, bool) {
-		return client, func(string) agent.Agent { return ag }, true
-	})
-
-	s.executeJob(context.Background(), job)
+	s := NewCronScheduler(store, nil, "", nil)
+	// Model failures now fall back to the original reminder instead of
+	// exhausting retries. Exercise the actual exhausted-retry handler.
+	s.retryExecution(context.Background(), job, client, job.UserID, "fixture terminal failure")
 
 	texts := probe.snapshot()
 	if len(texts) != 1 {
@@ -118,11 +115,7 @@ func TestP125FailureNoticeHidesRawErrorButLogsJobID(t *testing.T) {
 	}
 	client, probe := newOutboundClient(t)
 	raw := `Post "https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent": 429 Too Many Requests bot=bdf0c1740e0c@im.bot`
-	ag := &stubReminderAgent{err: errors.New(raw)}
-	s := NewCronScheduler(store, nil, "", func(string) agent.Agent { return ag })
-	s.SetRouteResolver(func(string) (*ilink.Client, func(string) agent.Agent, bool) {
-		return client, func(string) agent.Agent { return ag }, true
-	})
+	s := NewCronScheduler(store, nil, "", nil)
 
 	var logs bytes.Buffer
 	oldOut, oldFlags := log.Writer(), log.Flags()
@@ -133,7 +126,7 @@ func TestP125FailureNoticeHidesRawErrorButLogsJobID(t *testing.T) {
 		log.SetFlags(oldFlags)
 	}()
 
-	s.executeJob(context.Background(), job)
+	s.retryExecution(context.Background(), job, client, job.UserID, raw)
 
 	texts := probe.snapshot()
 	if len(texts) != 1 {
@@ -167,5 +160,27 @@ func TestP125FailureNoticeHidesRawErrorButLogsJobID(t *testing.T) {
 	}
 	if !strings.Contains(lg, raw) {
 		t.Fatalf("原始 reason 没有进日志：%q", lg)
+	}
+}
+
+func TestP125ExhaustedOldModelRetriesStillDeliverOriginalReminder(t *testing.T) {
+	setupNotificationQueueTest(t)
+	store := NewCronStore(filepath.Join(t.TempDir(), "jobs.json"))
+	job := exhaustedReminderJob("rm129", "喝水")
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	client, probe := newOutboundClient(t)
+	ag := &stubReminderAgent{err: errors.New("fixture offline")}
+	s := NewCronScheduler(store, nil, "", nil)
+	s.SetRouteResolver(func(string) (*ilink.Client, func(string) agent.Agent, bool) {
+		return client, func(string) agent.Agent { return ag }, true
+	})
+	s.executeJob(context.Background(), job)
+	if got := probe.snapshot(); len(got) != 1 || got[0] != "喝水" {
+		t.Fatalf("expected original reminder, not failure notice: %q", got)
+	}
+	if _, ok := store.Get(job.ID); ok {
+		t.Fatal("completed one-shot reminder was not removed")
 	}
 }
