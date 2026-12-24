@@ -683,6 +683,8 @@ weclaw send --to "wxid_xxx@im.wechat" --text "你好"
 | `inbound.debounce_ms` / `attachment_debounce_ms` / `max_batch` | `800` / `5000` / `8` | 普通文字合并窗口、图片等待补充文字窗口、最大批量；图片+文字合并后按普通窗口收口 |
 | `channel.bot_agent` | `WeClaw/2.4.4` | 渠道身份，ASCII，≤256 字节 |
 
+入站恢复：普通待处理消息在重启后继续排队；状态文件写入失败时不会派发未落盘的批次。对于已交给处理器、但在中断时结果未知的消息，为防止重复执行，不自动重放；尚未交给处理器的剩余消息在能够确认状态时重新入队。该机制不是端到端恰好一次投递承诺。
+
 环境变量：`WECLAW_DEFAULT_AGENT`、`WECLAW_API_ADDR`、`WECLAW_SAVE_DIR`、`WECLAW_GITHUB_TOKEN`、`TAVILY_API_KEY`、`BRAVE_API_KEY`、`SEARXNG_URL`、`SEARXNG_AUTH`、`ZHIPU_API_KEY`。
 
 ## API Key 申请
