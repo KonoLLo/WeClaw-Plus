@@ -231,7 +231,7 @@ func TestResendJobCountsOutbound(t *testing.T) {
 		t.Fatalf("SetDelivery: %v", err)
 	}
 
-	h.resendJob(context.Background(), client, msg, taskID, "cid")
+	h.resendJob(context.Background(), client, msg, taskID, "cid", true)
 	assertOutboundCounter(t, h, db, "text", 1)
 }
 
@@ -434,7 +434,7 @@ func TestNilDeliveryCounterLeavesTrace(t *testing.T) {
 		log.SetFlags(oldFlags)
 	}()
 	if err := deliverTaskResultPayload(context.Background(), nil, client, "user", "ctx", "cid", "user", "",
-		taskDeliveryResult{Text: "回复"}, nil); err != nil {
+		taskDeliveryResult{Text: "回复"}, nil, false); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
 	if !strings.Contains(buf.String(), "outbound counter callback is nil") {
@@ -453,7 +453,7 @@ func TestDeliverTaskResultPayloadCountsText(t *testing.T) {
 	var kinds []string
 	count := func(kind string) { kinds = append(kinds, kind) }
 	if err := deliverTaskResultPayload(context.Background(), nil, client, "user", "ctx", "client", "user", "",
-		taskDeliveryResult{Text: "普通聊天回复"}, count); err != nil {
+		taskDeliveryResult{Text: "普通聊天回复"}, count, false); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
 	if len(kinds) != 1 || kinds[0] != "text" {
@@ -467,7 +467,7 @@ func TestDeliverTaskResultPayloadCountsText(t *testing.T) {
 	badClient := ilink.NewClient(&ilink.Credentials{BotToken: "token", ILinkBotID: "bot", BaseURL: failing.URL})
 	kinds = nil
 	if err := deliverTaskResultPayload(context.Background(), nil, badClient, "user", "ctx", "client", "user", "",
-		taskDeliveryResult{Text: "发不出去"}, count); err == nil {
+		taskDeliveryResult{Text: "发不出去"}, count, false); err == nil {
 		t.Fatal("发送失败却返回 nil")
 	}
 	if len(kinds) != 0 {

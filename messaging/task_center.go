@@ -59,6 +59,11 @@ func (t *TaskCenter) MarkInterrupted() {
 	if count > 0 {
 		log.Printf("[tasks] marked %d task(s) interrupted after restart", count)
 	}
+	if count, err := t.db.RecoverInterruptedTaskDeliveries(); err != nil {
+		log.Printf("[tasks] failed to recover interrupted deliveries: %v", err)
+	} else if count > 0 {
+		log.Printf("[tasks] recovered %d interrupted deliveries", count)
+	}
 	t.Cleanup()
 }
 
@@ -276,6 +281,13 @@ func (t *TaskCenter) ClaimRetry(userID, id string) (bool, error) {
 		return false, fmt.Errorf("任务中心未启用")
 	}
 	return t.db.ClaimTaskRetry(userID, id)
+}
+
+func (t *TaskCenter) StartDelivery(userID, id, payload string) (bool, error) {
+	if t == nil || t.db == nil {
+		return false, fmt.Errorf("任务中心未启用")
+	}
+	return t.db.StartTaskDelivery(userID, id, payload)
 }
 
 func (t *TaskCenter) ClaimDelivery(userID, id string) (bool, error) {

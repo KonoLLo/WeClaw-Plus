@@ -16,6 +16,9 @@ const (
 	taskDeliveryPending = "pending"
 	taskDeliverySent    = "sent"
 	taskDeliveryFailed  = "failed"
+	taskDeliverySending = "sending"
+	taskPartSent        = "sent"
+	taskPartUncertain   = "uncertain"
 )
 
 type taskDeliveryResult struct {
@@ -24,16 +27,47 @@ type taskDeliveryResult struct {
 	MediaPath   string   `json:"media_path,omitempty"`
 	Attachments []string `json:"attachments,omitempty"`
 	ImageURLs   []string `json:"image_urls,omitempty"`
+	// Indexed in the same order as deliverTaskResultParts. A nil ledger is
+	// a legacy record with no evidence about individual delivery outcomes.
+	PartStates []string `json:"delivery_parts"`
+}
+
+func (r taskDeliveryResult) partCount() int {
+	n := len(r.Attachments) + len(r.ImageURLs)
+	if r.MediaURL != "" || r.MediaPath != "" {
+		n++
+	}
+	if r.Text != "" {
+		n++
+	}
+	return n
+}
+
+func (r taskDeliveryResult) validateLedger() error {
+	if len(r.PartStates) != r.partCount() {
+		return fmt.Errorf("任务结果投递记录已损坏")
+	}
+	for _, state := range r.PartStates {
+		if state != "" && state != taskPartSent && state != taskPartUncertain {
+			return fmt.Errorf("任务结果投递记录已损坏")
+		}
+	}
+	return nil
 }
 
 func deliverTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult, count func(string)) error {
-	payload, _ := json.Marshal(result)
 	if center != nil && taskID != "" {
-		if err := center.SetDelivery(userID, taskID, taskDeliveryPending, string(payload), ""); err != nil {
+		result.PartStates = make([]string, result.partCount())
+		payload, _ := json.Marshal(result)
+		claimed, err := center.StartDelivery(userID, taskID, string(payload))
+		if err != nil {
 			return err
 		}
+		if !claimed {
+			return fmt.Errorf("任务结果已有投递记录，请查看任务状态")
+		}
 	}
-	return deliverTaskResultPayload(ctx, center, client, toUserID, contextToken, clientID, userID, taskID, result, count)
+	return deliverTaskResultPayload(ctx, center, client, toUserID, contextToken, clientID, userID, taskID, result, count, false)
 }
 
 // countDeliveryOutbound 是投递链唯一的计数入口。count=nil 不是"未启用"，
@@ -46,40 +80,96 @@ func countDeliveryOutbound(count func(string), kind string) {
 	count(kind)
 }
 
-func deliverTaskResultPayload(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult, count func(string)) error {
-	payload, _ := json.Marshal(result)
+// deliverTaskResultPayload saves each attempt before sending and records a
+// confirmed successful response before the next part. A transport or process
+// failure can leave an uncertain result; never infer non-delivery from it.
+func deliverTaskResultPayload(ctx context.Context, center *TaskCenter, client *ilink.Client, toUserID, contextToken, clientID, userID, taskID string, result taskDeliveryResult, count func(string), confirmed bool) error {
+	tracked := center != nil && taskID != ""
+	persist := func(status, message string) error {
+		payload, _ := json.Marshal(result)
+		return center.SetDelivery(userID, taskID, status, string(payload), message)
+	}
+	partIndex := 0
+	var persistErr error
+	runPart := func(send func() error) error {
+		if !tracked {
+			return send()
+		}
+		i := partIndex
+		partIndex++
+		if persistErr != nil {
+			return persistErr
+		}
+		switch result.PartStates[i] {
+		case taskPartSent:
+			return nil
+		case taskPartUncertain:
+			if !confirmed {
+				return fmt.Errorf("投递结果未确认；请先核对微信记录，确认未收到后再使用 /任务 resend <编号> confirm")
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		previous := result.PartStates[i]
+		result.PartStates[i] = taskPartUncertain
+		if err := persist(taskDeliverySending, ""); err != nil {
+			// No send was invoked, so the prior state remains accurate.
+			result.PartStates[i] = previous
+			persistErr = err
+			return err
+		}
+		if err := send(); err != nil {
+			return err
+		}
+		result.PartStates[i] = taskPartSent
+		if err := persist(taskDeliverySending, ""); err != nil {
+			persistErr = err
+			return err
+		}
+		return nil
+	}
+	if tracked {
+		if err := result.validateLedger(); err != nil {
+			return err
+		}
+	}
 	sendErr := deliverTaskResultParts(result,
 		func() error {
-			if err := SendTextReply(ctx, client, toUserID, sanitizeUserReply(result.Text), contextToken, clientID); err != nil {
-				return err
-			}
-			countDeliveryOutbound(count, "text")
-			return nil
+			return runPart(func() error {
+				if err := SendTextReply(ctx, client, toUserID, sanitizeUserReply(result.Text), contextToken, clientID); err != nil {
+					return err
+				}
+				countDeliveryOutbound(count, "text")
+				return nil
+			})
 		},
 		func(path string) error {
-			if err := SendMediaFromPath(ctx, client, toUserID, path, contextToken); err != nil {
-				return err
-			}
-			countDeliveryOutbound(count, outboundMediaKind(path))
-			return nil
+			return runPart(func() error {
+				if err := SendMediaFromPath(ctx, client, toUserID, path, contextToken); err != nil {
+					return err
+				}
+				countDeliveryOutbound(count, outboundMediaKind(path))
+				return nil
+			})
 		},
 		func(url string) error {
-			if err := SendMediaFromURL(ctx, client, toUserID, url, contextToken); err != nil {
-				return err
-			}
-			countDeliveryOutbound(count, outboundMediaKind(url))
-			return nil
+			return runPart(func() error {
+				if err := SendMediaFromURL(ctx, client, toUserID, url, contextToken); err != nil {
+					return err
+				}
+				countDeliveryOutbound(count, outboundMediaKind(url))
+				return nil
+			})
 		},
 	)
-	if center != nil && taskID != "" {
+	if tracked {
 		status, deliveryErr := taskDeliverySent, ""
 		if sendErr != nil {
 			status, deliveryErr = taskDeliveryFailed, sendErr.Error()
 		}
-		if err := center.SetDelivery(userID, taskID, status, string(payload), deliveryErr); err != nil {
-			// The message already went out; a failed status write must not leave
-			// the record in "sending", where it can be claimed and sent again.
-			log.Printf("[delivery] failed to record delivery status for task %s: %v", taskID, err)
+		if err := persist(status, deliveryErr); err != nil {
+			return errors.Join(sendErr, fmt.Errorf("保存任务投递状态失败：%w", err))
 		}
 	}
 	return sendErr
@@ -161,10 +251,36 @@ func (h *Handler) enqueueRetryOnSendFailure(botID, toUserID, stage string) {
 	}
 }
 
-func resendTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string, count func(string)) error {
-	var result taskDeliveryResult
-	if err := json.Unmarshal([]byte(task.Result), &result); err != nil {
-		return fmt.Errorf("任务结果已损坏，无法补发")
+func resendTaskResult(ctx context.Context, center *TaskCenter, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string, count func(string), confirmed bool) error {
+	// Refresh after claiming, not from a potentially stale list/detail read.
+	latest, ok, err := center.Get(task.UserID, task.ID)
+	if err != nil {
+		return err
 	}
-	return deliverTaskResultPayload(ctx, center, client, msg.FromUserID, msg.ContextToken, clientID, task.UserID, task.ID, result, count)
+	if !ok || latest.DeliveryStatus != taskDeliverySending {
+		return fmt.Errorf("任务投递记录已变化，请重新查看")
+	}
+	task = latest
+	fail := func(message string) error {
+		err := center.SetDelivery(task.UserID, task.ID, taskDeliveryFailed, task.Result, message)
+		return errors.Join(errors.New(message), err)
+	}
+	var result taskDeliveryResult
+	if err := json.Unmarshal([]byte(task.Result), &result); err != nil || result.partCount() == 0 {
+		return fail("任务结果已损坏或为空，无法补发")
+	}
+	if result.PartStates == nil {
+		if !confirmed {
+			return fail("旧任务没有逐项投递记录，可能重复；请先核对微信记录，确认未收到后再使用 /任务 resend <编号> confirm")
+		}
+		result.PartStates = make([]string, result.partCount())
+		// Prior legacy attempts are unknown, not known unsent.
+		for i := range result.PartStates {
+			result.PartStates[i] = taskPartUncertain
+		}
+	}
+	if err := result.validateLedger(); err != nil {
+		return fail(err.Error())
+	}
+	return deliverTaskResultPayload(ctx, center, client, msg.FromUserID, msg.ContextToken, clientID, task.UserID, task.ID, result, count, confirmed)
 }
