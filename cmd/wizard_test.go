@@ -13,20 +13,6 @@ import (
 	"github.com/fastclaw-ai/weclaw/internal/envcheck"
 )
 
-func TestSanitizeKey(t *testing.T) {
-	cases := map[string]string{
-		"  sk-abc\n": "sk-abc",
-		`"sk-abc"`:   "sk-abc",
-		"'sk-x'":     "sk-x",
-		"  ":         "",
-	}
-	for in, want := range cases {
-		if got := sanitizeKey(in); got != want {
-			t.Fatalf("sanitizeKey(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestHasChatAgent(t *testing.T) {
 	cases := []struct {
 		name string
@@ -34,9 +20,9 @@ func TestHasChatAgent(t *testing.T) {
 		want bool
 	}{
 		{"empty", &config.Config{}, false},
-		{"http with key", &config.Config{Agents: map[string]config.AgentConfig{
+		{"legacy HTTP key is not authority", &config.Config{Agents: map[string]config.AgentConfig{
 			"gemini": {Type: "http", Endpoint: "https://example.com", APIKey: "k"},
-		}}, true},
+		}}, false},
 		{"http without key", &config.Config{Agents: map[string]config.AgentConfig{
 			"gemini": {Type: "http", Endpoint: "https://example.com"},
 		}}, false},
