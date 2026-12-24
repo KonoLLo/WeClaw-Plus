@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -67,11 +68,24 @@ func SplitDatabase(opts SplitOptions) (*SplitReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Candidate classified history has not yet joined the verified split
+	// inventory. Refuse even an empty or incomplete reserved structure
+	// before OpenSplit can create destinations or establish checkpoints.
+	if err := preflightClassifiedSplit(layout); err != nil {
+		return nil, err
+	}
 	d, err := OpenSplit(layout.Core, layout.Memory, layout.Logs)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
+	// Recheck the actual opened connections before any copy or purge. Split
+	// remains a maintenance operation; callers must keep the service stopped.
+	for _, conn := range []*sql.DB{d.db, d.memDB(), d.logsDB()} {
+		if err := rejectClassifiedSplitObjects(conn); err != nil {
+			return nil, err
+		}
+	}
 
 	// 源数据直接用核心库的读写连接读取：WAL 模式下另开的只读连接可能只看到
 	// 主文件、看不到尚未 checkpoint 的帧，导致"复制成功但校验为 0 行"。
@@ -181,6 +195,52 @@ func SplitDatabase(opts SplitOptions) (*SplitReport, error) {
 		report.Purged = true
 	}
 	return report, nil
+}
+
+// errClassifiedSplitUnsupported protects the as-yet unintegrated
+// classified history namespace from an incomplete table-inventory migration.
+var errClassifiedSplitUnsupported = errors.New("拆库不支持当前分类会话结构；请保留数据库并等待兼容迁移方案")
+
+func rejectClassifiedSplitObjects(conn *sql.DB) error {
+	var count int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM sqlite_master
+		WHERE instr(lower(name),'classified_chat_')=1`).Scan(&count); err != nil {
+		return fmt.Errorf("检查拆库数据域兼容性失败：%w", err)
+	}
+	if count != 0 {
+		return errClassifiedSplitUnsupported
+	}
+	return nil
+}
+
+func preflightClassifiedSplit(layout Layout) error {
+	for _, path := range []string{layout.Core, layout.Memory, layout.Logs} {
+		info, err := os.Stat(path)
+		if os.IsNotExist(err) && path != layout.Core {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("检查拆库成员失败：%w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("拆库成员必须是普通数据库文件")
+		}
+		// OpenReadOnly skips schema migration. Inspect metadata only; never
+		// initialize a missing target or read session contents here.
+		db, err := OpenReadOnly(path)
+		if err != nil {
+			return err
+		}
+		checkErr := rejectClassifiedSplitObjects(db.SQL())
+		closeErr := db.Close()
+		if checkErr != nil {
+			return checkErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
 }
 
 func ensureSplitState(core *sql.DB) (*sql.DB, error) {
