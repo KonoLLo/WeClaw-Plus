@@ -292,9 +292,9 @@ Office 修改结果、导出文件、Vibe ZIP/步骤产物和 shell 产出物会
 
 ### Agent 接入
 
-ACP（长驻进程、最快）优先于 CLI（每条起新进程）；HTTP 为 OpenAI 兼容 Chat Completions 接口。`command`、`args`、`cwd`、`env`、`model`、`system_prompt` 均在 `~/.weclaw/config.json` 配置。
+ACP 通过子进程连接助手，CLI 通常每轮启动进程；HTTP 为 OpenAI 兼容 Chat Completions 接口。ACP 的子进程仍绑定原始服务或请求上下文：取消、退出及初始化失败会停止并回收当前进程，进程退出后的会话编号不再复用。下一次显式请求才可重新初始化，不会自动续跑已中断的任务。`command`、`args`、`cwd`、`env`、`model`、`system_prompt` 均在 `~/.weclaw/config.json` 配置。
 
-ACP 不会自动批准工具权限请求：需要提权的操作默认拒绝，因此复杂 shell 任务应通过受控 `server_shell` 或 Vibe 工作流执行。Codex 使用按需审批和工作区写入沙箱，不再启用完全访问。
+ACP 不会自动批准工具权限请求：授权不足的操作默认拒绝，不绕过权限限制。Codex 使用按需审批和工作区写入沙箱，不再启用完全访问。
 
 ### 上下文与模型网关
 
