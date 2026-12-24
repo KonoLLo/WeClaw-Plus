@@ -367,27 +367,6 @@ func (t *TaskCenter) Resolve(userID, id string) (store.Task, bool, error) {
 	return *matched, true, nil
 }
 
-func taskStatusLabel(status string) string {
-	switch status {
-	case taskStatusQueued:
-		return "排队中"
-	case taskStatusRunning:
-		return "运行中"
-	case taskStatusSucceeded:
-		return "已完成"
-	case taskStatusFailed:
-		return "失败"
-	case taskStatusCanceled:
-		return "已停止"
-	case taskStatusInterrupted:
-		return "已中断"
-	case "retrying":
-		return "重试中"
-	default:
-		return status
-	}
-}
-
 func shortTaskID(id string) string {
 	if len(id) <= 8 {
 		return id

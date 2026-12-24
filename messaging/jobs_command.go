@@ -11,6 +11,7 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/fastclaw-ai/weclaw/internal/store"
+	"github.com/fastclaw-ai/weclaw/internal/workview"
 )
 
 func (h *Handler) handleJobsCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
@@ -58,6 +59,11 @@ func (h *Handler) handleJobsCommand(ctx context.Context, client *ilink.Client, m
 	return true
 }
 
+// jobStatusView projects only existing status metadata into the pure Work view.
+func jobStatusView(task store.Task) workview.StatusView {
+	return workview.TaskStatus(task.Status, task.DeliveryStatus)
+}
+
 func (h *Handler) sendJobsList(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, clientID string) {
 	userID := h.dataUser(msg.FromUserID)
 	tasks, err := h.taskCenter.List(userID, 20)
@@ -71,16 +77,12 @@ func (h *Handler) sendJobsList(ctx context.Context, client *ilink.Client, msg il
 	}
 	lines := []string{"后台任务："}
 	for _, task := range tasks {
-		line := fmt.Sprintf("%s · %s · %s", shortTaskID(task.ID), task.Label, taskStatusLabel(task.Status))
+		status := jobStatusView(task)
+		line := fmt.Sprintf("%s · %s · %s", shortTaskID(task.ID), task.Label, status.Execution)
 		if task.Status == taskStatusRunning || task.Status == taskStatusQueued {
 			line += fmt.Sprintf(" · %s", time.Since(task.CreatedAt).Round(time.Second))
 		}
-		switch task.DeliveryStatus {
-		case taskDeliveryFailed:
-			line += " · 回复投递未全部确认"
-		case taskDeliverySending:
-			line += " · 回复投递中"
-		}
+		line += " · 回复投递：" + status.Delivery
 		lines = append(lines, line)
 	}
 	lines = append(lines, "查看详情：/任务 <编号>", "补发结果：/任务 resend <编号>", "安全重试：/任务 retry <编号>", "停止任务：/任务 stop <编号>")
@@ -88,11 +90,13 @@ func (h *Handler) sendJobsList(ctx context.Context, client *ilink.Client, msg il
 }
 
 func (h *Handler) sendJobDetail(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, task store.Task, clientID string) {
+	status := jobStatusView(task)
 	lines := []string{
 		"任务：" + task.Label,
 		"编号：" + shortTaskID(task.ID),
 		"类型：" + task.Kind,
-		"状态：" + taskStatusLabel(task.Status),
+		"执行状态：" + status.Execution,
+		"结果验证：" + status.Verification,
 		"创建时间：" + task.CreatedAt.Format("01-02 15:04:05"),
 	}
 	if task.FinishedAt != nil {
@@ -102,10 +106,9 @@ func (h *Handler) sendJobDetail(ctx context.Context, client *ilink.Client, msg i
 		lines = append(lines, "错误："+task.Error)
 	}
 	if task.DeliveryStatus == taskDeliveryFailed {
-		lines = append(lines, "回复投递：未全部确认（"+task.DeliveryError+"）", "可用 /任务 resend "+shortTaskID(task.ID)+" 补发未尝试的结果；已确认发送的内容不会重发")
-	}
-	if task.DeliveryStatus == taskDeliverySending {
-		lines = append(lines, "回复投递：进行中或状态等待恢复")
+		lines = append(lines, "回复投递："+status.Delivery+"（"+task.DeliveryError+"）", "可用 /任务 resend "+shortTaskID(task.ID)+" 补发未尝试的结果；已确认发送的内容不会重发")
+	} else {
+		lines = append(lines, "回复投递："+status.Delivery)
 	}
 	if task.Retryable {
 		lines = append(lines, "可用 /任务 retry "+shortTaskID(task.ID)+" 安全重试")

@@ -1,7 +1,7 @@
 name: Windows atomicfile tests
 on:
   push:
-    branches: ['dot/m1-atomic-file', 'dot/m1-integration']
+    branches: ['dot/m1-atomic-file', 'dot/m1-integration', 'dot/m2-integration']
   pull_request:
     branches: [main]
     paths:
