@@ -1,6 +1,6 @@
 # WeClaw·Plus
 
-把微信消息接入 AI Agent 的个人增强版桥接服务：搜索、文件、记忆、定时任务、多账号、服务器运维和自动化项目都能在微信里完成。
+把微信消息接入 AI Agent 的个人增强版：搜索、文件、记忆、定时任务、多账号、服务器运维和自动化项目都能在微信里完成。
 
 [![License](https://img.shields.io/github/license/KonoLLo/WeClaw-Plus)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/KonoLLo/WeClaw-Plus)](https://github.com/KonoLLo/WeClaw-Plus/releases)
