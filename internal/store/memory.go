@@ -212,9 +212,26 @@ func (d *DB) MigrateMemoryJSON(path string) (bool, error) {
 	if len(data) == 0 {
 		return false, nil
 	}
-	if migrated, ok, err := d.GetMeta("memory_json_migrated"); err != nil {
-		return false, err
-	} else if ok && migrated == "1" {
+	// A completion marker from a pre-split single-file installation
+	// remains authoritative: re-importing could resurrect forgotten data.
+	if d.memDB() != d.db {
+		if migrated, ok, err := d.GetMeta("memory_json_migrated"); err != nil {
+			return false, err
+		} else if ok && migrated == "1" {
+			return false, nil
+		}
+	}
+	// Read the marker from the same target and transaction that will write
+	// the migrated entries. In split mode GetMeta alone reads only core.db.
+	tx, err := d.memDB().Begin()
+	if err != nil {
+		return false, fmt.Errorf("开始记忆迁移失败：%w", err)
+	}
+	defer tx.Rollback()
+	var migrated string
+	if err := tx.QueryRow(`SELECT value FROM schema_meta WHERE key='memory_json_migrated'`).Scan(&migrated); err != nil && err != sql.ErrNoRows {
+		return false, fmt.Errorf("读取记忆迁移状态失败：%w", err)
+	} else if migrated == "1" {
 		return false, nil
 	}
 	var legacy legacyMemoryFile
@@ -225,12 +242,9 @@ func (d *DB) MigrateMemoryJSON(path string) (bool, error) {
 	if err := os.WriteFile(backup, data, 0o600); err != nil {
 		return false, fmt.Errorf("备份旧记忆文件失败：%w", err)
 	}
-	tx, err := d.memDB().Begin()
-	if err != nil {
-		return false, fmt.Errorf("开始记忆迁移失败：%w", err)
-	}
-	defer tx.Rollback()
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO memory_entries(account_id, id, user_id, text, source, category, created_at, updated_at)
+	// Never replace an existing record with a stale legacy JSON row.
+	// A conflict aborts this transaction and leaves both copies intact.
+	stmt, err := tx.Prepare(`INSERT INTO memory_entries(account_id, id, user_id, text, source, category, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return false, fmt.Errorf("准备记忆迁移失败：%w", err)
@@ -244,7 +258,7 @@ func (d *DB) MigrateMemoryJSON(path string) (bool, error) {
 				updatedAt = unixTime(*entry.UpdatedAt)
 			}
 			if _, err := stmt.Exec(1, entry.ID, userID, entry.Text, entry.Source, entry.Category, unixTime(entry.CreatedAt), updatedAt); err != nil {
-				return false, fmt.Errorf("迁移用户记忆失败：%w", err)
+				return false, fmt.Errorf("迁移用户记忆失败（已拒绝覆盖现有记录，原文件和备份保留）：%w", err)
 			}
 		}
 	}
