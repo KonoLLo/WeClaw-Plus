@@ -2,11 +2,10 @@ package messaging
 
 import (
 	"context"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/fastclaw-ai/weclaw/internal/companion"
 )
 
 func (h *Handler) handleRoleStatusCommand(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, trimmed, clientID string) bool {
@@ -17,43 +16,33 @@ func (h *Handler) handleRoleStatusCommand(ctx context.Context, client *ilink.Cli
 	return true
 }
 
+// buildRoleStatus remains the adapter for the existing sources. The Life
+// snapshot path can advance simulation state; this extraction changes only
+// the view, not that existing behavior. The formatter itself is pure.
 func (h *Handler) buildRoleStatus(userID string) string {
-	if !h.oxyzSettings().Enabled {
-		return "角色状态未启用。"
+	status := companion.RoleStatus{Enabled: h.oxyzSettings().Enabled}
+	if !status.Enabled {
+		return companion.FormatRoleStatus(status)
 	}
 	accountID := h.AccountID()
-	now := time.Now()
-	lines := make([]string, 0, 3)
-	if line := strings.TrimSpace(strings.TrimPrefix(h.lifeSnapshotLine(accountID, userID, now), "Z:")); line != "" {
-		lines = append(lines, "现在："+line)
-	}
+	status.LifeSnapshot = h.lifeSnapshotLine(accountID, userID, time.Now())
 	if h.usage != nil {
-		if state, ok, err := h.usage.GetYState(accountID, userID); err == nil && ok {
-			lines = append(lines, fmt.Sprintf("心情：%s；体力：%d", roleValenceLabel(state.Valence), state.Energy))
+		state, ok, err := h.usage.GetYState(accountID, userID)
+		if err != nil {
+			status.Partial = true
+		} else if ok {
+			status.Mood = &companion.MoodStatus{Valence: state.Valence, Energy: state.Energy}
 		}
 	}
 	if h.relation != nil && h.relation.db != nil {
-		if state, ok, err := h.relation.db.GetRelationState(accountID, userID); err == nil {
-			if !ok {
-				lines = append(lines, "关系：陌生，刚认识")
-			} else {
-				lines = append(lines, fmt.Sprintf("关系：%s，已认识 %d 天", state.Stage, state.ActiveDays))
-			}
+		state, ok, err := h.relation.db.GetRelationState(accountID, userID)
+		if err != nil {
+			status.Partial = true
+		} else if ok {
+			status.Relation = &companion.RelationStatus{Stage: state.Stage, ActiveDays: state.ActiveDays}
+		} else {
+			status.RelationMissing = true
 		}
 	}
-	if len(lines) == 0 {
-		lines = append(lines, "她现在没有特别的状态，正在安静地等你。")
-	}
-	return strings.Join(lines, "\n")
-}
-
-func roleValenceLabel(v float64) string {
-	switch {
-	case v >= 0.3:
-		return "心情不错"
-	case v <= -0.3:
-		return "有点低落"
-	default:
-		return "比较平静"
-	}
+	return companion.FormatRoleStatus(status)
 }
