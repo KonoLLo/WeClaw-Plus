@@ -37,6 +37,12 @@ var splitMemoryTables = []string{
 	"agent_origin", "agent_origin_history", "y_psyche_state", "z_world_state",
 	"z_event_pool", "inner_monologue", "memory_traits",
 	"y_impulse_state", "signal_highlights",
+	// OXYZ and life state are read and written through memDB too. Keep
+	// their full history and pending work together with the companion data.
+	"oxyz_proactive_state", "oxyz_job_state",
+	"life_profile", "life_schedule", "life_state",
+	"life_social_ties", "life_social_events", "life_private_facts",
+	"life_wallet", "life_jobs", "life_transactions", "life_ledger_deadletter",
 }
 
 var splitLogsTables = []string{
@@ -87,6 +93,20 @@ func SplitDatabase(opts SplitOptions) (*SplitReport, error) {
 	targets := []target{
 		{splitMemoryTables, d.memDB()},
 		{splitLogsTables, d.logsDB()},
+	}
+	// A previous split deployment may already have written newer companion
+	// state to a newly tracked target table. With no migration checkpoint,
+	// replacing its rows would silently overwrite independent state. Check
+	// all tables before copying any rows and leave both copies for review.
+	for _, tgt := range targets {
+		for _, table := range tgt.tables {
+			if !tableExists(src, table) {
+				continue
+			}
+			if err := checkUntrackedSplitTarget(src, tgt.db, state, table); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for _, tgt := range targets {
 		for _, table := range tgt.tables {
@@ -173,6 +193,33 @@ func ensureSplitState(core *sql.DB) (*sql.DB, error) {
 		return nil, fmt.Errorf("初始化拆库进度表失败：%w", err)
 	}
 	return core, nil
+}
+
+// checkUntrackedSplitTarget protects existing independent data in both layouts.
+// Tracked migrations still resume through the existing watermark.
+func checkUntrackedSplitTarget(src, dst, state *sql.DB, table string) error {
+	var checkpoint int
+	err := state.QueryRow(`SELECT 1 FROM split_migration_state WHERE table_name=?`, table).Scan(&checkpoint)
+	if err == nil {
+		return nil
+	}
+	if err != sql.ErrNoRows {
+		return fmt.Errorf("读取 %s 拆库进度失败：%w", table, err)
+	}
+	var sourceRows, targetRows int64
+	if err := src.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s`, table)).Scan(&sourceRows); err != nil {
+		return fmt.Errorf("检查 %s 源数据失败：%w", table, err)
+	}
+	if sourceRows == 0 {
+		return nil
+	}
+	if err := dst.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s`, table)).Scan(&targetRows); err != nil {
+		return fmt.Errorf("检查 %s 目标数据失败：%w", table, err)
+	}
+	if targetRows > 0 {
+		return fmt.Errorf("拆库冲突：%s 源 %d 行、目标 %d 行，且无迁移进度记录；已拒绝覆盖，请保留两份数据并核对后处理", table, sourceRows, targetRows)
+	}
+	return nil
 }
 
 func tableExists(db *sql.DB, table string) bool {
