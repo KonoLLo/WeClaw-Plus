@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -30,7 +30,8 @@ jobs:
 
   build:
     needs: test
-    if: github.event_name == 'push'
+    # Dot review branches run CI but never build or publish prereleases.
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/dot/')
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -80,6 +81,9 @@ jobs:
 
   publish:
     needs: build
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/dot/')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
