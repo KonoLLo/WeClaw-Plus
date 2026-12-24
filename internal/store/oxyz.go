@@ -685,15 +685,16 @@ type ProactiveState struct {
 	Count      int
 	MuteReason string
 	MuteAt     time.Time
+	MutedUntil time.Time // legacy persisted quiet interval
 }
 
 func (d *DB) GetProactiveState(accountID int64, userID string) (ProactiveState, bool, error) {
 	var state ProactiveState
 	var sent int64
-	var muteAt int64
-	err := d.memDB().QueryRow(`SELECT last_sent_at, day, day_cap, day_count, mute_reason, mute_at
+	var muteAt, mutedUntil int64
+	err := d.memDB().QueryRow(`SELECT last_sent_at, day, day_cap, day_count, mute_reason, mute_at, muted_until
 		FROM oxyz_proactive_state WHERE account_id=? AND user_id=?`, accountID, userID).
-		Scan(&sent, &state.Day, &state.Cap, &state.Count, &state.MuteReason, &muteAt)
+		Scan(&sent, &state.Day, &state.Cap, &state.Count, &state.MuteReason, &muteAt, &mutedUntil)
 	if err == sql.ErrNoRows {
 		return ProactiveState{}, false, nil
 	}
@@ -702,6 +703,7 @@ func (d *DB) GetProactiveState(accountID int64, userID string) (ProactiveState, 
 	}
 	state.LastSent = fromUnix(sent)
 	state.MuteAt = fromUnix(muteAt)
+	state.MutedUntil = fromUnix(mutedUntil)
 	return state, true, nil
 }
 
@@ -714,6 +716,44 @@ func (d *DB) SaveProactiveState(accountID int64, userID string, state ProactiveS
 		accountID, userID, unixTime(state.LastSent), state.Day, state.Cap, state.Count,
 		state.MuteReason, unixTime(state.MuteAt))
 	return err
+}
+
+// SetProactiveBoundary updates only user preferences, never the send budget.
+func (d *DB) SetProactiveBoundary(accountID int64, userID, reason, day string, at time.Time, cap int) error {
+	if reason == "" {
+		_, err := d.memDB().Exec(`UPDATE oxyz_proactive_state SET mute_reason='', mute_at=0, muted_until=0 WHERE account_id=? AND user_id=?`, accountID, userID)
+		return err
+	}
+	_, err := d.memDB().Exec(`INSERT INTO oxyz_proactive_state(account_id,user_id,day,day_cap,mute_reason,mute_at)
+		VALUES(?,?,?,?,?,?) ON CONFLICT(account_id,user_id) DO UPDATE SET
+		mute_reason=excluded.mute_reason,mute_at=excluded.mute_at`, accountID, userID, day, cap, reason, unixTime(at))
+	return err
+}
+
+// ReserveProactiveAttempt accounts for the attempt before an unsolicited
+// send. The historical last_sent_at column is a conservative cooldown marker;
+// actual acknowledged sends are accounted for separately. Never overwrite
+// mute columns or claim an attempt while any explicit boundary is active.
+func (d *DB) ReserveProactiveAttempt(accountID int64, userID, day string, now time.Time, defaultCap int, minInterval time.Duration) (bool, error) {
+	if defaultCap <= 0 {
+		return false, nil
+	}
+	result, err := d.memDB().Exec(`INSERT INTO oxyz_proactive_state(account_id,user_id,last_sent_at,day,day_cap,day_count)
+		VALUES(?,?,?,?,?,1) ON CONFLICT(account_id,user_id) DO UPDATE SET
+		last_sent_at=excluded.last_sent_at,
+		day_count=CASE WHEN oxyz_proactive_state.day=excluded.day THEN oxyz_proactive_state.day_count+1 ELSE 1 END,
+		day_cap=CASE WHEN oxyz_proactive_state.day=excluded.day THEN oxyz_proactive_state.day_cap ELSE excluded.day_cap END,
+		day=excluded.day
+		WHERE oxyz_proactive_state.mute_reason='' AND oxyz_proactive_state.mute_at=0
+		AND oxyz_proactive_state.muted_until<=?
+		AND oxyz_proactive_state.last_sent_at<=?
+		AND (oxyz_proactive_state.day<>excluded.day OR oxyz_proactive_state.day_count<oxyz_proactive_state.day_cap)`,
+		accountID, userID, unixTime(now), day, defaultCap, unixTime(now), unixTime(now.Add(-minInterval)))
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	return rows == 1, err
 }
 
 type OpenEventChain struct {

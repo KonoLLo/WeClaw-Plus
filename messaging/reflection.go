@@ -99,7 +99,11 @@ func (m *ReflectionManager) tickAt(now time.Time) {
 		return
 	}
 	today := now.Format("2006-01-02")
-	disabled, _ := m.db.DisabledAccountIDs()
+	disabled, err := m.db.DisabledAccountIDs()
+	if err != nil {
+		log.Printf("[reflection] account status unavailable; skipping round: %v", err)
+		return
+	}
 	for _, user := range users {
 		if disabled[user.AccountID] {
 			_ = m.db.IncrAccountCounter(today, user.AccountID, "background.disabled_skip", 1)
@@ -196,6 +200,13 @@ func (m *ReflectionManager) runDue(user store.ArchiveUser, window reflectionWind
 		if !state.NextRetryAt.IsZero() && now.Before(state.NextRetryAt) {
 			return
 		}
+	} else {
+		// Preserve a durable pending window before invoking the model. A
+		// restart or failed final write must not silently lose yesterday's work.
+		if err := m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "pending", 0, time.Time{}, ""); err != nil {
+			log.Printf("[reflection] could not save pending window; no model call: %v", err)
+			return
+		}
 	}
 	m.execute(user, window)
 }
@@ -205,6 +216,9 @@ func (m *ReflectionManager) execute(user store.ArchiveUser, window reflectionWin
 }
 
 func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionWindow, now time.Time) {
+	if !m.reflectionAccountAllowed(user.AccountID) {
+		return
+	}
 	// 复盘 03:00 早于夜间生命周期 04:00。这里先自己推进一次，
 	// 使当天到期事件在快照读点（oxyz.go 的生活事实装配）之前可见；
 	// 复盘本身不读生活事件事实。
@@ -220,7 +234,8 @@ func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionW
 	}
 	lines, err := m.readDB.ArchiveLinesSince(user.AccountID, user.UserID, window.start, window.end, reflectionMaxLines)
 	if err != nil {
-		m.fail(user, window, "读取原话失败："+err.Error(), now)
+		log.Printf("[reflection] archive read failed: %v", err)
+		m.fail(user, window, "读取原话失败", now)
 		return
 	}
 	// 高光只在日复盘消费；模型失败时保持 consumed=0，第二天继续重试。
@@ -230,10 +245,16 @@ func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionW
 			highlights = pending
 		} else {
 			log.Printf("[reflection] read highlights failed for %s: %v", user.UserID, err)
+			m.fail(user, window, "读取待复盘内容失败", now)
+			return
 		}
 	}
 	if len(lines) == 0 && len(highlights) == 0 {
-		_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
+		m.complete(user, window, nil, now)
+		return
+	}
+	if m.memory == nil {
+		m.fail(user, window, "记忆存储未就绪", now)
 		return
 	}
 	chatter, ok := m.agentFor(user.AccountID).(interface {
@@ -243,10 +264,7 @@ func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionW
 		m.fail(user, window, "账号模型未就绪", now)
 		return
 	}
-	var existing []MemoryEntry
-	if m.memory != nil {
-		existing = m.memory.List(user.UserID)
-	}
+	existing := m.memory.List(user.UserID)
 	transcript := formatReflectionTranscript(lines)
 	if transcript == "" {
 		transcript = "（当天没有聊天记录）"
@@ -260,17 +278,24 @@ func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionW
 	defer cancel()
 	raw, err := chatter.ChatClean(ctx, prompt)
 	if err != nil {
-		m.fail(user, window, "复盘模型失败："+err.Error(), now)
+		m.fail(user, window, "复盘模型失败", now)
 		return
 	}
 	facts, err := parseMemoryLearnOutput(raw)
 	if err != nil {
-		m.fail(user, window, "复盘结果不可用："+err.Error(), now)
+		m.fail(user, window, "复盘结果不可用", now)
+		return
+	}
+	// Account may have been disabled while generation was in progress.
+	if !m.reflectionAccountAllowed(user.AccountID) {
 		return
 	}
 	saved := 0
 	reject := map[string]int{}
 	for _, fact := range facts {
+		if !m.reflectionAccountAllowed(user.AccountID) {
+			return
+		}
 		entry, _, err := m.memory.UpsertAuto(user.UserID, fact)
 		if err != nil {
 			switch {
@@ -283,34 +308,69 @@ func (m *ReflectionManager) executeAt(user store.ArchiveUser, window reflectionW
 			case errors.Is(err, ErrMemoryFull):
 				reject["full"]++
 			default:
-				reject["other"]++
+				// Unexpected persistence errors are not policy rejections.
+				// Some earlier facts may already be durable; do not consume
+				// input or mark this window complete. Existing deduplication
+				// handles exact facts if the same extraction is retried.
+				log.Printf("[reflection] fact save failed after %d successful writes: %v", saved, err)
+				m.fail(user, window, "记忆保存失败，复盘未完成", now)
+				return
 			}
 			continue
 		}
 		saved++
 		if tag := normalizeEmotionTag(fact.EmotionTag); tag != "" {
-			_ = m.db.SetMemoryEmotionTag(user.AccountID, user.UserID, entry.ID, tag)
+			if err := m.db.SetMemoryEmotionTag(user.AccountID, user.UserID, entry.ID, tag); err != nil {
+				log.Printf("[reflection] emotion tag save failed: %v", err)
+				m.fail(user, window, "记忆附属信息保存失败，复盘未完成", now)
+				return
+			}
 		}
 	}
-	if len(highlights) > 0 {
-		ids := make([]int64, 0, len(highlights))
-		for _, item := range highlights {
-			ids = append(ids, item.ID)
-		}
-		if err := m.db.MarkSignalHighlightsConsumed(user.AccountID, user.UserID, ids); err != nil {
-			log.Printf("[reflection] mark highlights consumed failed for %s: %v", user.UserID, err)
-		}
+	ids := make([]int64, 0, len(highlights))
+	for _, item := range highlights {
+		ids = append(ids, item.ID)
 	}
-	_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "done", 0, time.Time{}, "")
-	log.Printf("[reflection] %s %s for %s: lines=%d highlights=%d facts=%d saved=%d reject_empty=%d reject_too_long=%d reject_secret_or_instruction=%d reject_full=%d reject_other=%d",
+	if !m.complete(user, window, ids, now) {
+		return
+	}
+	log.Printf("[reflection] %s %s for %s: lines=%d highlights=%d facts=%d saved=%d reject_empty=%d reject_too_long=%d reject_secret_or_instruction=%d reject_full=%d",
 		window.kind, window.key, user.UserID, len(lines), len(highlights), len(facts), saved,
-		reject["empty"], reject["too_long"], reject["secret_or_instruction"], reject["full"], reject["other"])
+		reject["empty"], reject["too_long"], reject["secret_or_instruction"], reject["full"])
+}
+
+func (m *ReflectionManager) reflectionAccountAllowed(accountID int64) bool {
+	account, exists, err := m.db.GetAccount(accountID)
+	if err != nil {
+		log.Printf("[reflection] account status unavailable: %v", err)
+		return false
+	}
+	return exists && account.Status != "disabled"
+}
+
+func (m *ReflectionManager) complete(user store.ArchiveUser, window reflectionWindow, ids []int64, now time.Time) bool {
+	if !m.reflectionAccountAllowed(user.AccountID) {
+		return false
+	}
+	if err := m.db.CompleteReflection(user.AccountID, user.UserID, window.kind, window.key, ids); err != nil {
+		log.Printf("[reflection] completion transaction failed: %v", err)
+		m.fail(user, window, "复盘终态保存失败，待复盘内容未标记完成", now)
+		return false
+	}
+	return true
 }
 
 func (m *ReflectionManager) fail(user store.ArchiveUser, window reflectionWindow, reason string, now time.Time) {
-	state, exists, _ := m.db.GetReflectionState(user.AccountID, user.UserID, window.kind, window.key)
+	state, exists, err := m.db.GetReflectionState(user.AccountID, user.UserID, window.kind, window.key)
+	if err != nil {
+		log.Printf("[reflection] failed to read retry state; no failure notice: %v", err)
+		return
+	}
 	attempts := 0
 	if exists {
+		if state.Status == "done" || state.Attempts >= reflectionMaxTries {
+			return
+		}
 		attempts = state.Attempts
 	}
 	attempts++
@@ -323,9 +383,12 @@ func (m *ReflectionManager) fail(user store.ArchiveUser, window reflectionWindow
 	default:
 		delay = reflectionRetry3
 	}
-	_ = m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "failed", attempts, now.Add(delay), reason)
+	if err := m.db.SetReflectionState(user.AccountID, user.UserID, window.kind, window.key, "failed", attempts, now.Add(delay), reason); err != nil {
+		log.Printf("[reflection] could not persist retry state; no failure notice: %v", err)
+		return
+	}
 	log.Printf("[reflection] %s %s for %s failed (attempt %d): %s", window.kind, window.key, user.UserID, attempts, reason)
-	if attempts >= reflectionMaxTries {
+	if attempts >= reflectionMaxTries && m.reflectionAccountAllowed(user.AccountID) {
 		rawUser := rawUserFromScoped(user.UserID)
 		botID := ""
 		if m.botFor != nil {

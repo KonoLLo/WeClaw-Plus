@@ -29,7 +29,7 @@ func (h *Handler) handleJobsCommand(ctx context.Context, client *ilink.Client, m
 	}
 	fields := strings.Fields(arg)
 	if len(fields) >= 2 && strings.EqualFold(fields[0], "resend") {
-		h.resendJob(ctx, client, msg, fields[1], clientID)
+		h.resendJob(ctx, client, msg, fields[1], clientID, len(fields) == 3 && strings.EqualFold(fields[2], "confirm"))
 		return true
 	}
 	if len(fields) >= 2 && strings.EqualFold(fields[0], "retry") {
@@ -75,8 +75,11 @@ func (h *Handler) sendJobsList(ctx context.Context, client *ilink.Client, msg il
 		if task.Status == taskStatusRunning || task.Status == taskStatusQueued {
 			line += fmt.Sprintf(" · %s", time.Since(task.CreatedAt).Round(time.Second))
 		}
-		if task.DeliveryStatus == taskDeliveryFailed {
-			line += " · 回复投递失败"
+		switch task.DeliveryStatus {
+		case taskDeliveryFailed:
+			line += " · 回复投递未全部确认"
+		case taskDeliverySending:
+			line += " · 回复投递中"
 		}
 		lines = append(lines, line)
 	}
@@ -99,7 +102,10 @@ func (h *Handler) sendJobDetail(ctx context.Context, client *ilink.Client, msg i
 		lines = append(lines, "错误："+task.Error)
 	}
 	if task.DeliveryStatus == taskDeliveryFailed {
-		lines = append(lines, "回复投递：失败（"+task.DeliveryError+"）", "可用 /任务 resend "+shortTaskID(task.ID)+" 只补发结果")
+		lines = append(lines, "回复投递：未全部确认（"+task.DeliveryError+"）", "可用 /任务 resend "+shortTaskID(task.ID)+" 补发未尝试的结果；已确认发送的内容不会重发")
+	}
+	if task.DeliveryStatus == taskDeliverySending {
+		lines = append(lines, "回复投递：进行中或状态等待恢复")
 	}
 	if task.Retryable {
 		lines = append(lines, "可用 /任务 retry "+shortTaskID(task.ID)+" 安全重试")
@@ -107,11 +113,15 @@ func (h *Handler) sendJobDetail(ctx context.Context, client *ilink.Client, msg i
 	_ = SendMarkdownReply(ctx, client, msg.FromUserID, modJoin(lines), msg.ContextToken, clientID)
 }
 
-func (h *Handler) resendJob(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, id, clientID string) {
+func (h *Handler) resendJob(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, id, clientID string, confirmed bool) {
 	userID := h.dataUser(msg.FromUserID)
 	task, ok, err := h.taskCenter.Resolve(userID, id)
 	if err != nil || !ok {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "没找到这个任务。", msg.ContextToken, clientID)
+		return
+	}
+	if task.DeliveryStatus == taskDeliverySending {
+		_ = SendTextReply(ctx, client, msg.FromUserID, "此任务仍在投递中或等待重启恢复，请不要重复提交。", msg.ContextToken, clientID)
 		return
 	}
 	if task.DeliveryStatus != taskDeliveryFailed && task.DeliveryStatus != taskDeliveryPending {
@@ -123,7 +133,7 @@ func (h *Handler) resendJob(ctx context.Context, client *ilink.Client, msg ilink
 		_ = SendTextReply(ctx, client, msg.FromUserID, "这个任务正在补发或没有待补发结果。", msg.ContextToken, clientID)
 		return
 	}
-	if err := resendTaskResult(ctx, h.taskCenter, client, msg, task, clientID, h.countOutbound); err != nil {
+	if err := resendTaskResult(ctx, h.taskCenter, client, msg, task, clientID, h.countOutbound, confirmed); err != nil {
 		_ = SendTextReply(ctx, client, msg.FromUserID, "补发失败："+err.Error(), msg.ContextToken, clientID)
 		return
 	}

@@ -78,7 +78,20 @@ func cronList(store *CronStore, userID, botID string) string {
 		sb.WriteString(fmt.Sprintf("[%s] %s (%s)\n", j.ID, j.Name, status))
 		sb.WriteString(fmt.Sprintf("  时间规则：%s\n", j.Schedule))
 		sb.WriteString(fmt.Sprintf("  执行内容：%s\n", truncateStr(j.Message, 60)))
-		sb.WriteString(fmt.Sprintf("  下次运行：%s ｜ 上次运行：%s ｜ 已运行：%d 次\n\n", next, lastRun, j.State.RunCount))
+		sb.WriteString(fmt.Sprintf("  下次运行：%s ｜ 上次运行：%s ｜ 已运行：%d 次\n", next, lastRun, j.State.RunCount))
+		if j.Direct {
+			switch j.State.LastStatus {
+			case "sent":
+				sb.WriteString("  最近处理：接口已确认发送（不代表已读）\n")
+			case "ok":
+				sb.WriteString("  最近处理：旧记录已处理（未区分发送与入队）\n")
+			case "queued":
+				sb.WriteString("  最近处理：当时已入队待补发（不代表送达）\n")
+			case "error":
+				sb.WriteString("  最近处理：失败\n")
+			}
+		}
+		sb.WriteByte('\n')
 	}
 	return sb.String()
 }

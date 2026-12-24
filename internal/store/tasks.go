@@ -125,15 +125,42 @@ func (d *DB) SetTaskDelivery(userID, id, status, result, deliveryError string) e
 	return requireTaskRow(dbResult)
 }
 
+// StartTaskDelivery atomically establishes the original delivery record. A
+// second caller cannot replace an existing payload or its progress.
+func (d *DB) StartTaskDelivery(userID, id, payload string) (bool, error) {
+	accountID, err := scopedAccountID(userID)
+	if err != nil {
+		return false, err
+	}
+	result, err := d.logsDB().Exec(`UPDATE tasks SET delivery_status='sending', delivery_error='', result=?, updated_at=?
+		WHERE account_id=? AND user_id=? AND id=? AND delivery_status=''`, payload, unixTime(time.Now()), accountID, userID, id)
+	if err != nil {
+		return false, fmt.Errorf("保存原始任务投递失败：%w", err)
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+// Only recover on service startup, when previous delivery workers are gone.
+// An elapsed timeout alone cannot prove a sender has stopped.
+func (d *DB) RecoverInterruptedTaskDeliveries() (int, error) {
+	result, err := d.logsDB().Exec(`UPDATE tasks SET delivery_status='failed', delivery_error='服务重启，部分投递结果可能尚未确认', updated_at=?
+		WHERE delivery_status='sending'`, unixTime(time.Now()))
+	if err != nil {
+		return 0, fmt.Errorf("恢复中断投递失败：%w", err)
+	}
+	count, err := result.RowsAffected()
+	return int(count), err
+}
+
 func (d *DB) ClaimTaskDelivery(userID, id string) (bool, error) {
 	accountID, err := scopedAccountID(userID)
 	if err != nil {
 		return false, err
 	}
 	result, err := d.logsDB().Exec(`UPDATE tasks SET delivery_status='sending', delivery_error='', updated_at=?
-		WHERE account_id=? AND user_id=? AND id=? AND (
-			delivery_status IN ('pending', 'failed') OR (delivery_status='sending' AND updated_at<?))`,
-		unixTime(time.Now()), accountID, userID, id, unixTime(time.Now().Add(-2*time.Minute)))
+		WHERE account_id=? AND user_id=? AND id=? AND delivery_status IN ('pending', 'failed')`,
+		unixTime(time.Now()), accountID, userID, id)
 	if err != nil {
 		return false, fmt.Errorf("认领任务补发失败：%w", err)
 	}
