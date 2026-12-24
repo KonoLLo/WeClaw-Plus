@@ -118,7 +118,7 @@ func TestProactiveRespectsModelDecline(t *testing.T) {
 	}
 }
 
-func TestProactiveDNDIsFactNotHardBlock(t *testing.T) {
+func TestProactiveDNDHardBlocksEvenWhenModelWouldApprove(t *testing.T) {
 	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
 	db, userID := newProactiveEnv(t, "wx-dnd", now)
 	if err := db.SaveProactiveState(1, userID, store.ProactiveState{
@@ -126,11 +126,11 @@ func TestProactiveDNDIsFactNotHardBlock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stub := &proactiveStub{reply: `{"send":false}`}
+	stub := &proactiveStub{reply: `{"send":true,"text":"fixture"}`}
 	runProactiveOnceAt(db, func(int64) agent.Agent { return stub }, func(int64) string { return "bot" },
-		func(int64, string, string) error { t.Fatal("declined model must not send"); return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
-	if !strings.Contains(stub.prompt, "让我静静") || !strings.Contains(stub.prompt, "口是心非") {
-		t.Fatalf("DND fact missing from prompt: %q", stub.prompt)
+		func(int64, string, string) error { t.Fatal("DND must not send"); return nil }, nil, time.Local, now, db.ListArchiveUsers, defaultProactiveLimits())
+	if stub.prompt != "" {
+		t.Fatal("explicit DND must not reach the model")
 	}
 }
 
