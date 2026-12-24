@@ -23,7 +23,7 @@ import (
 //
 // 计数位分两层（原因见 proactiveStatsViolations 的 E1/E2）：
 //   - 整轮层：rounds / rounds_looped / quiet_hours / list_users_failed（**没有账号维度，不进桶**）
-//   - 每用户层：ticks / 六道每用户门 / passed / 四类出口（**每账号一个桶**）
+//   - 每用户层：ticks / 每用户门 / passed / 各类出口（**每账号一个桶**）
 //
 // ⚠ 本文件只加读数，不改任何判定：门的位置、顺序、阈值全部原样（队长裁定 §⑤ 选 B）。
 
@@ -31,6 +31,8 @@ const (
 	proactiveGateQuietHours        = "quiet_hours"
 	proactiveGateListUsersFailed   = "list_users_failed"
 	proactiveGateAccountNotAllowed = "account_not_allowed"
+	proactiveGateDND               = "dnd"
+	proactiveGateStateUnavailable  = "state_unavailable"
 	proactiveGateDailyCap          = "daily_cap"
 	proactiveGateMinInterval       = "min_interval"
 	proactiveGateMinGap            = "min_gap"
@@ -40,6 +42,7 @@ const (
 
 const (
 	proactiveExitDecideFailed = "decide_failed"
+	proactiveExitStateBlocked = "state_blocked"
 	proactiveExitDeclined     = "declined"
 	proactiveExitSendFailed   = "send_failed"
 	proactiveExitSent         = "sent"
@@ -51,6 +54,8 @@ var proactiveRoundGates = []string{proactiveGateQuietHours, proactiveGateListUse
 // proactiveUserGates 是每用户 continue 的门，含判定前的 account_not_allowed。
 var proactiveUserGates = []string{
 	proactiveGateAccountNotAllowed,
+	proactiveGateDND,
+	proactiveGateStateUnavailable,
 	proactiveGateDailyCap,
 	proactiveGateMinInterval,
 	proactiveGateMinGap,
@@ -58,9 +63,10 @@ var proactiveUserGates = []string{
 	proactiveGateAskInterval,
 }
 
-// proactiveExitNames 是四类出口。
+// proactiveExitNames 是判定后的出口。
 var proactiveExitNames = []string{
 	proactiveExitDecideFailed,
+	proactiveExitStateBlocked,
 	proactiveExitDeclined,
 	proactiveExitSendFailed,
 	proactiveExitSent,
@@ -81,7 +87,7 @@ func proactiveAllGateNames() []string {
 //
 // 不校验的话，表外名字会写进 map，但 gateBreakdown 与两个 sum 都不计它
 // ⇒ 日志里看不见、等式会红但读数缺，A13 同族（取值表与校验不同源）。
-// 表外值直接 panic：这是编程错误，生产 12 个调用点全用常量，恒不触发。
+// 表外值直接 panic：这是编程错误，生产调用点全用常量，恒不触发。
 func assertProactiveName(kind, name string, allowed []string) {
 	for _, candidate := range allowed {
 		if candidate == name {
@@ -95,8 +101,8 @@ func assertProactiveName(kind, name string, allowed []string) {
 type proactiveAccountStats struct {
 	Ticks  int
 	Passed int
-	Gates  map[string]int // 只预填 proactiveUserGates 的 6 个
-	Exits  map[string]int // 4 个
+	Gates  map[string]int // 只预填 proactiveUserGates
+	Exits  map[string]int // proactiveExitNames
 }
 
 func newProactiveAccountStats() proactiveAccountStats {

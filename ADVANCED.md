@@ -780,7 +780,7 @@ sudo install -m 0755 weclaw /usr/local/bin/weclaw
 
 ### OXYZ 状态层
 
-- `oxyz.enabled`：总开关；未配置时默认开启，显式 `false` 才关闭；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。主动消息对所有活跃账号生效，不再只限管理员。
+- `oxyz.enabled`：总开关；未配置时默认开启，显式 `false` 才关闭；启用后 `thought`、`consistency_check`、`retell`、`proactive`、`expand` 默认开。主动消息对所有活跃账号生效，不再只限管理员。用户明确说“别打扰我”或“开启勿扰”等时，主动消息立即进入免打扰状态，跨日及重启仍保留；正常聊天、用户指定的提醒不受影响。只有用户明确说“取消勿扰”或“恢复主动消息”等时才解除，模型没有覆盖权限。主动消息的发送尝试先保存频控状态；状态不可用时不发送，发送失败也不进入补发队列。勿扰设置写库失败时会提示未保存，并在当前进程暂停主动消息；请重试以成功持久化，才能保证重启后保留。旧通知队列没有来源标记，升级不会自动删减已有通知。
 - `snapshot_max_runes`：软目标，默认 300；`snapshot_hard_max_runes`：硬上限，默认 480。O/Z/Y/纠错为 hard 段，不因生活事实被挤掉。
 - 时间提示按 4h 或时间词触发；当前生活时段随快照注入。
 - `heartbeat` 是独立运维检查，不是陪伴主动消息；正常只回 `HEARTBEAT_OK`，异常才发直白中文。

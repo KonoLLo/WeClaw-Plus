@@ -47,7 +47,7 @@ func proactiveLimitsFromConfig(cfg config.OXYZConfig) proactiveLimits {
 }
 
 // StartOXYZProactive 主动消息引擎：默认开启，对所有启用账号生效；每日最多 1 条、静默时段不发。
-// 消息由角色模型生成（只给理由与状态，不给内容指令），失败进入待发队列。
+// 消息由角色模型生成；免打扰由确定性约束执行。失败的非必要主动消息不进入补发队列。
 func StartOXYZProactive(
 	ctx context.Context,
 	db *store.DB,
@@ -153,10 +153,29 @@ func runProactiveOnceAt(
 			count(user.AccountID, proactiveGateAccountNotAllowed)
 			continue
 		}
-		state, hasState, _ := db.GetProactiveState(user.AccountID, user.UserID)
+		state, hasState, err := db.GetProactiveState(user.AccountID, user.UserID)
+		if err != nil {
+			log.Printf("[oxyz-proactive] state unavailable; suppressing proactive send: %v", err)
+			recordProactiveUserGate(user.AccountID, proactiveGateStateUnavailable)
+			count(user.AccountID, proactiveGateStateUnavailable)
+			continue
+		}
+		key := proactiveBoundaryKey{db, user.AccountID, user.UserID}
+		if _, failed := proactiveBoundaryUncertain.Load(key); failed {
+			recordProactiveUserGate(user.AccountID, proactiveGateStateUnavailable)
+			count(user.AccountID, proactiveGateStateUnavailable)
+			continue
+		}
+		if state.MuteReason != "" || !state.MuteAt.IsZero() || state.MutedUntil.After(now) {
+			recordProactiveUserGate(user.AccountID, proactiveGateDND)
+			count(user.AccountID, proactiveGateDND)
+			continue
+		}
 		today := now.Format("2006-01-02")
 		if !hasState || state.Day != today {
-			state = store.ProactiveState{Day: today, Cap: proactiveDailyCapMax, Count: 0}
+			state.Day = today
+			state.Cap = proactiveDailyCapMax
+			state.Count = 0
 		}
 		if state.Count >= state.Cap {
 			recordProactiveUserGate(user.AccountID, proactiveGateDailyCap)
@@ -168,7 +187,12 @@ func runProactiveOnceAt(
 			count(user.AccountID, proactiveGateMinInterval)
 			continue
 		}
-		lastAt, hasLast, _ := db.LastActivity(user.AccountID, user.UserID)
+		lastAt, hasLast, err := db.LastActivity(user.AccountID, user.UserID)
+		if err != nil {
+			recordProactiveUserGate(user.AccountID, proactiveGateStateUnavailable)
+			count(user.AccountID, proactiveGateStateUnavailable)
+			continue
+		}
 		gap := time.Duration(0)
 		if hasLast {
 			gap = now.Sub(lastAt)
@@ -187,13 +211,13 @@ func runProactiveOnceAt(
 			continue
 		}
 		// 是否发、发什么由模型综合事实判断；模型可以说“现在不合适”。
-		key := fmt.Sprintf("%d/%s", user.AccountID, user.UserID)
-		if last, ok := proactiveLastAsk.Load(key); ok && now.Sub(last.(time.Time)) < proactiveAskInterval {
+		askKey := fmt.Sprintf("%d/%s", user.AccountID, user.UserID)
+		if last, ok := proactiveLastAsk.Load(askKey); ok && now.Sub(last.(time.Time)) < proactiveAskInterval {
 			recordProactiveUserGate(user.AccountID, proactiveGateAskInterval)
 			count(user.AccountID, proactiveGateAskInterval)
 			continue
 		}
-		proactiveLastAsk.Store(key, now)
+		proactiveLastAsk.Store(askKey, now)
 		recordProactivePassed(user.AccountID)
 		count(user.AccountID, "passed")
 		muteInfo := proactiveMuteFact(state, now)
@@ -211,22 +235,77 @@ func runProactiveOnceAt(
 			count(user.AccountID, proactiveExitDeclined)
 			continue
 		}
-		if err := send(user.AccountID, user.UserID, text); err != nil {
-			log.Printf("[oxyz-proactive] send failed for %s: %v", user.UserID, err)
-			if bot := botFor(user.AccountID); bot != "" {
-				_ = EnqueuePendingNotification(bot, user.UserID, text)
+		attempted, err := reserveAndSendProactive(key, now, limits.minGap, text, allow, send)
+		if !attempted {
+			if err != nil {
+				log.Printf("[oxyz-proactive] state reservation failed; no send: %v", err)
 			}
+			recordProactiveExit(user.AccountID, proactiveExitStateBlocked)
+			count(user.AccountID, proactiveExitStateBlocked)
+			continue
+		}
+		if err != nil {
+			// Do not queue unsolicited messages for later delivery: the user
+			// may have withdrawn permission before a subsequent conversation.
+			log.Printf("[oxyz-proactive] send failed for %s: %v", user.UserID, err)
 			recordProactiveExit(user.AccountID, proactiveExitSendFailed)
 			count(user.AccountID, proactiveExitSendFailed)
 			continue
 		}
 		recordProactiveExit(user.AccountID, proactiveExitSent)
 		count(user.AccountID, proactiveExitSent)
-		state.Count++
-		state.LastSent = now
-		_ = db.SaveProactiveState(user.AccountID, user.UserID, state)
-		log.Printf("[oxyz-proactive] sent to %s (score=%d reason=%s today=%d/%d)", user.UserID, score, reason, state.Count, state.Cap)
+		log.Printf("[oxyz-proactive] sent to %s (score=%d reason=%s)", user.UserID, score, reason)
 	}
+}
+
+// Same-process boundary updates and the final reservation/send are serialized.
+// A send already in progress cannot be undone. A bounded set of stripes avoids
+// keeping a permanent mutex entry for every past conversation.
+type proactiveBoundaryKey struct {
+	db        *store.DB
+	accountID int64
+	userID    string
+}
+
+var proactiveBoundaryLocks [64]sync.Mutex
+var proactiveBoundaryUncertain sync.Map // key -> struct{}, suppress after a failed boundary write
+
+func proactiveBoundaryLock(key proactiveBoundaryKey) *sync.Mutex {
+	hash := uint64(key.accountID)
+	for _, r := range key.userID {
+		hash = hash*31 + uint64(r)
+	}
+	return &proactiveBoundaryLocks[hash%uint64(len(proactiveBoundaryLocks))]
+}
+
+func reserveAndSendProactive(key proactiveBoundaryKey, now time.Time, minGap time.Duration, text string, allow func(int64) bool, send func(int64, string, string) error) (bool, error) {
+	lock := proactiveBoundaryLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if _, failed := proactiveBoundaryUncertain.Load(key); failed {
+		return false, nil
+	}
+	if allow != nil && !allow(key.accountID) {
+		return false, nil
+	}
+	last, hasLast, err := key.db.LastActivity(key.accountID, key.userID)
+	if err != nil {
+		return false, err
+	}
+	gap := time.Duration(0)
+	if hasLast {
+		gap = now.Sub(last)
+	}
+	if gap < minGap {
+		return false, nil
+	}
+	// The conditional write is the final state check and preserves a boundary
+	// recorded while the model was deciding. A failed write means no send.
+	ok, err := key.db.ReserveProactiveAttempt(key.accountID, key.userID, now.Format("2006-01-02"), now, proactiveDailyCapMax, proactiveMinInterval)
+	if err != nil || !ok {
+		return false, err
+	}
+	return true, send(key.accountID, key.userID, text)
 }
 
 // proactiveStreakAlive：昨天或今天活跃过，连续天数才算“仍在续”。
@@ -363,7 +442,7 @@ func proactiveDecide(db *store.DB, ag agent.Agent, accountID int64, userID, reas
 用户边界：%s
 要求：
 - 综合角色性格与当下状态判断“现在发是否自然”；如果会显得突兀、打扰或没必要，就选择不发。
-- 用户说过“别烦我”不代表一定需要空间：结合上下文判断是真心想安静，还是情绪化口是心非、其实想要陪伴；前者不发，后者可以温和试探。
+- 免打扰状态由系统确定性执行；不要猜测或推翻用户明确表达的边界。
 - 如果发，写一句话，40 字以内，像随手发的；不要解释理由、不要用引号、不提“主动”或系统。
 - 只输出 JSON：{"send":true/false,"text":"…"}`,
 		origin.BaseTags, zState.CurrentActivity, zState.PhysicalEnergy, yState.Valence, yState.Energy, gapText, now.Format("15:04"), reason,
@@ -390,9 +469,12 @@ func proactiveDecide(db *store.DB, ag agent.Agent, accountID int64, userID, reas
 	return true, truncateRunes(text, 60), nil
 }
 
+const proactiveBoundaryPersistenceNotice = "勿扰设置未能保存。为避免打扰，本次运行中已暂停主动消息；请稍后重试，确保设置能在重启后保留。"
+
 var dndPhrases = []string{
 	"别打扰我", "不要打扰我", "别烦我", "不要烦我", "让我静静", "想静静",
 	"先别理我", "别理我", "先别找我", "等会再聊", "晚点再聊", "我忙完再找你",
+	"别主动找我", "不要主动找我", "不要主动发消息", "别主动发消息", "停止主动消息", "开启勿扰", "关闭主动消息",
 }
 
 // proactiveMuteFact 只描述“用户说过什么、什么时候说的”，不预判他是要空间还是口是心非。
@@ -408,7 +490,7 @@ func proactiveMuteFact(state store.ProactiveState, now time.Time) string {
 	return fmt.Sprintf("用户曾说过「%s」，发生在%s前", state.MuteReason, humanGap(age))
 }
 
-// detectDND 只识别“用户说了边界话”，不推算任何静默时长：说多久、算不算数由模型解释。
+// detectDND 识别明确的边界用语。是否发由确定性门控制，不交给模型解释。
 func detectDND(text string) (string, bool) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -422,33 +504,36 @@ func detectDND(text string) (string, bool) {
 	return "", false
 }
 
-// recordDNDBoundary 把用户原话与时间记为事实，供主动消息判断；用户再开口即清除。
-func (h *Handler) recordDNDBoundary(userID, text string) {
+// recordDNDBoundary persists an explicit boundary or explicit resumption.
+// Ordinary chats do not silently re-enable proactive messages.
+func (h *Handler) recordDNDBoundary(userID, text string) error {
 	if h.usage == nil {
-		return
+		return nil
 	}
-	state, has, err := h.usage.GetProactiveState(h.AccountID(), userID)
-	if err != nil {
-		return
+	text = strings.TrimSpace(text)
+	if text == "" || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "@") {
+		return nil
 	}
+	phrase, muted := detectDND(text)
+	resumed := text == "取消勿扰" || text == "恢复主动消息" || text == "可以主动找我了" || text == "可以打扰我了"
+	if !muted && !resumed {
+		return nil
+	}
+	key := proactiveBoundaryKey{h.usage, h.AccountID(), userID}
+	lock := proactiveBoundaryLock(key)
+	lock.Lock()
+	defer lock.Unlock()
 	now := time.Now().In(h.timeLocation())
-	if phrase, ok := detectDND(text); ok {
-		state.MuteReason = strings.TrimSpace(text)
-		state.MuteAt = now
-		if !has {
-			state.Day = now.Format("2006-01-02")
-			state.Cap = proactiveDailyCapMax
-		}
-		if err := h.usage.SaveProactiveState(h.AccountID(), userID, state); err == nil {
-			log.Printf("[oxyz-proactive] recorded boundary for %s (%s)", userID, phrase)
-		}
-		return
+	reason := ""
+	if muted {
+		reason = phrase
 	}
-	if has && state.MuteReason != "" {
-		state.MuteReason = ""
-		state.MuteAt = time.Time{}
-		if err := h.usage.SaveProactiveState(h.AccountID(), userID, state); err == nil {
-			log.Printf("[oxyz-proactive] cleared boundary for %s after user message", userID)
-		}
+	if err := h.usage.SetProactiveBoundary(h.AccountID(), userID, reason, now.Format("2006-01-02"), now, proactiveDailyCapMax); err != nil {
+		proactiveBoundaryUncertain.Store(key, struct{}{})
+		log.Printf("[oxyz-proactive] boundary write failed; suppressing sends for %s: %v", userID, err)
+		return err
 	}
+	proactiveBoundaryUncertain.Delete(key)
+	log.Printf("[oxyz-proactive] boundary preference updated for %s", userID)
+	return nil
 }

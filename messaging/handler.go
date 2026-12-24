@@ -666,8 +666,6 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if err := ilink.SaveContextToken(client.BotID(), msg.FromUserID, msg.ContextToken); err != nil {
 		log.Printf("[handler] failed to save context token for %s: %v", msg.FromUserID, err)
 	}
-	// Deliver any notifications queued while the reply context was expired.
-	safego.SafeGo("handler:HandleMessage:FlushPendingNotifications", func() { FlushPendingNotifications(ctx, client, msg.FromUserID, msg.ContextToken) })
 
 	// Extract text from item list (text message or voice transcription)
 	text := extractText(msg)
@@ -678,6 +676,14 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}
 	secretPending := h.setupSecretPending(userID)
+	if !secretPending {
+		if err := h.recordDNDBoundary(userID, text); err != nil {
+			_ = SendTextReply(ctx, client, msg.FromUserID, proactiveBoundaryPersistenceNotice, msg.ContextToken, NewClientID())
+			return
+		}
+	}
+	// Deliver any notifications queued while the reply context was expired.
+	safego.SafeGo("handler:HandleMessage:FlushPendingNotifications", func() { FlushPendingNotifications(ctx, client, msg.FromUserID, msg.ContextToken) })
 	if strings.TrimSpace(text) != "" && !secretPending {
 		rememberQuoteMessage(client.BotID(), msg.FromUserID, "inbound", text, quoteIDsForMessage(msg)...)
 	}
@@ -1082,7 +1088,6 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 			log.Printf("[handler] failed to save context token for %s: %v", anchor.FromUserID, err)
 		}
 	}
-	safego.SafeGo("handler:handleMergedMessages:FlushPendingNotifications", func() { FlushPendingNotifications(ctx, client, anchor.FromUserID, anchor.ContextToken) })
 
 	var textParts []string
 	var attachments []agent.Attachment
@@ -1096,6 +1101,16 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 			textParts = append(textParts, strings.TrimSpace(text))
 			rememberQuoteMessage(client.BotID(), msg.FromUserID, "inbound", text, quoteIDsForMessage(msg)...)
 		}
+	}
+	mergedText := strings.Join(textParts, "\n\n")
+	if !h.setupSecretPending(h.dataUser(anchor.FromUserID)) {
+		if err := h.recordDNDBoundary(h.dataUser(anchor.FromUserID), mergedText); err != nil {
+			_ = SendTextReply(ctx, client, anchor.FromUserID, proactiveBoundaryPersistenceNotice, anchor.ContextToken, clientID)
+			return
+		}
+	}
+	safego.SafeGo("handler:handleMergedMessages:FlushPendingNotifications", func() { FlushPendingNotifications(ctx, client, anchor.FromUserID, anchor.ContextToken) })
+	for _, msg := range msgs {
 		for _, img := range extractImages(msg) {
 			attachment, err := h.saveInboundImage(ctx, msg, img, h.mediaSaveDir())
 			if err != nil {
@@ -1109,7 +1124,6 @@ func (h *Handler) handleMergedMessages(ctx context.Context, client *ilink.Client
 		}
 	}
 
-	mergedText := strings.Join(textParts, "\n\n")
 	if mergedText == "" {
 		if len(attachments) == 0 {
 			// 图和字都没落地：回执已经发过，不再凭空造一轮问答。
@@ -1581,7 +1595,6 @@ func (h *Handler) chatWithAgentAttachments(ctx context.Context, ag agent.Agent, 
 			log.Printf("[quote] injected quoted context for %s (%d chars, %d attachment(s))", userID, len(quotePrompt), len(quoteAttachments))
 		}
 		if settings := h.oxyzSettings(); settings.Enabled && len(attachments) == 0 {
-			h.recordDNDBoundary(userID, rawUserMessage)
 			h.ensureOriginFromPersona(userID)
 			if h.usage != nil {
 				advanceZEventLifecycle(h.usage, h.AccountID(), userID, time.Now().In(h.timeLocation()))
